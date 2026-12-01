@@ -316,7 +316,7 @@ export function planliMi(b: Pick<Bolum, "durum" | "yayin_zamani">): boolean {
 }
 
 /** Haftalık yayın düzeni: günler (0 = Pazar … 6 = Cumartesi) ve saat. Takvim boş günleri buna göre gösterir. */
-export const YAYIN_GUNLERI = [2, 4, 0]; // salı, perşembe, pazar (2026-11-15: haftada 3 bölüm)
+export const YAYIN_GUNLERI = [4, 0]; // perşembe, pazar (2026-11-26: yeniden haftada 2 bölüm; 15-26 Kasım arası 3 idi)
 export const YAYIN_SAATI = 20;
 /** Önerilen boş gün en az bu kadar saat sonra olsun (90 dk'lık bölüm ~1,5 saatte üretiliyor; sıra ve pay) */
 export const URETIM_PAYI_SAAT = 6;
