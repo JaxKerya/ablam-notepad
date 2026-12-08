@@ -11,16 +11,19 @@
 //   5. bildirimleri gönder
 //   6. her kaynağın koşusunu kariyer_taramalar'a yaz — kırılırsa hata satırı ve uyarı
 //
-// Kaynaklar birbirinden bağımsız: biri düşerse diğerleri koşar. Anahtar
-// isteyenler (Jooble, Careerjet) anahtar yoksa sessizce atlanır — loga düşer,
-// hata sayılmaz. LinkedIn günde iki kez taranır (engellenme riski).
+// Kaynaklar birbirinden bağımsız: biri düşerse diğerleri koşar.
+//
+// Only official public-sector sites are scanned (user decision, 08.12.2026). The
+// private job boards (LinkedIn, Jooble, Careerjet, İş Bul, Eleman.net) were removed
+// from the list below; their adapters are still in worker/kaynaklar/ should they
+// ever return. See OZEL_SEKTOR_KAYNAKLARI in lib/kariyer.ts.
 //
 // Ortam değişkenleri Next.js ile aynı .env.local'dan geliyor:
 //   node --env-file=.env.local  (bkz. package.json)
 
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { createServerSupabaseClient } from "../lib/supabase-server";
-import { BOS_PROFIL, onlisansProfiliMi, profilDogrula, sehirleriDogrula, type FiltreProfili, type HamIlan, type KariyerProfili, type Kaynak } from "../lib/kariyer";
+import { BOS_PROFIL, onlisansProfiliMi, profilBosMu, profilDogrula, sehirleriDogrula, type FiltreProfili, type HamIlan, type KariyerProfili, type Kaynak } from "../lib/kariyer";
 import { iskurTara } from "./kaynaklar/iskur";
 import { ilangovTara } from "./kaynaklar/ilangov";
 import { kariyerKapisiTara } from "./kaynaklar/kariyerkapisi";
@@ -29,11 +32,6 @@ import { yerelYonetimTara } from "./kaynaklar/yerelyonetim";
 import { adaletTara } from "./kaynaklar/adalet";
 import { osymTara } from "./kaynaklar/osym";
 import { iskurKamuTara } from "./kaynaklar/iskurkamu";
-import { linkedinTara } from "./kaynaklar/linkedin";
-import { joobleHazir, joobleTara } from "./kaynaklar/jooble";
-import { careerjetHazir, careerjetTara } from "./kaynaklar/careerjet";
-import { isbulTara } from "./kaynaklar/isbul";
-import { elemanTara } from "./kaynaklar/eleman";
 import { bosOzet, ilanlariDegerlendir, yarimKalanlariTamamla, type DegerlendirmeOzeti } from "./degerlendir";
 import { bildirimleriGonder, kirilmaUyarisi } from "./bildir";
 import { kpssDuyurulariniIsle } from "./kpss/yukle";
@@ -49,7 +47,6 @@ interface Profil {
 }
 
 interface TaramaBaglami {
-  aramaTerimleri: string[];
   /** Boş = her yer. Kaynaklar her şehri ayrı arar. */
   sehirler: string[];
   bilinenKimlikler: Set<string>;
@@ -88,9 +85,9 @@ const KAYNAKLAR: KaynakTanimi[] = [
   {
     ad: "iskur",
     etiket: "İŞKUR",
-    // Chromium sürüyor, terim x şehir kadar arama; İŞKUR günde bir-iki kez değişir
+    // Chromium sürüyor, şehir başına bir arama (yalnız "Kamu" işyerleri); İŞKUR günde bir-iki kez değişir
     enAzAralikDk: Number(process.env.ISKUR_ARALIK_DK) || 360,
-    tara: (b) => iskurTara({ aramaTerimleri: b.aramaTerimleri, iller: iskurIlleri(b.sehirler), bilinenKimlikler: b.bilinenKimlikler, log: b.log }),
+    tara: (b) => iskurTara({ iller: iskurIlleri(b.sehirler), bilinenKimlikler: b.bilinenKimlikler, log: b.log }),
   },
   {
     ad: "ilangov",
@@ -141,40 +138,6 @@ const KAYNAKLAR: KaynakTanimi[] = [
     // PDF per new announcement (15 per run).
     enAzAralikDk: Number(process.env.ISKURKAMU_ARALIK_DK) || 360,
     tara: (b) => iskurKamuTara({ bilinenKimlikler: b.bilinenKimlikler, log: b.log }),
-  },
-  {
-    ad: "linkedin",
-    etiket: "LinkedIn",
-    enAzAralikDk: Number(process.env.LINKEDIN_ARALIK_DK) || 480,
-    tara: (b) => linkedinTara({ aramaTerimleri: b.aramaTerimleri, sehirler: b.sehirler, bilinenKimlikler: b.bilinenKimlikler, log: b.log }),
-  },
-  {
-    ad: "jooble",
-    etiket: "Jooble",
-    hazir: joobleHazir,
-    // The key has a daily quota: hourly scans (12 terms x 24) exhausted it and every
-    // term returned 429 for the rest of the day (12.11.2026).
-    enAzAralikDk: Number(process.env.JOOBLE_ARALIK_DK) || 180,
-    tara: (b) => joobleTara({ aramaTerimleri: b.aramaTerimleri, sehirler: b.sehirler, bilinenKimlikler: b.bilinenKimlikler, log: b.log }),
-  },
-  {
-    ad: "careerjet",
-    etiket: "Careerjet",
-    hazir: careerjetHazir,
-    tara: (b) => careerjetTara({ aramaTerimleri: b.aramaTerimleri, sehirler: b.sehirler, bilinenKimlikler: b.bilinenKimlikler, log: b.log }),
-  },
-  {
-    ad: "isbul",
-    etiket: "İş Bul",
-    // Anahtarsız JSON API; arama terimi almıyor, il başına en yeni 50 ilan
-    tara: (b) => isbulTara({ sehirler: b.sehirler, bilinenKimlikler: b.bilinenKimlikler, log: b.log }),
-  },
-  {
-    ad: "eleman",
-    etiket: "Eleman.net",
-    // HTML tarama; terim çözümü + sayfa + yeni ilan detayı = onlarca istek. Saatte bir gereksiz
-    enAzAralikDk: Number(process.env.ELEMAN_ARALIK_DK) || 180,
-    tara: (b) => elemanTara({ aramaTerimleri: b.aramaTerimleri, sehirler: b.sehirler, bilinenKimlikler: b.bilinenKimlikler, log: b.log }),
   },
 ];
 
@@ -302,7 +265,6 @@ async function kaynagiKos(db: Db, k: KaynakTanimi, profil: KariyerProfili, filtr
 
   try {
     const sonuc = await k.tara({
-      aramaTerimleri: profil.aramaTerimleri,
       sehirler: filtre.sehirler,
       bilinenKimlikler: await bilinenKimlikleriOku(db, k.ad),
       log,
@@ -336,11 +298,13 @@ export async function tekKosu(): Promise<void> {
   const db = createServerSupabaseClient();
   const { profil, filtre, bildirimEposta } = await profiliOku(db);
 
-  if (!profil.aramaTerimleri.length) {
-    log("profil yok ya da arama terimi boş — arayüzden profil oluşturulmalı. Koşu atlandı.");
+  // No source searches by term any more (public sites are read whole), so an empty
+  // term list no longer stops the run; an empty profile does.
+  if (profilBosMu(profil)) {
+    log("profil yok — arayüzden profil oluşturulmalı. Koşu atlandı.");
     return;
   }
-  log(`profil: ${profil.aramaTerimleri.length} arama terimi, şehir: ${filtre.sehirler.join(", ") || "(hepsi)"}`);
+  log(`profil hazır, şehir: ${filtre.sehirler.join(", ") || "(hepsi)"}`);
 
   let toplam = await yarimKalanlariTamamla(db, profil, filtre, log);
 

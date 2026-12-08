@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { hataCevabi, kapiKontrol } from "@/lib/ders-server";
+import { ISKUR_KAMU_KOSULU, OZEL_KAYNAK_LISTESI } from "@/lib/kariyer";
 import { createServerSupabaseClient } from "@/lib/supabase-server";
 
 export const runtime = "nodejs";
@@ -28,7 +29,10 @@ async function adaylar() {
   const sinir = new Date(Date.now() - GUN * 86_400_000).toISOString();
   return db
     .from("kariyer_eslesmeler")
-    .select("ilan_id, olcum")
+    .select("ilan_id, olcum, kariyer_ilanlar!inner(kaynak)")
+    // Public-sector ads only: the worker no longer re-scores private-board ads
+    .not("kariyer_ilanlar.kaynak", "in", OZEL_KAYNAK_LISTESI)
+    .or(ISKUR_KAMU_KOSULU, { referencedTable: "kariyer_ilanlar" })
     .gte("degerlendirildi", sinir)
     .not("gerekce", "like", "Filtre:%")
     .is("geri_bildirim", null)

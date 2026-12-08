@@ -52,6 +52,35 @@ export const KAYNAK_ETIKETI: Record<string, string> = {
   eleman: "Eleman.net",
 };
 export const kaynakEtiketi = (k: string) => KAYNAK_ETIKETI[k] ?? k;
+
+// --- Public sector only ---------------------------------------------------------
+//
+// User decision, 08.12.2026: Ablam Kariyer carries only public-sector ads read from
+// official (.gov.tr) sites. The private job boards below are no longer scanned
+// (worker/ana.ts), and the ads they left in the database stay out of the lists, the
+// e-mails and the scoring queue. İŞKUR is an official site that lists both kinds:
+// only the ads found through its "Kamu" workplace filter count.
+
+export const OZEL_SEKTOR_KAYNAKLARI: readonly string[] = ["linkedin", "jooble", "careerjet", "isbul", "eleman", "kariyer", "indeed", "eposta"];
+
+/** First line of the description of an İŞKUR ad found through the "Kamu" filter (worker/kaynaklar/iskur.ts) */
+export const ISKUR_KAMU_ISARETI = "İşyeri türü: Kamu";
+
+export function kamuIlaniMi(ilan: { kaynak: string; aciklama?: string | null }): boolean {
+  if (OZEL_SEKTOR_KAYNAKLARI.includes(ilan.kaynak)) return false;
+  return ilan.kaynak !== "iskur" || (ilan.aciklama ?? "").startsWith(ISKUR_KAMU_ISARETI);
+}
+
+/**
+ * The same rule as two PostgREST filters on kariyer_ilanlar, for queries that cannot
+ * load every description to call kamuIlaniMi. Apply both:
+ *   .not("kaynak", "in", OZEL_KAYNAK_LISTESI).or(ISKUR_KAMU_KOSULU)
+ * On an embedded kariyer_ilanlar!inner(...), prefix the column with the table name and
+ * pass { referencedTable: "kariyer_ilanlar" } to .or().
+ */
+export const OZEL_KAYNAK_LISTESI = `(${OZEL_SEKTOR_KAYNAKLARI.join(",")})`;
+export const ISKUR_KAMU_KOSULU = `kaynak.neq.iskur,aciklama.like."${ISKUR_KAMU_ISARETI}*"`;
+
 export type GeriBildirim = "ilgilendim" | "ilgilenmedim";
 
 export interface KariyerIlani {

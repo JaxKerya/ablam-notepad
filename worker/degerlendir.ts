@@ -22,7 +22,9 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { chatJsonOlculu } from "../lib/ai";
 import {
   ILAN_GUVENILIRLIGI,
+  ISKUR_KAMU_KOSULU,
   kararVer,
+  OZEL_KAYNAK_LISTESI,
   parmakIzi,
   profilBosMu,
   riskDogrula,
@@ -87,7 +89,10 @@ async function bugunkuHarcama(db: SupabaseClient): Promise<number> {
 async function yenidenPuanlanacaklar(db: SupabaseClient, sinir: number) {
   const { data } = await db
     .from("kariyer_eslesmeler")
-    .select("ilan_id, olcum, kariyer_ilanlar(id, kaynak, kaynak_id, baslik, sirket, sehir, aciklama, url, son_basvuru)")
+    .select("ilan_id, olcum, kariyer_ilanlar!inner(id, kaynak, kaynak_id, baslik, sirket, sehir, aciklama, url, son_basvuru)")
+    // Public-sector ads only: a flagged private-board ad is not worth a model call
+    .not("kariyer_ilanlar.kaynak", "in", OZEL_KAYNAK_LISTESI)
+    .or(ISKUR_KAMU_KOSULU, { referencedTable: "kariyer_ilanlar" })
     .eq("olcum->>yeniden", "true")
     .limit(sinir);
   return (data ?? []).flatMap((r) => {
@@ -387,6 +392,9 @@ export async function yarimKalanlariTamamla(
     .is("kariyer_eslesmeler", null)
     // An ad that already left its source is not worth a model call
     .is("kaldirildi", null)
+    // Nor is a private-board ad whose filter/gate row a profile edit has reset
+    .not("kaynak", "in", OZEL_KAYNAK_LISTESI)
+    .or(ISKUR_KAMU_KOSULU)
     .order("gorulme", { ascending: false })
     // 25 per run left a 937-ad backlog after the 10.11.2026 credit outage (~37 h to
     // clear). Most are dropped by the cheap gate; the daily cost cap still applies.

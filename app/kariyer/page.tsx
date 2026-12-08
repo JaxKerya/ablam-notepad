@@ -36,6 +36,8 @@ import {
   kaynakEtiketi,
   konumdakiIller,
   ONIZLEME_ANAHTARI,
+  ISKUR_KAMU_KOSULU,
+  OZEL_KAYNAK_LISTESI,
   profilBosMu,
   profilDogrula,
   sadelestir,
@@ -119,11 +121,11 @@ interface KaynakDurumu {
   bulunan: number;
   /** En son satır hatalıysa metni */
   sonHata: string | null;
-  /** Kaynağın kendi aralığına göre gecikmiş mi (İŞKUR 6 sa, LinkedIn 12 sa, diğerleri 1 sa; +2 sa pay) */
+  /** Kaynağın kendi aralığına göre gecikmiş mi (İŞKUR 6 sa, Kamu İlan 3 sa, diğerleri 1 sa; +2 sa pay) */
   bayat: boolean;
 }
 
-const KAYNAK_ARALIK_SAAT: Record<string, number> = { iskur: 6, ilangov: 6, linkedin: 12, eleman: 3, kamuilan: 3, yerelyonetim: 3, jooble: 3, adalet: 6, osym: 6, iskurkamu: 6 };
+const KAYNAK_ARALIK_SAAT: Record<string, number> = { iskur: 6, ilangov: 6, kamuilan: 3, yerelyonetim: 3, adalet: 6, osym: 6, iskurkamu: 6 };
 
 function kaynakDurumlari(satirlar: Tarama[]): KaynakDurumu[] {
   const simdi = Date.now();
@@ -312,12 +314,26 @@ function KariyerUygulamasi() {
         .neq("karar", "ele")
         // Ads that left their source are hidden like an expired deadline (the row stays)
         .is("kariyer_ilanlar.kaldirildi", null)
+        // Public-sector ads only (see OZEL_SEKTOR_KAYNAKLARI in lib/kariyer.ts)
+        .not("kariyer_ilanlar.kaynak", "in", OZEL_KAYNAK_LISTESI)
+        .or(ISKUR_KAMU_KOSULU, { referencedTable: "kariyer_ilanlar" })
         .order("degerlendirildi", { ascending: false })
         .limit(200),
       // ~3 gün: 8 kaynak × saatlik koşu. 60 satır 7 saat ediyordu; 8 saatte bir taranan
       // LinkedIn'in başarılı satırı pencereden düşüp panel "taranmadı" diyordu, günlük sayaç da eksikti
-      supabase.from("kariyer_taramalar").select("*").not("kaynak", "in", "(nabiz,ozet)").order("baslangic", { ascending: false }).limit(600),
-      supabase.from("kariyer_eslesmeler").select("ilan_id", { count: "exact", head: true }),
+      // Scan rows of the private boards that are no longer scanned are left out, or the
+      // sources panel would show them as overdue forever
+      supabase
+        .from("kariyer_taramalar")
+        .select("*")
+        .not("kaynak", "in", `(nabiz,ozet,${OZEL_KAYNAK_LISTESI.slice(1, -1)})`)
+        .order("baslangic", { ascending: false })
+        .limit(600),
+      supabase
+        .from("kariyer_eslesmeler")
+        .select("ilan_id, kariyer_ilanlar!inner(kaynak)", { count: "exact", head: true })
+        .not("kariyer_ilanlar.kaynak", "in", OZEL_KAYNAK_LISTESI)
+        .or(ISKUR_KAMU_KOSULU, { referencedTable: "kariyer_ilanlar" }),
       supabase.from("kariyer_eslesmeler").select("ilan_id", { count: "exact", head: true }).not("basvuru_durumu", "is", null),
     ]);
     setToplamInceleme(n.count ?? null);
@@ -360,8 +376,10 @@ function KariyerUygulamasi() {
     const { data } = await supabase
       .from("kariyer_eslesmeler")
       .select(
-        "ilan_id, puan, gerekce, uyusan, uyusmayan, karar, geri_bildirim, geri_bildirim_notu, risk, uyarilar, basvuru_durumu, basvuru_ts, basvuru_hatirlatma, degerlendirildi, kariyer_ilanlar(baslik, sirket, sehir, url, kaynak, son_basvuru, kaldirildi)"
+        "ilan_id, puan, gerekce, uyusan, uyusmayan, karar, geri_bildirim, geri_bildirim_notu, risk, uyarilar, basvuru_durumu, basvuru_ts, basvuru_hatirlatma, degerlendirildi, kariyer_ilanlar!inner(baslik, sirket, sehir, url, kaynak, son_basvuru, kaldirildi)"
       )
+      .not("kariyer_ilanlar.kaynak", "in", OZEL_KAYNAK_LISTESI)
+      .or(ISKUR_KAMU_KOSULU, { referencedTable: "kariyer_ilanlar" })
       .order("degerlendirildi", { ascending: false })
       .limit(300);
     setTumu(
@@ -1959,22 +1977,8 @@ function ProfilEkrani({ satir, onKaydedildi }: { satir: ProfilSatiri | null; onK
             <ListeAlani etiket="İstemediklerin" deger={profil.istemez} onChange={(v) => setProfil({ ...profil, istemez: v })} />
             <ListeAlani etiket="Güçlü yanların" deger={profil.guclu} onChange={(v) => setProfil({ ...profil, guclu: v })} />
 
-            <details className="group rounded-xl bg-white/[0.03] px-3.5">
-              <summary
-                className={`flex min-h-11 cursor-pointer list-none items-center gap-2 rounded-lg text-[13px] text-[var(--k-t2)] transition-colors hover:text-[var(--k-t1)] ${ODAK}`}
-              >
-                <span className="min-w-0 flex-1">Arama terimleri ({profil.aramaTerimleri.length}) — iş sitelerinde bunlar aranıyor</span>
-                <ChevronDown size={14} aria-hidden className="flex-shrink-0 transition-transform duration-150 group-open:rotate-180 motion-reduce:transition-none" />
-              </summary>
-              <div className="pb-3 pt-1">
-                <ListeAlani
-                  etiket="Terimler"
-                  aciklama="Her satır bir arama. Türkçe ve İngilizce karışık olabilir; LinkedIn'de İngilizce başlık çok."
-                  deger={profil.aramaTerimleri}
-                  onChange={(v) => setProfil({ ...profil, aramaTerimleri: v })}
-                />
-              </div>
-            </details>
+            {/* The search-terms editor was here. Since 08.12.2026 only official public-sector
+                sites are read, and they are read whole: nothing searches by term any more. */}
           </div>
         </section>
       )}

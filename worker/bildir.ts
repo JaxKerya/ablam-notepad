@@ -13,7 +13,7 @@
 
 import { Resend } from "resend";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { kalanGun, kaynakEtiketi, sonBasvuruMetni, takipGerekli, type BasvuruDurumu } from "../lib/kariyer";
+import { ISKUR_KAMU_KOSULU, kalanGun, kaynakEtiketi, OZEL_KAYNAK_LISTESI, sonBasvuruMetni, takipGerekli, type BasvuruDurumu } from "../lib/kariyer";
 
 const OZET_SAATI = 18; // Türkiye saati — bu saatten sonra, günde bir kez
 
@@ -144,6 +144,9 @@ async function bekleyenler(db: SupabaseClient, karar: "bildir" | "ozet"): Promis
     .select("ilan_id, puan, gerekce, uyusan, uyusmayan, risk, uyarilar, kariyer_ilanlar!inner(baslik, sirket, sehir, url, kaynak, son_basvuru)")
     // A digest can wait up to a day; by then a Careerjet ad may be gone (dead link)
     .is("kariyer_ilanlar.kaldirildi", null)
+    // Public-sector ads only: matches left over from the private job boards are never mailed
+    .not("kariyer_ilanlar.kaynak", "in", OZEL_KAYNAK_LISTESI)
+    .or(ISKUR_KAMU_KOSULU, { referencedTable: "kariyer_ilanlar" })
     .eq("karar", karar)
     .is("bildirildi", null)
     .order("puan", { ascending: false })

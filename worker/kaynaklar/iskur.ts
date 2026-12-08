@@ -16,7 +16,7 @@
 // uyarı gönderiyor (bkz. worker/ana.ts).
 
 import { chromium, type Browser, type Page } from "playwright-core";
-import type { HamIlan } from "../../lib/kariyer";
+import { ISKUR_KAMU_ISARETI, type HamIlan } from "../../lib/kariyer";
 
 const ARAMA_SAYFASI = "https://esube.iskur.gov.tr/Istihdam/AcikIsIlanAra.aspx";
 const DETAY_SAYFASI = "https://esube.iskur.gov.tr/Istihdam/AcikIsIlanDetay.aspx";
@@ -27,14 +27,17 @@ const SAYFA_SINIRI = 5; // terim başına en fazla kaç sonuç sayfası (3'tü; 
 // and an empty term (13 ads on a single page, measured 12.11.2026), instead of
 // repeating every term against it. The page limit is only a runaway guard:
 // 20 pages x 15 rows = 300 ads, far above anything Kamu has shown.
+//
+// Since 08.12.2026 ONLY the Kamu search runs (user decision: public-sector ads
+// only). The per-term Özel Sektör searches were removed from iskurTara; terimTara
+// still knows how to run one.
 type IsyeriTuru = "Özel" | "Kamu";
 const KAMU_RADYOSU = 'input[name="ctl04$IsyeriTuruRadios"][value="kamuRadio"]';
 const KAMU_SAYFA_SINIRI = 20;
 /** Scorer-visible marker; also the whole description when the detail page could not be read. */
-const KAMU_ISARETI = "İşyeri türü: Kamu";
+const KAMU_ISARETI = ISKUR_KAMU_ISARETI;
 
 export interface IskurSecenekleri {
-  aramaTerimleri: string[];
   /** İŞKUR'un il listesindeki adlar (büyük harf, ör. "İSTANBUL"). Boşsa tüm iller. Her il ayrı arama. */
   iller?: string[];
   /** Kimlikleri bilinen ilanların detayı açılmaz */
@@ -67,7 +70,7 @@ export async function tarayiciAc(): Promise<Browser> {
 }
 
 export async function iskurTara(secenekler: IskurSecenekleri): Promise<IskurSonucu> {
-  const { aramaTerimleri, iller = [], bilinenKimlikler, detaySiniri = 60 } = secenekler;
+  const { iller = [], bilinenKimlikler, detaySiniri = 60 } = secenekler;
   const log = secenekler.log ?? (() => {});
   const tarayici = await tarayiciAc();
   const baglam = await tarayici.newContext({ locale: "tr-TR" });
@@ -159,15 +162,14 @@ export async function iskurTara(secenekler: IskurSecenekleri): Promise<IskurSonu
   }
 
   try {
-    // İŞKUR arama formu tek il alıyor; birden fazla şehir = terim x il arama.
-    // Kamu searches run first: they are the ads the user wants most, and the
-    // detail budget (detaySiniri) is shared, so they must not be starved by
-    // the broader Özel terms.
+    // İŞKUR arama formu tek il alıyor; birden fazla şehir = il başına bir arama.
+    // Only the Kamu workplace filter, with an empty term (see the note at the top).
     const ilListesi = iller.length ? iller : [null];
-    const aramalar: { terim: string; il: string | null; isyeriTuru: IsyeriTuru }[] = [
-      ...ilListesi.map((il) => ({ terim: "", il, isyeriTuru: "Kamu" as const })),
-      ...ilListesi.flatMap((il) => aramaTerimleri.map((terim) => ({ terim, il, isyeriTuru: "Özel" as const }))),
-    ];
+    const aramalar: { terim: string; il: string | null; isyeriTuru: IsyeriTuru }[] = ilListesi.map((il) => ({
+      terim: "",
+      il,
+      isyeriTuru: "Kamu" as const,
+    }));
     const basarisiz: string[] = [];
     for (const { terim, il, isyeriTuru } of aramalar) {
       const ad = isyeriTuru === "Kamu" ? "Kamu ilanları" : terim;
