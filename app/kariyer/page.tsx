@@ -9,9 +9,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  CircleCheck,
   CircleCheckBig,
-  ExternalLink,
   ListChecks,
   Loader2,
   Plus,
@@ -47,7 +45,6 @@ import {
   okunurYazim,
   sadelestir,
   sehirleriDogrula,
-  sonBasvuruMetni,
   takipGerekli,
   tarihMetni,
   type BasvuruDurumu,
@@ -1350,90 +1347,138 @@ function EslesmeKarti({
   const il = sehir ? okunurYazim(sehir) : "";
   // The post she can apply to is the headline; announcement titles rarely name it
   const baslik = kadro ?? kisaBaslik(e.ilan.baslik, sirket);
-  // One line each: what the post asks, what she meets, what stands in the way, how to apply.
-  // Only uyusan gets the check mark: the post's terms are not confirmed to be hers.
-  // With the post named, labels that only repeat it ("KPSS P93 78", "Kadın kadrosu") stay in the details.
-  const kadroSade = kadro ? sadelestir(kadro) : "";
-  const tekrar = (u: string) =>
-    !!sart && (/ön ?lisans|kpss|p ?93/i.test(u) || sadelestir(u).split(" ").some((k) => k.length > 3 && kadroSade.includes(k)));
-  const uyan = e.uyusan.filter((u) => !tekrar(u)).slice(0, 2).join(" · ");
-  const engeller = [...e.uyusmayan, ...(ek.dogrula ?? []).map((d) => `Kontrol et: ${d}`)];
-  const engel = engeller.length > 1 ? `${engeller[0]} · ${engeller.length - 1} madde daha` : (engeller[0] ?? "");
-  const nasil = [ek.basvuruYolu ? `Başvuru: ${ek.basvuruYolu}` : "", ek.sinavTarihi ? `sınav ${kisaGun(ek.sinavTarihi)}` : ""].filter(Boolean).join(" · ");
+  const uyan = e.uyusan.join(", ");
+  const dogrula = ek.dogrula ?? [];
+  const nasil = [ek.basvuruYolu, ek.sinavTarihi ? `sınav ${kisaGun(ek.sinavTarihi)}` : ""].filter(Boolean).join(" · ");
+  // The face carries one line about fit; everything else opens under it
+  const uyari = e.uyusmayan.length
+    ? `Uymayan: ${e.uyusmayan.join(", ")}`
+    : dogrula.length
+      ? `Başvurmadan önce ${dogrula.length} şeyi kontrol et`
+      : "";
+  const sonGun =
+    kalan === null ? "" : kalan < 0 ? "Süresi geçti" : kalan === 0 ? "Bugün son gün" : kalan === 1 ? "Yarın son gün" : kalan <= 3 ? `Son ${kalan} gün` : `Son gün ${kisaGun(e.ilan.son_basvuru!)}`;
   const orta = !!e.risk && !kritik;
   const halka = kritik ? "ring-rose-300/30" : basvurdu ? "ring-[var(--accent)]/25" : "ring-[var(--k-hair)]";
-  const kunye = [kaynakEtiketi(e.ilan.kaynak), `${tarihMetni(e.degerlendirildi)} bulundu`, sonBasvuruMetni(e.ilan.son_basvuru)].filter(Boolean).join(" · ");
+  const kunye = [`Uyum ${e.puan}/100`, kaynakEtiketi(e.ilan.kaynak), `${tarihMetni(e.degerlendirildi)} bulundu`].join(" · ");
+  const satirlar: [string, string][] = [
+    ["Uyan", uyan],
+    ["Uymayan", e.uyusmayan.join(", ")],
+    ["Şart", sart ?? ""],
+    ["Başvuru", nasil],
+    ["Son gün", kalan !== null && kalan >= 0 ? `${kisaGun(e.ilan.son_basvuru!)} · ${kalan === 0 ? "bugün" : `${kalan} gün kaldı`}` : ""],
+    ["Belgeler", ek.belgeler?.join(", ") ?? ""],
+  ];
 
   return (
     // Applied cards differ by ring and button only: a lighter ground washed the small text out
-    <article className={`rounded-2xl bg-[var(--k-card)] p-4 ring-1 sm:p-5 ${halka}`}>
-      <div className="flex items-start gap-3 sm:gap-4">
-        {/* 1: last day, always in the same place so dates line up down the list */}
-        <SonGunKutusu gun={e.ilan.son_basvuru} kalan={kalan} />
+    <article className={`rounded-2xl bg-[var(--k-card)] p-4 ring-1 ${halka}`}>
+      {/* 1: what she can apply to */}
+      <h3 className="break-words text-[15.5px] font-semibold leading-[21px] text-[var(--k-t1)]">
+        {e.ilan.url ? (
+          <a
+            href={e.ilan.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className={`line-clamp-2 rounded-sm transition-colors hover:text-[var(--accent-light)] ${ODAK}`}
+          >
+            {baslik}
+            <span className="sr-only"> (yeni sekmede açılır)</span>
+          </a>
+        ) : (
+          <span className="line-clamp-2">{baslik}</span>
+        )}
+      </h3>
 
-        {/* 2: who, what, and whether it fits */}
-        <div className="min-w-0 flex-1">
-          <p className="flex items-baseline gap-2 text-[12.5px] leading-[18px] text-[var(--k-t2)]">
-            {/* The institution truncates first, the city stays readable */}
-            <span className="flex min-w-0 flex-1">
-              {yeni && <span className="flex-shrink-0 whitespace-pre font-semibold text-[var(--accent-light)]">Yeni · </span>}
-              {(kurum || !il) && <span className="min-w-0 truncate">{kurum || kaynakEtiketi(e.ilan.kaynak)}</span>}
-              {il && <span className="max-w-[55%] flex-shrink-0 truncate whitespace-pre">{kurum ? ` · ${il}` : il}</span>}
-            </span>
-            <span className={`flex-shrink-0 tabular-nums ${e.karar === "bildir" ? "font-semibold text-[var(--accent-light)]" : ""}`}>
-              <span aria-hidden>Uyum {e.puan}</span>
-              <span className="sr-only">Uyum {e.puan}/100</span>
-            </span>
+      {/* 2: who and by when; the institution truncates first */}
+      <p className="mt-0.5 flex text-[13px] leading-[19px] text-[var(--k-t2)]">
+        {yeni && <span className="flex-shrink-0 whitespace-pre font-semibold text-[var(--accent-light)]">Yeni · </span>}
+        {(kurum || !il) && <span className="min-w-0 truncate">{kurum || kaynakEtiketi(e.ilan.kaynak)}</span>}
+        {il && <span className="max-w-[40%] flex-shrink-0 truncate whitespace-pre">{kurum ? ` · ${il}` : il}</span>}
+        {sonGun && (
+          <span className={`flex-shrink-0 whitespace-pre ${kalan !== null && kalan <= 3 ? "font-semibold text-amber-200" : ""}`}> · {sonGun}</span>
+        )}
+      </p>
+
+      {kritik && <UyariSeridi risk={e.risk!} uyarilar={e.uyarilar} className="mt-2" />}
+
+      {/* 3: one line about fit, which opens the details */}
+      <button
+        type="button"
+        onClick={() => setGerekceAcik((a) => !a)}
+        aria-expanded={gerekceAcik}
+        aria-controls={ayrintiId}
+        className={`-mx-2 mt-1 flex h-9 w-[calc(100%+1rem)] items-center gap-1.5 rounded-lg px-2 text-left text-[13px] transition-colors hover:bg-white/[0.04] ${ODAK}`}
+      >
+        {uyari || orta ? (
+          <>
+            <TriangleAlert size={14} aria-hidden className="flex-shrink-0 text-amber-200" />
+            <span className="min-w-0 truncate text-amber-200">{orta ? "Şüpheli noktalar var, kontrol et" : uyari}</span>
+          </>
+        ) : (
+          <span className="text-[var(--k-t2)]">Ayrıntılar</span>
+        )}
+        {(uyari || orta) && <span className="sr-only">, ayrıntılar</span>}
+        <ChevronDown
+          size={16}
+          aria-hidden
+          className={`ml-auto flex-shrink-0 text-[var(--k-t2)] transition-transform duration-150 motion-reduce:transition-none ${gerekceAcik ? "rotate-180" : ""}`}
+        />
+      </button>
+
+      {gerekceAcik && (
+        <div id={ayrintiId} className="mb-3 mt-1 space-y-2.5 rounded-xl bg-[var(--k-card-open)] p-3 text-[13px] leading-5 text-[var(--k-t2)]">
+          {e.gerekce && <p className="text-[var(--k-t1)]">{e.gerekce}</p>}
+          {dogrula.length > 0 && (
+            <div className="text-amber-200">
+              {/* Already the line above when nothing is missing */}
+              {(e.uyusmayan.length > 0 || orta) && <p className="font-medium">Başvurmadan önce kontrol et</p>}
+              <ul className="list-disc pl-4">
+                {dogrula.map((d) => (
+                  <li key={d}>{d}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {orta && <UyariSeridi risk={e.risk!} uyarilar={e.uyarilar} />}
+          <dl className="space-y-1">
+            {satirlar
+              .filter(([, deger]) => deger)
+              .map(([ad, deger]) => (
+                <div key={ad} className="flex gap-2">
+                  <dt className="w-[68px] flex-shrink-0 text-[var(--k-t3)]">{ad}</dt>
+                  <dd className="min-w-0 break-words">{deger}</dd>
+                </div>
+              ))}
+          </dl>
+          {/* The headline is shortened or is the fitting post; the official title stays readable here */}
+          <p className="break-words text-[12px] leading-[17px] text-[var(--k-t3)]">
+            {[e.ilan.baslik, sirket && !sadelestir(e.ilan.baslik).includes(sadelestir(sirket)) ? okunurYazim(sirket) : "", il].filter(Boolean).join(" · ")}
+            <span className="mt-0.5 block">{kunye}</span>
+            {e.kopyalar && e.kopyalar.length > 0 && (
+              <span className="mt-0.5 block">
+                Aynı ilan ayrıca:{" "}
+                {e.kopyalar.map((k, i) => (
+                  <span key={`${k.kaynak}-${i}`}>
+                    {i > 0 && ", "}
+                    {k.url ? (
+                      <a href={k.url} target="_blank" rel="noopener noreferrer" className={`rounded-sm text-[var(--k-t2)] underline underline-offset-2 hover:text-[var(--k-t1)] ${ODAK}`}>
+                        {kaynakEtiketi(k.kaynak)}
+                        <span className="sr-only"> (yeni sekmede açılır)</span>
+                      </a>
+                    ) : (
+                      kaynakEtiketi(k.kaynak)
+                    )}
+                  </span>
+                ))}
+              </span>
+            )}
           </p>
-          <h3 className="mt-0.5 break-words text-[16px] font-semibold leading-[22px] text-[var(--k-t1)]">
-            {kadro && <span className="sr-only">Kadro: </span>}
-            {e.ilan.url ? (
-              <a
-                href={e.ilan.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className={`line-clamp-3 rounded-sm transition-colors hover:text-[var(--accent-light)] ${ODAK}`}
-              >
-                {baslik}
-                <span className="sr-only"> (yeni sekmede açılır)</span>
-              </a>
-            ) : (
-              <span className="line-clamp-3">{baslik}</span>
-            )}
-          </h3>
-          {sart && <p className="mt-0.5 text-[13px] leading-[19px] text-[var(--k-t2)]">İstenen: {sart}</p>}
-
-          <ul className="mt-1.5 space-y-0.5 text-[13px] leading-[19px]">
-            {uyan && (
-              <li className="flex gap-1.5 text-[var(--accent-light)]">
-                <Check size={14} aria-hidden className="mt-[2.5px] flex-shrink-0" />
-                <span className="sr-only">Uyuyor: </span>
-                <span className="min-w-0">{uyan}</span>
-              </li>
-            )}
-            {engel && (
-              <li className="flex gap-1.5 text-amber-200">
-                <TriangleAlert size={14} aria-hidden className="mt-[2.5px] flex-shrink-0" />
-                <span className="sr-only">Dikkat: </span>
-                <span className="min-w-0">{engel}</span>
-              </li>
-            )}
-            {nasil && (
-              <li className="flex gap-1.5 text-[var(--k-t2)]">
-                <Send size={14} aria-hidden className="mt-[2.5px] flex-shrink-0" />
-                <span className="min-w-0">{nasil}</span>
-              </li>
-            )}
-            {!uyan && !engel && !sart && e.gerekce && <li className="line-clamp-2 text-[var(--k-t2)]">{e.gerekce}</li>}
-          </ul>
         </div>
-      </div>
+      )}
 
-      {kritik && <UyariSeridi risk={e.risk!} uyarilar={e.uyarilar} className="mt-3" />}
-      {orta && <UyariSeridi risk={e.risk!} uyarilar={e.uyarilar} className="mt-3" />}
-
-      {/* 3: actions. Reading the ad comes first; "applied" follows it */}
-      <div className="mt-3 flex items-center gap-2">
+      {/* 4: actions. On an applied card the two opinions are hidden (they are locked anyway) */}
+      <div className="mt-1 flex items-center gap-2">
         {e.ilan.url && (
           // Same link as the title, so it stays out of the tab order
           <a
@@ -1442,10 +1487,9 @@ function EslesmeKarti({
             rel="noopener noreferrer"
             tabIndex={-1}
             aria-hidden
-            className="flex h-11 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)]/12 px-2 text-[13.5px] font-semibold text-[var(--accent-light)] ring-1 ring-[var(--accent)]/35 transition-colors hover:bg-[var(--accent)]/20"
+            className="flex h-10 min-w-0 flex-1 items-center justify-center rounded-xl bg-[var(--accent)]/12 px-2 text-[13.5px] font-semibold text-[var(--accent-light)] transition-colors hover:bg-[var(--accent)]/20 sm:flex-none sm:px-7"
           >
             İlanı aç
-            <ExternalLink size={14} aria-hidden className="flex-shrink-0 max-[369px]:hidden" />
           </a>
         )}
         <EylemDugmesi
@@ -1456,56 +1500,33 @@ function EslesmeKarti({
             setPanelAcik(false);
             onBasvuru(e, !basvurdu);
           }}
-          Ikon={basvurdu ? CircleCheckBig : CircleCheck}
+          Ikon={basvurdu ? CircleCheckBig : null}
           etiket={basvurdu ? "Başvurdun" : "Başvurdum"}
         />
-      </div>
-
-      {/* 4: details on the left, her two opinions on the right, all quiet. On an applied card
-          the opinions are hidden (they are locked anyway). */}
-      <div className={`-mx-2 mt-1 flex min-h-10 items-center ${panelAcik || gerekceAcik ? "" : "-mb-2 sm:-mb-3"}`}>
-        <button
-          type="button"
-          onClick={() => setGerekceAcik((a) => !a)}
-          aria-expanded={gerekceAcik}
-          aria-controls={ayrintiId}
-          className={`flex h-10 flex-shrink-0 items-center gap-1 rounded-xl px-2 text-[12.5px] font-medium text-[var(--k-t2)] transition-colors hover:bg-white/[0.05] hover:text-[var(--k-t1)] ${ODAK}`}
-        >
-          Ayrıntılar
-          <ChevronDown
-            size={15}
-            aria-hidden
-            className={`flex-shrink-0 transition-transform duration-150 motion-reduce:transition-none ${gerekceAcik ? "rotate-180" : ""}`}
-          />
-        </button>
-        <div className="ml-auto flex min-w-0 items-center">
-          {basvurdu ? (
-            <p className="px-2 text-right text-[12px] leading-4 text-[var(--k-t2)]">{"Başvurularım'da · kaldırmak için yeniden bas"}</p>
-          ) : (
-            <>
-              <EylemDugmesi
-                sade
-                aktif={e.geri_bildirim === "ilgilendim" && !panelAcik}
-                onClick={() => {
-                  // Tek değer: biri seçilince öbürü düşer; açık sebep paneli de kapanır
-                  setPanelAcik(false);
-                  onGeriBildir(e, e.geri_bildirim === "ilgilendim" ? null : "ilgilendim");
-                }}
-                Ikon={ThumbsUp}
-                etiket="İlgimi çekti"
-              />
-              <EylemDugmesi
-                ref={uymazDugme}
-                sade
-                aktif={sonuk || panelAcik}
-                aktifSinif="bg-black/[0.18] text-[var(--k-t1)]"
-                onClick={ilgilenmedimTikla}
-                Ikon={ThumbsDown}
-                etiket="Bana uymaz"
-              />
-            </>
-          )}
-        </div>
+        {!basvurdu && (
+          <span className="ml-auto flex flex-shrink-0">
+            <EylemDugmesi
+              yalnizIkon
+              aktif={e.geri_bildirim === "ilgilendim" && !panelAcik}
+              onClick={() => {
+                // Tek değer: biri seçilince öbürü düşer; açık sebep paneli de kapanır
+                setPanelAcik(false);
+                onGeriBildir(e, e.geri_bildirim === "ilgilendim" ? null : "ilgilendim");
+              }}
+              Ikon={ThumbsUp}
+              etiket="İlgimi çekti"
+            />
+            <EylemDugmesi
+              ref={uymazDugme}
+              yalnizIkon
+              aktif={sonuk || panelAcik}
+              aktifSinif="bg-black/[0.18] text-[var(--k-t1)]"
+              onClick={ilgilenmedimTikla}
+              Ikon={ThumbsDown}
+              etiket="Bana uymaz"
+            />
+          </span>
+        )}
       </div>
 
       {panelAcik && !sonuk && (
@@ -1568,94 +1589,7 @@ function EslesmeKarti({
         </div>
       )}
 
-      {gerekceAcik && (
-        <div id={ayrintiId} className="mt-2 space-y-2.5 rounded-xl bg-[var(--k-card-open)] p-3">
-          {/* The card's headline is shortened or is the fitting post; the official title stays readable here */}
-          <p className="break-words text-[12.5px] leading-[18px] text-[var(--k-t2)]">
-            {e.ilan.baslik}
-            {(sirket || sehir) && <span className="block">{[sirket ? okunurYazim(sirket) : "", il].filter(Boolean).join(" · ")}</span>}
-          </p>
-          {e.gerekce && <p className="text-[13px] leading-5 text-[var(--k-t1)]">{e.gerekce}</p>}
-          {e.uyusan.length > 0 && (
-            <div>
-              <p className="text-[11.5px] text-[var(--k-t3)]">Uyanlar</p>
-              <div className="mt-1 flex flex-wrap gap-1">
-                {e.uyusan.map((u) => (
-                  <span key={"+" + u} className="h-6 max-w-full truncate rounded-full bg-[var(--accent)]/10 px-2 text-[12px] leading-6 text-[var(--accent-light)]/90">
-                    {u}
-                  </span>
-                ))}
-              </div>
-            </div>
-          )}
-          {e.uyusmayan.length > 0 && (
-            <div>
-              <p className="text-[11.5px] text-[var(--k-t3)]">Eksikler</p>
-              <div className="mt-1 flex flex-wrap gap-1">
-                {e.uyusmayan.map((u) => (
-                  <span key={"-" + u} className="h-6 max-w-full truncate rounded-full bg-white/[0.06] px-2 text-[12px] leading-6 text-[var(--k-t2)]">
-                    {u}
-                  </span>
-                ))}
-              </div>
-            </div>
-          )}
-          {!!(ek.belgeler?.length || ek.dogrula?.length) && (
-            <div className="space-y-1 text-[12.5px] leading-[18px] text-[var(--k-t2)]">
-              {ek.belgeler?.length ? <p>İstenen belgeler: {ek.belgeler.join(", ")}</p> : null}
-              {ek.dogrula?.length ? <p className="text-amber-200/90">Başvurmadan kontrol et: {ek.dogrula.join(" · ")}</p> : null}
-            </div>
-          )}
-          <p className="text-[12px] text-[var(--k-t3)]">{kunye}</p>
-          {e.kopyalar && e.kopyalar.length > 0 && (
-            <p className="text-[12px] leading-[18px] text-[var(--k-t3)]">
-              Aynı ilan ayrıca:{" "}
-              {e.kopyalar.map((k, i) => (
-                <span key={`${k.kaynak}-${i}`}>
-                  {i > 0 && ", "}
-                  {k.url ? (
-                    <a href={k.url} target="_blank" rel="noopener noreferrer" className={`rounded-sm text-[var(--k-t2)] underline underline-offset-2 hover:text-[var(--k-t1)] ${ODAK}`}>
-                      {kaynakEtiketi(k.kaynak)}
-                      <span className="sr-only"> (yeni sekmede açılır)</span>
-                    </a>
-                  ) : (
-                    kaynakEtiketi(k.kaynak)
-                  )}
-                </span>
-              ))}
-            </p>
-          )}
-        </div>
-      )}
     </article>
-  );
-}
-
-/** The card's deadline column: day, month and days left; warm when three days or fewer remain */
-function SonGunKutusu({ gun, kalan }: { gun: string | null; kalan: number | null }) {
-  const kutu = "flex w-[58px] flex-shrink-0 flex-col items-center rounded-xl px-1 py-2 text-center";
-  if (!gun || kalan === null || kalan < 0) {
-    return (
-      <div className={`${kutu} bg-white/[0.05] text-[11px] leading-[14px] text-[var(--k-t2)]`}>
-        {/* The page can stay open past midnight */}
-        <span>{kalan !== null && kalan < 0 ? "süresi" : "son gün"}</span>
-        <span className="mt-1">{kalan !== null && kalan < 0 ? "geçti" : "belli değil"}</span>
-      </div>
-    );
-  }
-  const t = new Date(`${gun.slice(0, 10)}T12:00:00Z`);
-  const ay = t.toLocaleDateString("tr-TR", { month: "short", timeZone: "UTC" });
-  const acil = kalan <= 3;
-  return (
-    <div className={`${kutu} ${acil ? "bg-amber-300/[0.14] text-amber-100" : "bg-white/[0.06] text-[var(--k-t2)]"}`}>
-      <span className="text-[11px] leading-[14px]">son gün</span>
-      <span className="text-[21px] font-semibold leading-[26px] tabular-nums text-[var(--k-t1)]">{t.getUTCDate()}</span>
-      <span className="text-[12px] leading-[15px] text-[var(--k-t1)]">{ay}</span>
-      <span className={`mt-1 whitespace-nowrap text-[11px] leading-[14px] ${acil ? "font-semibold" : ""}`}>
-        {kalan === 0 ? "bugün" : kalan === 1 ? "yarın" : `${kalan} gün`}
-        {kalan > 1 && <span className="sr-only"> kaldı</span>}
-      </span>
-    </div>
   );
 }
 
@@ -1800,8 +1734,8 @@ function BasvurularEkrani({
 }
 
 /**
- * Card action button; the icon drops below 370 px so the label fits. Default: 44 px, shares
- * the row's width. sade: quiet text button of the lower row. birincil: accent-tinted.
+ * Card action button. Default: labelled, shares the row's width on a phone. yalnizIkon:
+ * square; the label becomes its name and tooltip. birincil: accent-tinted.
  */
 function EylemDugmesi({
   aktif,
@@ -1809,38 +1743,38 @@ function EylemDugmesi({
   Ikon,
   etiket,
   birincil = false,
-  sade = false,
+  yalnizIkon = false,
   aktifSinif = "bg-[var(--accent)]/15 text-[var(--accent-light)]",
   ref,
 }: {
   aktif: boolean;
   onClick: () => void;
-  Ikon: typeof ThumbsUp;
+  Ikon: typeof ThumbsUp | null;
   etiket: string;
   birincil?: boolean;
-  sade?: boolean;
+  yalnizIkon?: boolean;
   aktifSinif?: string;
   ref?: React.Ref<HTMLButtonElement>;
 }) {
   const durum = birincil
-    ? aktif
-      ? "bg-[var(--accent)]/25 text-[var(--accent-light)]"
-      : "bg-[var(--accent)]/12 text-[var(--accent-light)] hover:bg-[var(--accent)]/20"
+    ? "bg-[var(--accent)]/25 text-[var(--accent-light)]"
     : aktif
       ? aktifSinif
-      : `${sade ? "" : "bg-white/[0.05]"} text-[var(--k-t2)] hover:bg-white/[0.08] hover:text-[var(--k-t1)]`;
+      : `${yalnizIkon ? "" : "bg-white/[0.05]"} text-[var(--k-t2)] hover:bg-white/[0.08] hover:text-[var(--k-t1)]`;
   return (
     <button
       ref={ref}
       type="button"
       onClick={onClick}
       aria-pressed={aktif}
-      className={`flex min-w-0 items-center justify-center rounded-xl px-2 font-medium leading-tight transition-colors ${
-        sade ? "h-10 gap-1 text-[12.5px]" : "h-11 flex-1 gap-1.5 text-[13.5px]"
+      aria-label={yalnizIkon ? etiket : undefined}
+      title={yalnizIkon ? etiket : undefined}
+      className={`flex h-10 items-center justify-center gap-1.5 rounded-xl text-[13.5px] font-medium transition-colors ${
+        yalnizIkon ? "w-10 flex-shrink-0" : "min-w-0 flex-1 px-2 sm:flex-none sm:px-6"
       } ${ODAK} ${durum}`}
     >
-      <Ikon size={sade ? 14 : 15} className="flex-shrink-0 max-[369px]:hidden" aria-hidden />
-      <span className="max-w-full truncate">{etiket}</span>
+      {Ikon && <Ikon size={yalnizIkon ? 16 : 15} className="flex-shrink-0" aria-hidden />}
+      {!yalnizIkon && <span className="truncate">{etiket}</span>}
     </button>
   );
 }
