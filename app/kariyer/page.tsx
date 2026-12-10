@@ -220,6 +220,13 @@ const cipSinifi = (aktif: boolean) =>
     aktif ? "bg-[var(--k-chip-on)] text-[var(--accent-light)]" : "bg-[var(--k-chip)] text-[var(--k-t2)] hover:bg-[var(--k-chip-hover)] hover:text-[var(--k-t1)]"
   }`;
 
+/**
+ * Every ad looked at so far. Old ads were cleaned out of the database, so the rows alone
+ * would undercount: the scan log's total up to this moment (18.09.2026 on, digest rows
+ * excluded) is the base, and the ads stored since are added to it.
+ */
+const BAKILAN_TABANI = { adet: 13_403, tarih: "2026-12-10T05:23:15Z" };
+
 /** Remembered open/closed choice for the "Daha az uygun" group */
 const ZAYIF_ANAHTARI = "kariyer-zayif-acik";
 
@@ -276,6 +283,8 @@ function KariyerUygulamasi() {
   /** Başvuru listesinin yüklendiği an — gün hesabı render içinde Date.now() çağırmasın */
   const [basvuruZamani, setBasvuruZamani] = useState(0);
   const [toplamInceleme, setToplamInceleme] = useState<number | null>(null);
+  /** All ads looked at since the start, private boards included (BAKILAN_TABANI) */
+  const [toplamBakilan, setToplamBakilan] = useState<number | null>(null);
   const [kaynaklar, setKaynaklar] = useState<KaynakDurumu[]>([]);
   /** Eşleşme sorgusu düştü — boş liste "ilan yok" gibi görünmesin (inceleme bulgusu) */
   const [listeHatasi, setListeHatasi] = useState<string | null>(null);
@@ -320,7 +329,7 @@ function KariyerUygulamasi() {
   };
 
   const getir = useCallback(async () => {
-    const [p, e, t, n, b] = await Promise.all([
+    const [p, e, t, n, b, y] = await Promise.all([
       supabase.from("kariyer_profil").select("*").eq("id", 1).maybeSingle(),
       supabase
         .from("kariyer_eslesmeler")
@@ -351,7 +360,9 @@ function KariyerUygulamasi() {
         .not("kariyer_ilanlar.kaynak", "in", OZEL_KAYNAK_LISTESI)
         .or(ISKUR_KAMU_KOSULU, { referencedTable: "kariyer_ilanlar" }),
       supabase.from("kariyer_eslesmeler").select("ilan_id", { count: "exact", head: true }).not("basvuru_durumu", "is", null),
+      supabase.from("kariyer_ilanlar").select("id", { count: "exact", head: true }).gt("gorulme", BAKILAN_TABANI.tarih),
     ]);
+    setToplamBakilan(y.count != null ? BAKILAN_TABANI.adet + y.count : null);
     setToplamInceleme(n.count ?? null);
     setBasvuruSayisi(b.count ?? 0);
     setYuklenmeZamani(Date.now());
@@ -672,6 +683,7 @@ function KariyerUygulamasi() {
             onProfileGit={() => setSekme("profil")}
             onTumuGit={() => setSekme("tumu")}
             toplamInceleme={toplamInceleme}
+            toplamBakilan={toplamBakilan}
             kaynaklar={kaynaklar}
             listeHatasi={listeHatasi}
             bugun={bugun}
@@ -946,6 +958,7 @@ function EslesmeEkrani({
   onProfileGit,
   onTumuGit,
   toplamInceleme,
+  toplamBakilan,
   kaynaklar,
   listeHatasi,
   bugun,
@@ -964,6 +977,7 @@ function EslesmeEkrani({
   onProfileGit: () => void;
   onTumuGit: () => void;
   toplamInceleme: number | null;
+  toplamBakilan: number | null;
   kaynaklar: KaynakDurumu[];
   listeHatasi: string | null;
   bugun: { kaynak: number; yeni: number } | null;
@@ -1051,6 +1065,9 @@ function EslesmeEkrani({
                   }`
                 : "Siteler henüz kontrol edilmedi"}
             </p>
+            {toplamBakilan !== null && (
+              <p className="truncate text-[12px] leading-[18px] text-[var(--k-t2)]">Şimdiye kadar {toplamBakilan.toLocaleString("tr-TR")} ilana bakıldı</p>
+            )}
           </div>
           {tetik}
         </div>
