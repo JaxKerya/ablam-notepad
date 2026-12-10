@@ -14,6 +14,7 @@
 import { Resend } from "resend";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
+  acilacakKopya,
   ayniKurumGunu,
   ekDogrula,
   duyuruGruplari,
@@ -273,6 +274,8 @@ interface KopyaAdayi extends DuyuruBilgisi {
   id: string;
   bildirildi: string | null;
   karar: string | null;
+  /** null when the ad left its source (the link is dead) */
+  url: string | null;
 }
 
 /** Stored public ads sharing a deadline day with the waiting ones, with their notified stamp */
@@ -281,7 +284,7 @@ async function kopyaAdaylari(db: SupabaseClient, liste: EslesmeSatiri[]): Promis
   if (!gunler.length) return [];
   const { data, error } = await db
     .from("kariyer_ilanlar")
-    .select("id, kaynak, baslik, sirket, son_basvuru, kariyer_eslesmeler(bildirildi, karar)")
+    .select("id, kaynak, baslik, sirket, son_basvuru, url, kaldirildi, kariyer_eslesmeler(bildirildi, karar)")
     .in("son_basvuru", gunler)
     .not("kaynak", "in", OZEL_KAYNAK_LISTESI)
     .neq("kaynak", "iskur")
@@ -290,7 +293,7 @@ async function kopyaAdaylari(db: SupabaseClient, liste: EslesmeSatiri[]): Promis
   if (error) throw new Error(`kopya adayları okunamadı: ${error.message}`);
   return (data ?? []).map((r) => {
     const e = (Array.isArray(r.kariyer_eslesmeler) ? r.kariyer_eslesmeler[0] : r.kariyer_eslesmeler) as { bildirildi: string | null; karar: string | null } | null;
-    return { id: r.id, kaynak: r.kaynak, baslik: r.baslik, sirket: r.sirket, son_basvuru: r.son_basvuru, bildirildi: e?.bildirildi ?? null, karar: e?.karar ?? null };
+    return { id: r.id, kaynak: r.kaynak, baslik: r.baslik, sirket: r.sirket, son_basvuru: r.son_basvuru, bildirildi: e?.bildirildi ?? null, karar: e?.karar ?? null, url: r.kaldirildi ? null : r.url };
   });
 }
 
@@ -340,8 +343,12 @@ async function kopyalariAyikla(
     const kalan = gonderilmis ? null : sirali[0];
     for (const a of sirali) if (a !== kalan) (gonderilmis ? oncedenGiden : eslik).push(a.id);
     if (kalan) {
+      // The best-scored copy is sent; its link opens the site that serves her best
+      const acilan = acilacakKopya(g.filter((a) => !sessiz.has(a.kaynak))) ?? kalan;
+      const e = bekleyen.get(kalan.id)!;
+      if (e.kariyer_ilanlar && acilan.url) e.kariyer_ilanlar = { ...e.kariyer_ilanlar, kaynak: acilan.kaynak, url: acilan.url };
       const etiketler = [
-        ...new Set(g.filter((a) => a.id !== kalan.id && a.kaynak !== kalan.kaynak && !sessiz.has(a.kaynak)).map((a) => kaynakEtiketi(a.kaynak))),
+        ...new Set(g.filter((a) => a.id !== acilan.id && a.kaynak !== acilan.kaynak && !sessiz.has(a.kaynak)).map((a) => kaynakEtiketi(a.kaynak))),
       ];
       if (etiketler.length) bekleyen.get(kalan.id)!.ayrica = etiketler;
     }
@@ -475,7 +482,8 @@ async function sonGunler(db: SupabaseClient, sessiz: Set<string>): Promise<{ sec
     // Rows come sorted by score, so the first qualifying copy is the best one
     const en = g.find((e) => (e.karar === "bildir" || e.karar === "ozet") && e.puan >= SON_GUNLER_EN_AZ_PUAN && !sessiz.has(e.kariyer_ilanlar?.kaynak ?? ""));
     if (!gonderildi || !en) continue;
-    secilen.push(en);
+    const acilan = acilacakKopya(g.flatMap((e) => (e.kariyer_ilanlar && !sessiz.has(e.kariyer_ilanlar.kaynak) ? [e.kariyer_ilanlar] : [])));
+    secilen.push(acilan && en.kariyer_ilanlar ? { ...en, kariyer_ilanlar: { ...en.kariyer_ilanlar, kaynak: acilan.kaynak, url: acilan.url } } : en);
     // The stamp goes on every copy so none comes back tomorrow
     damga.push(...g.map((e) => e.ilan_id));
   }

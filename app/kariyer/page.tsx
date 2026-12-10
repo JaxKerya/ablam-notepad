@@ -28,6 +28,7 @@ import { supabase } from "@/lib/supabase-browser";
 import { useToast } from "@/components/Toast";
 import BahceLogo, { MODUL_PALETLERI } from "@/components/BahceLogo";
 import {
+  acilacakKopya,
   BOS_PROFIL,
   kalanGun,
   KARIYER_ACIK,
@@ -477,7 +478,14 @@ function KariyerUygulamasi() {
       son_basvuru: e.ilan?.son_basvuru ?? null,
     })).map((grup) => {
       const [ana, ...diger] = [...grup].sort(once);
-      return diger.length ? { ...ana, kopyalar: diger.map((d) => ({ kaynak: d.ilan.kaynak, url: d.ilan.url })) } : ana;
+      if (!diger.length) return ana;
+      // The best-rated copy speaks for the group, but the links open the site that serves her best
+      const acilan = acilacakKopya(grup.map((x) => x.ilan)) ?? ana.ilan;
+      return {
+        ...ana,
+        ilan: { ...ana.ilan, kaynak: acilan.kaynak, url: acilan.url },
+        kopyalar: grup.filter((x) => x.ilan !== acilan).map((x) => ({ kaynak: x.ilan.kaynak, url: x.ilan.url })),
+      };
     });
     for (const e of kartlar) g[e.karar]?.push(e);
     // Inside each group: deadline within three days first (a 60 closing tomorrow must not

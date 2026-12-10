@@ -473,6 +473,19 @@ export function ayniDuyuruMu(a: DuyuruBilgisi, b: DuyuruBilgisi): boolean {
  * avukat call) and only ONE group; an ad that fits two groups stays alone. Order of
  * the input is kept inside each group; groups come in the order of their first ad.
  */
+/**
+ * Which site's copy of an announcement a link should open (user decision, 10.12.2026):
+ * where she can apply and read first. Kariyer Kapısı takes the application itself;
+ * İŞKUR Kamu opens a bare PDF; Kamu İlan has no address per ad and opens its home page.
+ */
+const SITE_SIRASI = ["kariyerkapisi", "ilangov", "yerelyonetim", "adalet", "osym", "iskur", "iskurkamu", "kamuilan"];
+
+/** The copy to open, by site; undefined when none has an address */
+export function acilacakKopya<T extends { kaynak: string; url?: string | null }>(kopyalar: T[]): T | undefined {
+  const sira = (k: T) => (SITE_SIRASI.includes(k.kaynak) ? SITE_SIRASI.indexOf(k.kaynak) : SITE_SIRASI.length);
+  return kopyalar.filter((k) => k.url).sort((a, b) => sira(a) - sira(b))[0];
+}
+
 export function duyuruGruplari<T>(ogeler: T[], bilgi: (o: T) => DuyuruBilgisi): T[][] {
   const gruplar: T[][] = [];
   for (const o of ogeler) {
