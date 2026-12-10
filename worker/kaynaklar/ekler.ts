@@ -278,7 +278,10 @@ export async function ekleriOku(adaylar: EkAdayi[], ayar: EkOkumaAyari): Promise
     const gorselIzinli = gorselKalan > 0 && GORSEL_DEGER.has(o.sinif);
     const sonuc = await belgeOku(veri, { rol: o.rol, etiket: `${ayar.etiket} (${o.ad.slice(0, 40)})`, log: ayar.log, gorselIzinli });
     if (sonuc.durum === "gorselOkundu") gorselKalan--;
-    kayit.push({ ...temel, tur: sonuc.tur, durum: sonuc.durum, karakter: sonuc.metin.length, ...(sonuc.neden ? { neden: sonuc.neden } : {}) });
+    // A scan this ad may not send to Claude (its class, or the per-ad limit) stays unread on
+    // every run: that is the limit, not a failed read worth another try (worker/yenidenoku.ts)
+    const sinirli = !gorselIzinli && (sonuc.durum === "taranmis" || sonuc.durum === "buyuk");
+    kayit.push({ ...temel, tur: sonuc.tur, durum: sinirli ? "sinir" : sonuc.durum, karakter: sonuc.metin.length, ...(sonuc.neden ? { neden: sonuc.neden } : {}) });
     if (!sonuc.metin) {
       eksikVar = true;
       ayar.log(`${ayar.etiket}: ek okunamadı (${o.ad.slice(0, 60)}): ${sonuc.neden ?? sonuc.durum}`);

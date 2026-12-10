@@ -1360,7 +1360,7 @@ function EslesmeKarti({
     kalan === null ? "" : kalan < 0 ? "Süresi geçti" : kalan === 0 ? "Bugün son gün" : kalan === 1 ? "Yarın son gün" : kalan <= 3 ? `Son ${kalan} gün` : `Son gün ${kisaGun(e.ilan.son_basvuru!)}`;
   const orta = !!e.risk && !kritik;
   const halka = kritik ? "ring-rose-300/30" : basvurdu ? "ring-[var(--accent)]/25" : "ring-[var(--k-hair)]";
-  const kunye = [`Uyum ${e.puan}/100`, kaynakEtiketi(e.ilan.kaynak), `${tarihMetni(e.degerlendirildi)} bulundu`].join(" · ");
+  const kunye = [kaynakEtiketi(e.ilan.kaynak), `${tarihMetni(e.degerlendirildi)} bulundu`].join(" · ");
   const satirlar: [string, string][] = [
     ["Uyan", uyan],
     ["Uymayan", e.uyusmayan.join(", ")],
@@ -1373,22 +1373,28 @@ function EslesmeKarti({
   return (
     // Applied cards differ by ring and button only: a lighter ground washed the small text out
     <article className={`rounded-2xl bg-[var(--k-card)] p-4 ring-1 ${halka}`}>
-      {/* 1: what she can apply to */}
-      <h3 className="break-words text-[15.5px] font-semibold leading-[21px] text-[var(--k-t1)]">
-        {e.ilan.url ? (
-          <a
-            href={e.ilan.url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className={`line-clamp-2 rounded-sm transition-colors hover:text-[var(--accent-light)] ${ODAK}`}
-          >
-            {baslik}
-            <span className="sr-only"> (yeni sekmede açılır)</span>
-          </a>
-        ) : (
-          <span className="line-clamp-2">{baslik}</span>
-        )}
-      </h3>
+      {/* 1: what she can apply to, and how well it fits */}
+      <div className="flex items-start gap-3">
+        <h3 className="min-w-0 flex-1 break-words text-[15.5px] font-semibold leading-[21px] text-[var(--k-t1)]">
+          {e.ilan.url ? (
+            <a
+              href={e.ilan.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={`line-clamp-2 rounded-sm transition-colors hover:text-[var(--accent-light)] ${ODAK}`}
+            >
+              {baslik}
+              <span className="sr-only"> (yeni sekmede açılır)</span>
+            </a>
+          ) : (
+            <span className="line-clamp-2">{baslik}</span>
+          )}
+        </h3>
+        <span className={`flex h-[21px] flex-shrink-0 items-center rounded-md px-1.5 text-[12px] font-semibold tabular-nums ${KARAR_STIL[e.karar]}`}>
+          <span aria-hidden>Uyum {e.puan}</span>
+          <span className="sr-only">Uyum {e.puan}/100</span>
+        </span>
+      </div>
 
       {/* 2: who and by when; the institution truncates first */}
       <p className="mt-0.5 flex text-[13px] leading-[19px] text-[var(--k-t2)]">

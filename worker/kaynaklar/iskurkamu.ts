@@ -54,6 +54,8 @@ const KURUM_SONU =
 
 export interface IskurKamuSecenekleri {
   bilinenKimlikler?: Set<string>;
+  /** Stored ads read again because their file could not be read (worker/yenidenoku.ts) */
+  tekrar?: ReadonlySet<string>;
   /** PDFs downloaded per run; the rest wait for the next run */
   detaySiniri?: number;
   /** For tests: fixed "today" */
@@ -192,7 +194,7 @@ export async function iskurKamuTara(secenekler: IskurKamuSecenekleri): Promise<{
   const tarayici = await tarayiciAc();
   try {
     const sayfa = await (await tarayici.newContext({ locale: "tr-TR" })).newPage();
-    return await tara(sayfa, { bilinenKimlikler, detaySiniri, bugun, log });
+    return await tara(sayfa, { bilinenKimlikler, tekrar: secenekler.tekrar ?? new Set(), detaySiniri, bugun, log });
   } finally {
     await tarayici.close().catch(() => {});
   }
@@ -200,7 +202,7 @@ export async function iskurKamuTara(secenekler: IskurKamuSecenekleri): Promise<{
 
 async function tara(
   sayfa: Page,
-  { bilinenKimlikler, detaySiniri, bugun, log }: { bilinenKimlikler: Set<string>; detaySiniri: number; bugun: Date; log: (m: string) => void }
+  { bilinenKimlikler, tekrar, detaySiniri, bugun, log }: { bilinenKimlikler: Set<string>; tekrar: ReadonlySet<string>; detaySiniri: number; bugun: Date; log: (m: string) => void }
 ): Promise<{ ilanlar: HamIlan[]; gorulen: number }> {
   const anaHtml = await htmlAl(sayfa, SAYFA);
   reddiDenetle(anaHtml);
@@ -238,6 +240,8 @@ async function tara(
 
   const suresiGecmemis = [...satirlar].filter(([, s]) => !s.bit || s.bit.getTime() >= bugun.getTime());
   const aktif = suresiGecmemis.filter(([, s]) => !sonucDuyurusuMu(s.baslik));
+  // New ads first: a retried file the firewall refuses must not cost the run a new one
+  const sirali = [...aktif.filter(([k]) => !tekrar.has(k)), ...aktif.filter(([k]) => tekrar.has(k))];
   if (aktif.length < suresiGecmemis.length) {
     log(`İŞKUR Kamu: ${suresiGecmemis.length - aktif.length} sonuç/aday listesi duyurusu atlandı (dosyası indirilmedi)`);
   }
@@ -246,7 +250,7 @@ async function tara(
   let pdfHatasi = 0;
   let reddedilen = 0;
   let taranmisSayisi = 0;
-  for (const [kimlik, s] of aktif) {
+  for (const [kimlik, s] of sirali) {
     if (bilinenKimlikler.has(kimlik)) continue;
     if (ilanlar.length >= detaySiniri) break;
 
@@ -267,8 +271,10 @@ async function tara(
         if (indirilen.durum === "reddedildi") {
           // Emitting the announcement now would put its id among the known ones
           // and the file would never be fetched again; leave it (and the rest,
-          // rather than keep knocking on a WAF that said no) to the next run
-          reddedilen++;
+          // rather than keep knocking on a WAF that said no) to the next run.
+          // A refused retry ends the retries only; the scan itself succeeded.
+          if (tekrar.has(kimlik)) log(`İŞKUR Kamu: yeniden denenen dosya reddedildi (${kisaBaslik})`);
+          else reddedilen++;
           break;
         }
         if (indirilen.durum === "dosyaDegil") {

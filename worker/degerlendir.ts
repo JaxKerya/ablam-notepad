@@ -155,7 +155,7 @@ function makulTarih(v: unknown): string | null {
  * the deadline and kept the model's real date out (that is only used when the source
  * gave none). A public call runs days to weeks; eight months ahead is a placeholder.
  */
-function kaynakTarihi(v: string | undefined): string | undefined {
+export function kaynakTarihi(v: string | undefined): string | undefined {
   const gun = v?.slice(0, 10);
   if (!gun || !/^\d{4}-\d{2}-\d{2}$/.test(gun)) return undefined;
   const t = Date.parse(gun + "T12:00:00Z");

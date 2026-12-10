@@ -35,6 +35,7 @@ import { iskurKamuTara } from "./kaynaklar/iskurkamu";
 import { bosOzet, ilanlariDegerlendir, yarimKalanlariTamamla, type DegerlendirmeOzeti } from "./degerlendir";
 import { bildirimleriGonder, kirilmaUyarisi, sessizSifirUyarisi } from "./bildir";
 import { kpssDuyurulariniIsle, kpssSonuclariniIsle } from "./kpss/yukle";
+import { tekrarOkunacaklar, tekrarOkunanlariYaz } from "./yenidenoku";
 
 const log = (m: string) => console.log(`[${new Date().toISOString().slice(11, 19)}] ${m}`);
 
@@ -50,6 +51,8 @@ interface TaramaBaglami {
   /** Boş = her yer. Kaynaklar her şehri ayrı arar. */
   sehirler: string[];
   bilinenKimlikler: Set<string>;
+  /** Stored ads left out of bilinenKimlikler so that their text is read again (yenidenoku.ts) */
+  tekrar: ReadonlySet<string>;
   log: (m: string) => void;
 }
 
@@ -139,7 +142,7 @@ const KAYNAKLAR: KaynakTanimi[] = [
     // like the İŞKUR job search. One page per province with announcements, plus a
     // PDF per new announcement (15 per run).
     enAzAralikDk: Number(process.env.ISKURKAMU_ARALIK_DK) || 360,
-    tara: (b) => iskurKamuTara({ bilinenKimlikler: b.bilinenKimlikler, log: b.log }),
+    tara: (b) => iskurKamuTara({ bilinenKimlikler: b.bilinenKimlikler, tekrar: b.tekrar, log: b.log }),
   },
 ];
 
@@ -266,20 +269,32 @@ async function kaynagiKos(db: Db, k: KaynakTanimi, profil: KariyerProfili, filtr
     tarama ? db.from("kariyer_taramalar").update({ bitis: new Date().toISOString(), ...alanlar }).eq("id", tarama.id) : Promise.resolve();
 
   try {
-    const sonuc = await k.tara({
-      sehirler: filtre.sehirler,
-      bilinenKimlikler: await bilinenKimlikleriOku(db, k.ad),
-      log,
+    const bilinenKimlikler = await bilinenKimlikleriOku(db, k.ad);
+    // Ads whose text could not be read are read again once a day (yenidenoku.ts): to the
+    // source they are unknown. Best effort, the scan itself must not depend on it.
+    const tekrar = await tekrarOkunacaklar(db, k.ad, filtre).catch((h) => {
+      log(`${k.etiket}: ${(h as Error).message}`);
+      return new Map() as Awaited<ReturnType<typeof tekrarOkunacaklar>>;
     });
-    log(`${k.etiket}: ${sonuc.gorulen} görüldü, ${sonuc.ilanlar.length} yeni`);
+    for (const kimlik of tekrar.keys()) bilinenKimlikler.delete(kimlik);
+    const sonuc = await k.tara({ sehirler: filtre.sehirler, bilinenKimlikler, tekrar: new Set(tekrar.keys()), log });
+    const yeniIlanlar = sonuc.ilanlar.filter((i) => !i.kaynakId || !tekrar.has(i.kaynakId));
+    log(`${k.etiket}: ${sonuc.gorulen} görüldü, ${yeniIlanlar.length} yeni`);
+    if (tekrar.size) {
+      const iyilesen = await tekrarOkunanlariYaz(db, tekrar, sonuc.ilanlar, log).catch((h) => {
+        log(`${k.etiket}: yeniden okunan metinler yazılamadı: ${(h as Error).message}`);
+        return 0;
+      });
+      log(`${k.etiket}: metni eksik ${tekrar.size} ilan yeniden denendi, ${iyilesen} tanesi okundu`);
+    }
     // A new "KPSS-<year>/<n> … Tercih Kılavuzu ve Tablolar" announcement: load its tables for the
     // Tercih Rehberi page. Catches and logs its own failures, so the scan goes on either way.
-    if (k.ad === "osym") await kpssDuyurulariniIsle(db, sonuc.ilanlar, log);
+    if (k.ad === "osym") await kpssDuyurulariniIsle(db, yeniIlanlar, log);
     // A round's results ("en küçük ve en büyük puanlar"): merged into the stored round automatically
     if (k.ad === "osym" && sonuc.sonucDuyurulari?.length) await kpssSonuclariniIsle(db, sonuc.sonucDuyurulari, log);
     if (sonuc.tumKimlikler) await kaybolanlariIsaretle(db, k.ad, sonuc.tumKimlikler, sonuc.arananlar);
 
-    const ozet = await ilanlariDegerlendir(db, sonuc.ilanlar, profil, filtre, log);
+    const ozet = await ilanlariDegerlendir(db, yeniIlanlar, profil, filtre, log);
     await kapat({
       bulunan: sonuc.gorulen,
       yeni: ozet.yeni,

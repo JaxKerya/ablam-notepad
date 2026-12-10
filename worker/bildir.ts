@@ -272,6 +272,7 @@ async function isaretleyipGonder(db: SupabaseClient, ids: string[], gonderim: ()
 interface KopyaAdayi extends DuyuruBilgisi {
   id: string;
   bildirildi: string | null;
+  karar: string | null;
 }
 
 /** Stored public ads sharing a deadline day with the waiting ones, with their notified stamp */
@@ -280,7 +281,7 @@ async function kopyaAdaylari(db: SupabaseClient, liste: EslesmeSatiri[]): Promis
   if (!gunler.length) return [];
   const { data, error } = await db
     .from("kariyer_ilanlar")
-    .select("id, kaynak, baslik, sirket, son_basvuru, kariyer_eslesmeler(bildirildi)")
+    .select("id, kaynak, baslik, sirket, son_basvuru, kariyer_eslesmeler(bildirildi, karar)")
     .in("son_basvuru", gunler)
     .not("kaynak", "in", OZEL_KAYNAK_LISTESI)
     .neq("kaynak", "iskur")
@@ -288,8 +289,8 @@ async function kopyaAdaylari(db: SupabaseClient, liste: EslesmeSatiri[]): Promis
     .limit(1000);
   if (error) throw new Error(`kopya adayları okunamadı: ${error.message}`);
   return (data ?? []).map((r) => {
-    const e = (Array.isArray(r.kariyer_eslesmeler) ? r.kariyer_eslesmeler[0] : r.kariyer_eslesmeler) as { bildirildi: string | null } | null;
-    return { id: r.id, kaynak: r.kaynak, baslik: r.baslik, sirket: r.sirket, son_basvuru: r.son_basvuru, bildirildi: e?.bildirildi ?? null };
+    const e = (Array.isArray(r.kariyer_eslesmeler) ? r.kariyer_eslesmeler[0] : r.kariyer_eslesmeler) as { bildirildi: string | null; karar: string | null } | null;
+    return { id: r.id, kaynak: r.kaynak, baslik: r.baslik, sirket: r.sirket, son_basvuru: r.son_basvuru, bildirildi: e?.bildirildi ?? null, karar: e?.karar ?? null };
   });
 }
 
@@ -330,9 +331,10 @@ async function kopyalariAyikla(
     // Another group of the same institution and day = several calls that day: hands off
     if (gruplar.some((h) => h !== g && ayniKurumGunu(h[0], g[0]))) continue;
     // An ad lifted to a strong match on re-scoring (olcum.yukseldi) is news even though a
-    // weaker mail about the announcement went out before
+    // weaker mail about the announcement went out before. Not when another copy already
+    // went out as a strong match: a scanned copy's text read a day later lifts it too.
     const yukselen = bu.some((a) => yukseldiMi(bekleyen.get(a.id)!));
-    const gonderilmis = !yukselen && g.some((a) => a.bildirildi && !bekleyen.has(a.id) && !sessiz.has(a.kaynak));
+    const gonderilmis = g.some((a) => a.bildirildi && !bekleyen.has(a.id) && !sessiz.has(a.kaynak) && (!yukselen || a.karar === "bildir"));
     // Best copy first: highest score, then the one seen first (stable)
     const sirali = [...bu].sort((a, b) => bekleyen.get(b.id)!.puan - bekleyen.get(a.id)!.puan);
     const kalan = gonderilmis ? null : sirali[0];
