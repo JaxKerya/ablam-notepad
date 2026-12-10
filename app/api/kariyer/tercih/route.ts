@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { hataCevabi, kapiKontrol } from "@/lib/ders-server";
-import { durumDogrula, emsalOku, tabanOku, type OgrenimKodu, type TercihKadro, type TercihVerisi } from "@/lib/kpss-tercih";
+import { donemSirasi, durumDogrula, emsalOku, tabanOku, tercihKilavuzuDonemi, type OgrenimKodu, type TercihKadro, type TercihVerisi } from "@/lib/kpss-tercih";
 import { createServerSupabaseClient } from "@/lib/supabase-server";
 
 export const runtime = "nodejs";
@@ -16,10 +16,32 @@ function tabloYok(hata: { code?: string; message?: string }): boolean {
   return hata.code === "PGRST205" || hata.code === "42P01" || /could not find the table|relation "[^"]*" does not exist/i.test(hata.message ?? "");
 }
 
-/** "2026/2" -> 202602, so rounds sort by what they are, not by when they were (re)loaded; other shapes go last */
-function donemSirasi(donem: string): number {
-  const m = /^(\d{4})\/(\d{1,2})$/.exec(donem);
-  return m ? Number(m[1]) * 100 + Number(m[2]) : -1;
+type Supabase = ReturnType<typeof createServerSupabaseClient>;
+
+/** A round ÖSYM announced but whose tables are not stored (yet): the page says so and links the announcement */
+interface BekleyenDonem {
+  donem: string;
+  url: string;
+}
+
+/**
+ * The newest "KPSS-…: … Tercih Kılavuzu ve Tablolar" announcement the ÖSYM scan
+ * stored in the last 45 days (worker/kpss/yukle.ts retries for as long) whose
+ * round is not among `yuklu`. Without this the page would say "not published
+ * yet" while the week-long preference window runs and the loader keeps failing.
+ * Best effort: a failed read just means no notice.
+ */
+async function bekleyenDonem(supabase: Supabase, yuklu: string[]): Promise<BekleyenDonem | null> {
+  const esik = new Date(Date.now() - 45 * 86_400_000).toISOString();
+  const { data, error } = await supabase.from("kariyer_ilanlar").select("baslik, url").eq("kaynak", "osym").gte("gorulme", esik).limit(200);
+  if (error) return null;
+  let bulunan: BekleyenDonem | null = null;
+  for (const i of (data ?? []) as { baslik: string; url: string | null }[]) {
+    const donem = tercihKilavuzuDonemi(i.baslik);
+    if (!donem || yuklu.includes(donem) || !i.url || !/^https:\/\/(www\.)?osym\.gov\.tr\//i.test(i.url)) continue;
+    if (!bulunan || donemSirasi(donem) > donemSirasi(bulunan.donem)) bulunan = { donem, url: i.url };
+  }
+  return bulunan;
 }
 
 const nesne = (v: unknown): Record<string, unknown> =>
@@ -121,13 +143,14 @@ export async function GET(request: Request) {
     const supabase = createServerSupabaseClient();
     const liste = await supabase.from(TABLO).select("donem, yuklendi").order("yuklendi", { ascending: false });
     if (liste.error) {
-      if (tabloYok(liste.error)) return NextResponse.json(BOS);
+      if (tabloYok(liste.error)) return NextResponse.json({ ...BOS, bekleyen: await bekleyenDonem(supabase, []) });
       throw new Error(`Kılavuz okunamadı: ${liste.error.message}`);
     }
     // Newest round first. The worker refreshes `yuklendi` when it reloads an old round, so that
     // column only breaks ties: reloading 2026/1 must not make it the default again after 2026/2.
     const donemler = (liste.data ?? []).map((s) => String(s.donem)).sort((a, b) => donemSirasi(b) - donemSirasi(a));
-    if (!donemler.length) return NextResponse.json(BOS);
+    const bekleyen = await bekleyenDonem(supabase, donemler);
+    if (!donemler.length) return NextResponse.json({ ...BOS, bekleyen });
 
     const istenen = new URL(request.url).searchParams.get("donem")?.trim();
     const donem = istenen && donemler.includes(istenen) ? istenen : donemler[0];
@@ -143,6 +166,7 @@ export async function GET(request: Request) {
       durum: veri ? durumDogrula(satir.data?.durum) : null,
       kaynakUrl: typeof satir.data?.kaynak_url === "string" && /^https?:\/\//i.test(satir.data.kaynak_url) ? satir.data.kaynak_url : null,
       yuklendi: satir.data?.yuklendi ?? null,
+      bekleyen,
     });
   } catch (err) {
     return hataCevabi(err);

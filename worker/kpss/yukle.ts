@@ -16,8 +16,8 @@
 // so a new round is loaded the moment its guide is announced.
 //
 // Six requests per load (the page and five PDFs, about 2.2 MB in 2026/1),
-// sequential with pauses; a document that is refused is asked for once more
-// with other request headers. Nothing is written unless every check passes: a
+// sequential with pauses; a refused document fails the load (no retry under other
+// request headers, see BELGE_BASLIKLARI). Nothing is written unless every check passes: a
 // half-read table would tell the user she may list posts she cannot.
 
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -25,9 +25,10 @@ import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { HamIlan } from "../../lib/kariyer";
-import { durumDogrula, tabanOku, type TercihDurumu, type TercihKadro, type TercihVerisi } from "../../lib/kpss-tercih";
+import { donemSirasi, durumDogrula, tabanOku, tercihKilavuzuDonemi, type TercihDurumu, type TercihKadro, type TercihVerisi } from "../../lib/kpss-tercih";
 import { createServerSupabaseClient } from "../../lib/supabase-server";
-import { bekle, getir, nazikBekle } from "../kaynaklar/http";
+import { gelistiriciyeUyar } from "../bildir";
+import { bekle, getir, metneCevir, nazikBekle } from "../kaynaklar/http";
 import {
   BELGE_ADLARI,
   kilavuzAyristir,
@@ -76,11 +77,13 @@ function osymAdresi(url: string): string {
  * User-Agent with a block page ("Erişim Engellendi", sent with HTTP 200) and
  * serves clients that say what they are (curl, node) normally; measured
  * 25.11.2026. The announcement page on www.osym.gov.tr is fine with getir's
- * defaults, as the ÖSYM scanner shows. So the PDFs are requested without posing
- * as a browser first. That rule was measured from one address on one day, so
- * when the answer is not a PDF the other identity gets one try as well.
+ * defaults, as the ÖSYM scanner shows. So the PDFs are requested as what we are,
+ * and only that way: retrying a refused document under a browser identity would
+ * be getting past a block by changing headers, which this project does not do
+ * (09.12.2026). A refusal fails the load; the developer gets the alert e-mail
+ * (yuklemeHatasiniBildir) and the page links ÖSYM's own announcement meanwhile.
  */
-const BELGE_BASLIKLARI: Record<string, string>[] = [{ "user-agent": "node" }, {}];
+const BELGE_BASLIKLARI: Record<string, string>[] = [{ "user-agent": "node" }];
 
 const pdfMi = (bayt: Uint8Array) => Buffer.from(bayt.subarray(0, 5)).toString("latin1") === "%PDF-";
 
@@ -100,7 +103,7 @@ async function indir(url: string, basliklar: Record<string, string> = {}): Promi
   }
 }
 
-/** One document from ÖSYM's document host; throws when neither identity is served a PDF */
+/** One document from ÖSYM's document host; throws when no PDF is served */
 async function pdfIndir(url: string, ad: string): Promise<Uint8Array> {
   const sebepler: string[] = [];
   for (const basliklar of BELGE_BASLIKLARI) {
@@ -329,12 +332,6 @@ export function durumuDevret(eski: TercihDurumu, eskiVeri: EskiSozlukler, yeni: 
     }
   }
   return { durum, dusen };
-}
-
-/** "2026/2" -> 202602: rounds in the order they were held; anything else sorts first */
-function donemSirasi(donem: string): number {
-  const m = /^(\d{4})\/(\d{1,2})$/.exec(donem);
-  return m ? Number(m[1]) * 100 + Number(m[2]) : -1;
 }
 
 // --- Placement scores -------------------------------------------------------------
@@ -583,11 +580,95 @@ export async function kpssPuanlariYukle(db: SupabaseClient, donem: string, tablo
 
 // --- Scanner hook -----------------------------------------------------------------
 
-/** "KPSS-2026/2: Bazı Kamu Kurum ve Kuruluşlarının … Tercih Kılavuzu ve Tablolar" -> "2026/2"; null for anything else */
-export function tercihKilavuzuDonemi(baslik: string): string | null {
-  const b = sade(baslik);
-  const m = b.match(/\bkpss (20\d{2}) (\d{1,2})\b/);
-  return m && /bazi kamu kurum/.test(b) && /tercih kilavuzu/.test(b) && /tablo/.test(b) ? `${m[1]}/${Number(m[2])}` : null;
+// tercihKilavuzuDonemi lives in lib/kpss-tercih.ts: the Tercih Rehberi API uses it too
+export { tercihKilavuzuDonemi };
+
+/** Round -> Turkey day of the last alert. In memory: a restart may repeat one alert, which beats a new table. */
+const bildirilenHatalar = new Map<string, string>();
+
+/**
+ * A guide that is announced but cannot be read must not stay in the server log
+ * while the week-long preference window runs: the developer gets one e-mail per
+ * round per day (UYARI_EPOSTA only, never the user). The page meanwhile says the
+ * guide is out and links ÖSYM's announcement (app/api/kariyer/tercih).
+ */
+async function yuklemeHatasiniBildir(
+  anahtar: string,
+  url: string,
+  mesaj: string,
+  log: Log,
+  /** Wording for the results (score PDF) load; the guide load's wording when left out */
+  metinler?: { konu: string; aciklama: string; komut: string }
+): Promise<void> {
+  const gun = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Istanbul" }).format(new Date());
+  if (bildirilenHatalar.get(anahtar) === gun) return;
+  bildirilenHatalar.set(anahtar, gun);
+  const donem = anahtar;
+  const govde = metinler
+    ? `${metinler.aciklama}\n\nHata:\n${mesaj}\n\nDuyuru: ${url}\n\nElle yüklemek için:\n  ${metinler.komut}\n\n`
+    : `ÖSYM KPSS-${donem} tercih kılavuzunu yayımladı ama tablolar okunamadı; Tercih Rehberi bu dönemi gösteremiyor.\n\n` +
+      `Hata:\n${mesaj}\n\nDuyuru: ${url}\n\n` +
+      `Elle denemek için (veritabanına yazmaz):\n  npm run kpss:tercih -- "${url}" --dosya /tmp/kpss.json\n` +
+      `Sorun giderilince yüklemek için:\n  npm run kpss:tercih -- "${url}"\n\n`;
+  const gitti = await gelistiriciyeUyar(
+    metinler?.konu ?? `Ablam Kariyer: KPSS-${donem} tercih tabloları okunamadı`,
+    govde + `Tarayıcı her ÖSYM taramasında yeniden deniyor; bu uyarı günde en fazla bir kez gelir.`
+  ).catch((e) => {
+    log(`KPSS tercih: uyarı e-postası gönderilemedi: ${(e as Error).message}`);
+    return false;
+  });
+  if (!gitti) log("KPSS tercih: UYARI_EPOSTA tanımlı değil, yükleme hatası yalnızca loga yazıldı");
+}
+
+/**
+ * The "En Küçük ve En Büyük Puanlar (ÖN LİSANS)" link on a results announcement page.
+ * The file name changes every round (minmaxonl07012026.pdf, …-on-lsans-24zbk8tg.pdf),
+ * so it is found by the link text; null when the page has no such link.
+ */
+export function onlisansPuanBaglantisi(html: string, sayfaUrl: string): string | null {
+  for (const m of html.matchAll(/<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)) {
+    const metin = sade(metneCevir(m[2]));
+    if (/en kucuk ve en buyuk puanlar/.test(metin) && /\bon ?lisans\b/.test(metin)) {
+      try {
+        return new URL(m[1].replace(/&amp;/g, "&"), sayfaUrl).href;
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Called by the scanner after each ÖSYM scan with the results announcements of the
+ * last 45 days (worker/kaynaklar/osym.ts). For a round stored in kpss_tercih whose
+ * posts carry no results yet, reads the önlisans minimum/maximum score PDF from the
+ * announcement page and merges it (kpssPuanlariYukle), which also refreshes `emsal`
+ * on later rounds. Replaces the manual `--puanlar` step. A round that already has
+ * results is skipped without a request. Never throws.
+ */
+export async function kpssSonuclariniIsle(db: SupabaseClient, duyurular: { donem: string; url: string }[], log: Log): Promise<void> {
+  for (const { donem, url } of duyurular) {
+    try {
+      const kadrolar = await kadrolariOku(db, donem);
+      // Not stored (an old round) or already merged: nothing to do
+      if (!kadrolar.length || tabanliMi(kadrolar)) continue;
+      const sayfa = await indir(osymAdresi(url));
+      const pdfUrl = onlisansPuanBaglantisi(htmlCoz(sayfa.bayt, sayfa.icerikTuru), url);
+      if (!pdfUrl) throw new Error("duyuru sayfasında 'En Küçük ve En Büyük Puanlar (ÖN LİSANS)' bağlantısı yok");
+      const tablo = puanTablosuAyristir(await pdfOgeleri(await puanBelgesiOku(pdfUrl)));
+      const s = await kpssPuanlariYukle(db, donem, tablo, log);
+      log(`KPSS-${donem} yerleştirme sonuçları otomatik yüklendi: ${s.kadro} kadronun ${s.sonuclu} tanesinde`);
+    } catch (e) {
+      const mesaj = (e as Error).message;
+      log(`KPSS-${donem} yerleştirme sonuçları YÜKLENEMEDİ (${url}): ${mesaj}`);
+      await yuklemeHatasiniBildir(`puan:${donem}`, url, mesaj, log, {
+        konu: `Ablam Kariyer: KPSS-${donem} yerleştirme puanları okunamadı`,
+        aciklama: `ÖSYM KPSS-${donem} yerleştirme sonuçlarını açıkladı ama ön lisans en küçük/en büyük puan belgesi okunamadı; Tercih Rehberi'nin emsal puanları güncellenmedi.`,
+        komut: `npm run kpss:tercih -- --puanlar <ön lisans puan PDF adresi> --donem ${donem}`,
+      });
+    }
+  }
 }
 
 /** How long a stored announcement is retried: ÖSYM's list is scanned 45 days back, and a round is over well before */
@@ -632,7 +713,9 @@ export async function kpssDuyurulariniIsle(db: SupabaseClient, yeniIlanlar: HamI
         const s = await kpssTercihYukle(db, url, log);
         log(`KPSS tercih tablosu yüklendi: ${s.donem}, ${s.kadro} kadro`);
       } catch (e) {
-        log(`KPSS tercih tablosu YÜKLENEMEDİ (${donem}, ${url}): ${(e as Error).message}`);
+        const mesaj = (e as Error).message;
+        log(`KPSS tercih tablosu YÜKLENEMEDİ (${donem}, ${url}): ${mesaj}`);
+        await yuklemeHatasiniBildir(donem, url, mesaj, log);
       }
     }
   } catch (e) {

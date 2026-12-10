@@ -231,6 +231,259 @@ export function parmakIzi(ilan: Pick<HamIlan, "kaynak" | "kaynakId" | "baslik" |
   return [ilan.kaynak, sadelestir(ilan.baslik), sadelestir(ilan.sirket ?? ""), sadelestir(sehirAdi(ilan.sehir ?? ""))].join("|");
 }
 
+// --- Practical fields of a scored ad (prompt v2) ----------------------------------------
+
+/** What she needs to act on an ad without opening it; stored in kariyer_eslesmeler.olcum.ek */
+export interface IlanEki {
+  uygunKadro?: string;
+  basvuruYolu?: string;
+  belgeler?: string[];
+  sinavTarihi?: string;
+  dogrula?: string[];
+}
+
+const BASVURU_YOLLARI = ["e-Devlet", "Kariyer Kapısı", "şahsen", "posta", "kurum sitesi", "ÖSYM"];
+
+/** Model output (or a stored olcum.ek) -> IlanEki; null when nothing usable is in it */
+export function ekDogrula(ham: unknown): IlanEki | null {
+  const o = (ham && typeof ham === "object" ? ham : {}) as Record<string, unknown>;
+  const metin = (v: unknown, n: number) => (typeof v === "string" && v.trim() ? v.trim().slice(0, n) : undefined);
+  const liste = (v: unknown, adet: number) =>
+    Array.isArray(v) ? v.map((x) => metin(x, 60)).filter((x): x is string => !!x).slice(0, adet) : [];
+  const ek: IlanEki = {
+    uygunKadro: metin(o.uygunKadro, 80),
+    basvuruYolu: typeof o.basvuruYolu === "string" && BASVURU_YOLLARI.includes(o.basvuruYolu) ? o.basvuruYolu : undefined,
+    belgeler: liste(o.belgeler, 5),
+    sinavTarihi: typeof o.sinavTarihi === "string" && /^\d{4}-\d{2}-\d{2}$/.test(o.sinavTarihi) ? o.sinavTarihi : undefined,
+    dogrula: liste(o.dogrula, 3),
+  };
+  if (!ek.belgeler?.length) delete ek.belgeler;
+  if (!ek.dogrula?.length) delete ek.dogrula;
+  for (const k of Object.keys(ek) as (keyof IlanEki)[]) if (ek[k] === undefined) delete ek[k];
+  return Object.keys(ek).length ? ek : null;
+}
+
+// --- Card wording ------------------------------------------------------------------------
+
+/** Kept in capitals when an ALL-CAPS title is rewritten */
+const KISALTMALAR = new Set(
+  "KPSS TÜBA TCDD SGK MEB SSB YTB KVKK İŞKUR ÖSYM HSK DSİ PTT TRT MKE KGM TÜİK TÜBİTAK AFAD RTÜK BDDK SPK EPDK İSKİ İETT ASKİ İZSU TSE AB VHKİ TBMM DHMİ TEİAŞ TEDAŞ BOTAŞ TPAO ASELSAN TMO ESK GİH II III IV".split(" ")
+);
+const KUCUK_SOZCUKLER = new Set(["ve", "ile", "için", "veya", "ya", "da", "de"]);
+
+/** "HAKİMLER VE SAVCILAR KURULU" -> "Hakimler ve Savcılar Kurulu"; text that is not mostly capitals is returned as it is */
+export function okunurYazim(metin: string): string {
+  const sade = metin.replace(/\s+/g, " ").trim().replace(/^T\.\s?C\.\s*/, "");
+  const harfler = sade.match(/\p{L}/gu) ?? [];
+  const buyuk = sade.match(/\p{Lu}/gu) ?? [];
+  if (harfler.length < 4 || buyuk.length / harfler.length < 0.7) return sade;
+  return sade
+    .split(" ")
+    .map((sozcuk, i) => {
+      const ciplak = sozcuk.replace(/^[^\p{L}\d]+|[^\p{L}\d.]+$/gu, "");
+      if (KISALTMALAR.has(ciplak) || /\d/.test(sozcuk)) return sozcuk;
+      // Dotted abbreviations (A.Ş., J.GN.K.LIĞI) and bracketed ones, unless it is a province: "KARŞIYAKA (İZMİR)"
+      if (/\p{Lu}\.\p{Lu}/u.test(sozcuk)) return sozcuk;
+      if (/^\([\p{Lu}.]{2,6}\)$/u.test(sozcuk) && !ILLER.has(sadelestir(ciplak))) return sozcuk;
+      // "SGK'YA" -> "SGK'ya"
+      const kesme = sozcuk.search(/['’]/);
+      if (kesme > 0 && KISALTMALAR.has(sozcuk.slice(0, kesme))) return sozcuk.slice(0, kesme) + sozcuk.slice(kesme).toLocaleLowerCase("tr");
+      const kucuk = sozcuk.toLocaleLowerCase("tr");
+      if (i > 0 && KUCUK_SOZCUKLER.has(kucuk)) return kucuk;
+      // First letter of the word and of each part after a hyphen, slash or bracket
+      return kucuk.replace(/(^|[-–/("“])(\p{L})/gu, (_, on: string, harf: string) => on + harf.toLocaleUpperCase("tr"));
+    })
+    .join(" ");
+}
+
+/**
+ * The announcement's title without the institution it starts with, which the card shows
+ * on its own line: "HAKİMLER VE SAVCILAR KURULU: 8 MEMUR ALACAK" -> "8 Memur Alacak",
+ * "… Belediye Başkanlığına İlk Defa Atanmak Üzere Memur Alım İlanı" -> "Memur Alım İlanı".
+ */
+export function kisaBaslik(baslik: string, sirket: string | null | undefined): string {
+  // "T.C. …" and "TOKAT İLİ Tanoba Belediye …": yerelyonetim.ts keeps the province out of sirket
+  let kalan = baslik.replace(/\s+/g, " ").trim().replace(/^T\.\s?C\.\s*/, "");
+  const tam = kalan;
+  const kurum = (sirket ?? "").replace(/\s+/g, " ").trim().replace(/^T\.\s?C\.\s*/, "");
+  const ilsiz = kalan.replace(/^\p{L}+ (?:İLİ|İli) /u, "");
+  // Turkish lower-casing keeps the length (İ -> i, I -> ı), so a cut lands on the original
+  const kucuk = (x: string) => x.toLocaleLowerCase("tr");
+  if (kurum && kucuk(ilsiz).startsWith(kucuk(kurum))) kalan = ilsiz;
+  // Twice: Kariyer Kapısı writes "KURUM - KURUM 5 Personel Alımı"
+  // The repeat may be the shorter name ("X ÜNİVERSİTESİ REKTÖRLÜĞÜ - X ÜNİVERSİTESİ …")
+  const kisaKurum = kurum.match(/^.+?(?:kurumu|üniversitesi|bakanlığı)(?= )/i)?.[0] ?? kurum.match(/^.+?(?:KURUMU|ÜNİVERSİTESİ|BAKANLIĞI)(?= )/)?.[0] ?? kurum;
+  for (let i = 0; i < 2 && kurum; i++) {
+    const ad = [kurum, ...(i > 0 ? [kisaKurum] : [])].find((a) => kucuk(kalan).startsWith(kucuk(a)));
+    if (!ad) break;
+    kalan = kalan
+      .slice(ad.length)
+      .replace(/^['’]?\p{L}{0,5}(?!\p{L})/u, "") // a case ending glued to the name ("Başkanlığı|na")
+      .replace(/^[\s:–—,.-]+/, "");
+    // The stored name can be shorter than the one in the title ("… Adli Tıp Kurumu| Başkanlığı")
+    const devam = kucuk(kalan).match(/^(?:başkanlığı|rektörlüğü|(?:genel |il )?müdürlüğü|genel sekreterliği|a\.ş\.)\p{L}{0,5}(?!\p{L})/u);
+    if (devam) kalan = kalan.slice(devam[0].length).replace(/^[\s:–—,.-]+/, "");
+  }
+  const atamasiz = /^ilk defa atanmak üzere /.test(kucuk(kalan)) ? kalan.slice("ilk defa atanmak üzere ".length) : kalan;
+  if (atamasiz.length >= 8) kalan = atamasiz;
+  return okunurYazim(kalan.length >= 8 ? kalan : tam);
+}
+
+/** olcum.ek.uygunKadro ("Zabıta Memuru (Kadın) · önlisans · P93 ≥ 70") -> the post and its terms */
+export function kadroAyir(uygunKadro: string | undefined): { kadro: string | null; sart: string | null } {
+  const parcalar = (uygunKadro ?? "").split(" · ").map((x) => x.trim()).filter(Boolean);
+  // A value that starts with a term names no post
+  const kadroVar = parcalar.length > 0 && !/^(ön ?lisans|lisans|lise|ortaöğretim|herhangi|p ?\d{1,2}\b|kpss)/i.test(parcalar[0]);
+  const kadro = kadroVar ? okunurYazim(parcalar[0]) : null;
+  const sart = parcalar
+    .slice(kadroVar ? 1 : 0)
+    .join(" · ")
+    .replace(/\s*(≥|>=)\s*/g, " en az ");
+  return { kadro, sart: sart ? sart.charAt(0).toLocaleUpperCase("tr") + sart.slice(1) : null };
+}
+
+// --- Same announcement on several official sites ---------------------------------------
+//
+// One public intake is republished by ilan.gov.tr, Kariyer Kapısı, Kamu İlan, İŞKUR Kamu
+// and the institution's own site, and each copy is stored and scored on its own
+// (measured 09.12.2026: 21 of 86 e-mailed public ads were copies; Gelir İdaresi and HSK
+// went out three times each). These copies are recognised here at READ time, for the
+// list and the e-mails; nothing is merged or deleted in the database.
+//
+// The earlier "similar title" dedup was dropped for false positives (worker/degerlendir.ts):
+// two different calls of one university. So this one is strict: same deadline day, the
+// institution names contained in each other, and titles that do not contradict (another
+// role, another post count). An institution can open several calls with one deadline
+// (Gelir İdaresi, 09.12.2026: tekniker, avukat, destek personeli), and those stay apart.
+
+/** Words that only dress an institution's name; dropped before comparing */
+const KURUM_KALIBI = new Set([
+  "t", "c", "tc", "baskanligi", "baskanligina", "baskanligindan", "baskanlik", "baskani", "belediye", "belediyesi",
+  "belediyesine", "belediyesinden", "rektorlugu", "rektorlugune", "rektorlugunden", "genel", "mudurlugu", "mudurlugune",
+  "mudurlugunden", "sekreterligi", "bakanligi", "a", "s", "ve", "il", "ili", "ilcesi",
+]);
+/** Words that may stand in front of the same institution's name on one site only ("Cumhurbaşkanlığı Milli Saraylar", "İstanbul Zeytinburnu") */
+const KURUM_ONEKI = new Set([
+  "cumhurbaskanligi", "adalet", "icisleri", "disisleri", "saglik", "hazine", "maliye", "tarim", "orman", "ticaret",
+  "ulastirma", "altyapi", "kultur", "turizm", "aile", "sosyal", "hizmetler", "calisma", "milli", "egitim",
+  "genclik", "spor", "enerji", "tabii", "kaynaklar", "sanayi", "teknoloji", "cevre", "sehircilik", "iklim", "degisikligi",
+]);
+/** Distinct roles in a title; a title without any is a generic "personel alım ilanı" */
+const ROLLER: [string, RegExp][] = [
+  ["tekniker", /\btekniker/],
+  ["teknisyen", /\bteknisyen/],
+  ["avukat", /\bavukat/],
+  ["muhendis", /\bmuhendis/],
+  ["mimar", /\bmimar\b/],
+  ["programci", /\bprogramci|\bcozumleyici|\bbilisim personel/],
+  ["zabita", /\bzabita\b/],
+  ["itfaiye", /\bitfaiye/],
+  ["destek", /\bdestek personel/],
+  ["koruma", /\bkoruma ve guvenlik|\bguvenlik gorevlisi/],
+  ["infaz", /\binfaz/],
+  ["sofor", /\bsofor|\bsurucu/],
+  ["saglik", /\bhemsire|\bebe\b|\bsaglik personel|\bsaglik teknikeri/],
+  ["katip", /\bzabit katib|\bicra katib|\bkatip\b|\bkatibi\b/],
+  ["mubasir", /\bmubasir/],
+  ["uzman", /\buzman erbas|\bsozlesmeli er\b/],
+  ["akademik", /\bogretim (uyesi|elemani|gorevlisi)|\barastirma gorevlisi/],
+  ["isci", /\bsurekli isci|\bisci alim/],
+  ["denetci", /\bdenetci|\bmufettis/],
+  // The posts an associate-degree holder applies to most: named, so a title with one of
+  // them never counts as "generic" and absorbs another call of the same institution
+  ["buro", /\bburo (personel|memur)/],
+  ["vhki", /\bveri hazirlama|\bbilgisayar isletmen/],
+  ["memur", /\bmemur\b/],
+  ["sekreter", /\bsekreter\b/],
+];
+
+export interface DuyuruBilgisi {
+  kaynak: string;
+  baslik: string;
+  sirket: string | null;
+  son_basvuru: string | null;
+}
+
+/** Institution name as a set of meaningful words; from `sirket`, else the title before ":" or " - " */
+function kurumKelimeleri(d: DuyuruBilgisi): Set<string> {
+  const ham = d.sirket?.trim() || d.baslik.split(/:| - /)[0];
+  return new Set(sadelestir(ham.replace(/[âÂ]/g, "a").replace(/[îÎ]/g, "i").replace(/[ûÛ]/g, "u")).split(" ").filter((k) => k && !KURUM_KALIBI.has(k)));
+}
+
+/**
+ * True when the names are equal, or one is the other plus a ministry prefix and the
+ * shorter one still has two meaningful words. Province words never count as a prefix:
+ * they separate a ministry from its provincial directorate and two municipalities with
+ * one district name (Ankara/Adıyaman Gölbaşı); "İstanbul Zeytinburnu" vs "Zeytinburnu"
+ * then stays two cards, and a duplicate is the cheaper mistake.
+ */
+function ayniKurum(a: Set<string>, b: Set<string>): boolean {
+  const [kucuk, buyuk] = a.size <= b.size ? [a, b] : [b, a];
+  if (!kucuk.size) return false;
+  for (const k of kucuk) if (!buyuk.has(k)) return false;
+  if (buyuk.size === kucuk.size) return true;
+  if (kucuk.size < 2) return false;
+  for (const k of buyuk) if (!kucuk.has(k) && !KURUM_ONEKI.has(k)) return false;
+  return true;
+}
+
+/** Same institution and same deadline day: such ads may be copies, or one institution's separate calls */
+export function ayniKurumGunu(a: DuyuruBilgisi, b: DuyuruBilgisi): boolean {
+  const gun = a.son_basvuru?.slice(0, 10);
+  return !!gun && gun === b.son_basvuru?.slice(0, 10) && ayniKurum(kurumKelimeleri(a), kurumKelimeleri(b));
+}
+
+/** Contract type named in a title; a sözleşmeli call and an işçi call are never one announcement */
+function istihdamTuru(baslik: string): "isci" | "sozlesmeli" | null {
+  const s = sadelestir(baslik);
+  return /\bisci\b/.test(s) ? "isci" : /\bsozlesmeli\b/.test(s) ? "sozlesmeli" : null;
+}
+
+export function roller(baslik: string): Set<string> {
+  const s = sadelestir(baslik.replace(/[âÂ]/g, "a"));
+  return new Set(ROLLER.filter(([, d]) => d.test(s)).map(([r]) => r));
+}
+
+/** "38 SÖZLEŞMELİ PERSONEL", "8 MEMUR"; not "2026/2 SÖZLEŞMELİ" or "4-B SÖZLEŞMELİ" */
+function kadroSayisi(baslik: string): number | null {
+  const m = baslik.toLocaleLowerCase("tr").match(/(?<![\d/.\-])(\d{1,5})\s+(?:adet\s+|kişilik\s+)?(?:sözleşmeli|memur|personel|zabıta|işçi|uzman|tekniker|kişi|kadro|pozisyon|avukat|mühendis|öğretim|araştırma|sürekli|daimi|geçici)/);
+  return m ? Number(m[1]) : null;
+}
+
+/** Could these two stored ads be copies of one announcement? Never for two ads of one site. */
+export function ayniDuyuruMu(a: DuyuruBilgisi, b: DuyuruBilgisi): boolean {
+  if (a.kaynak === b.kaynak) return false;
+  // İŞKUR job-search ads are single vacancies, not announcements republished elsewhere
+  if (a.kaynak === "iskur" || b.kaynak === "iskur") return false;
+  if (!ayniKurumGunu(a, b)) return false;
+  const turA = istihdamTuru(a.baslik);
+  const turB = istihdamTuru(b.baslik);
+  if (turA && turB && turA !== turB) return false;
+  const sayiA = kadroSayisi(a.baslik);
+  const sayiB = kadroSayisi(b.baslik);
+  if (sayiA !== null && sayiB !== null && sayiA !== sayiB) return false;
+  const rolA = roller(a.baslik);
+  const rolB = roller(b.baslik);
+  return !rolA.size || !rolB.size || [...rolA].some((r) => rolB.has(r));
+}
+
+/**
+ * Groups copies of one announcement. An ad joins a group only if it matches EVERY
+ * member (so a generic "personel alım ilanı" cannot chain a tekniker call to an
+ * avukat call) and only ONE group; an ad that fits two groups stays alone. Order of
+ * the input is kept inside each group; groups come in the order of their first ad.
+ */
+export function duyuruGruplari<T>(ogeler: T[], bilgi: (o: T) => DuyuruBilgisi): T[][] {
+  const gruplar: T[][] = [];
+  for (const o of ogeler) {
+    const b = bilgi(o);
+    const uyan = b.son_basvuru ? gruplar.filter((g) => g.every((u) => ayniDuyuruMu(b, bilgi(u)))) : [];
+    if (uyan.length === 1) uyan[0].push(o);
+    else gruplar.push([o]);
+  }
+  return gruplar;
+}
+
 /** "İSTANBUL / FATİH" -> "İSTANBUL", "Ankara (Çankaya)" -> "Ankara". Parmak izi için; filtre için değil. */
 export function sehirAdi(ham: string): string {
   return ham.split(/[\/(,\-–]/)[0].trim();
@@ -310,9 +563,56 @@ const YALNIZ_LISANS =
  * same reason).
  */
 export function egitimEngeli(ilan: Pick<HamIlan, "baslik" | "aciklama">): string | null {
-  const metin = `${ilan.baslik}\n${ilan.aciklama ?? ""}`.toLocaleLowerCase("tr");
+  // Whitespace collapsed: PDF text breaks lines mid-phrase ("Lisans düzeyinde\neğitim veren"
+  // slipped past the patterns, 09.12.2026)
+  const metin = `${ilan.baslik}\n${ilan.aciklama ?? ""}`.toLocaleLowerCase("tr").replace(/\s+/g, " ");
   if (!YALNIZ_LISANS.test(metin) || ONLISANS_KABUL.test(metin)) return null;
+  // A shortened text (worker/kaynaklar/ekler.ts kes) may have lost its önlisans posts; the model decides
+  if (/karakter kısaltıldı\]/.test(metin)) return null;
   return "ilan yalnızca lisans (dört yıllık) mezunu istiyor, önlisans geçmiyor";
+}
+
+// Title-only checks for announcements that are not an opening she can apply to. Measured
+// 09.12.2026: Kariyer Kapısı's "… Sözlü Sınavına İlişkin Duyuru" rows scored 60-65 and went
+// out in the digest; 51 academic-only titles cost $0.65 and none scored 25+. Same idea as
+// worker/kaynaklar/adalet.ts TAKIP, which leaves "Ek İlan" alone on purpose (it can add
+// posts); so does this. ÖSYM rows are never touched: their "tercih" announcements are the
+// KPSS placement rounds.
+//
+// Fail-open: a title that names an intake ("… Alımı", "… alacak", "istihdam") is dropped
+// only with an unmistakable follow-up phrase; "2022 KPSS Sonuçlarına Göre … Alım İlanı",
+// "Alım İlanı ve İstenilen Belgeler", "İptal Edilen İlanın Yerine 5 Personel Alımı" are
+// openings and go on to the model, which scores a mere notice low anyway.
+const TAKIP_DUYURUSU =
+  /\bsonuc(u|lari)?\b(?! ?(na|una|larina)? gore)(?! belirlenecek)|\bitiraz|sinavi?na iliskin|sinava girmeye hak|gireceklere|hak kazanan|basari listesi\b|aday listesi|istenile(cek|n) belge|evrak teslim|\byedek (olarak|aday|liste)|\biptal|ertelen|duzeltme duyurusu/;
+const KESIN_TAKIP =
+  /sinavi?na iliskin|sonuc(u|lari)? (ilan|duyuru|listesi)|hak kazanan|sinava girmeye hak|gireceklere|aday listesi|evrak teslim|\bitiraz|\byedek (olarak|aday|liste)/;
+const ALIM_ILANI = /\balim|\balinacak|\balacak|\bistihdam/;
+const GOREVDE_YUKSELME = /gorevde yukselme|unvan degisikligi/;
+const AKADEMIK = /ogretim (uyesi|uyeleri|elemani|elemanlari|gorevlisi|gorevlileri)|arastirma gorevlisi|arastirma gorevlileri|akademik personel/g;
+/** What may stand next to academic titles in an academic-only call; anything else is another post, and the ad goes on */
+const AKADEMIK_DOLGU =
+  /\b(ve|ile|alim|alimi|alimina|ilan|ilani|ilanlari|duyuru|duyurusu|kadro|kadrolari|kadrosu|kadrolarina|icin|universitesi|universitesinden|rektorlugu|rektorlugunden|sayili|yili|yeni|ek|norm|alacak|alinacak|\d+)\b/g;
+
+/** Why the announcement is not an opening for her, from its title alone; null = read it */
+export function duyuruEngeli(ilan: Pick<HamIlan, "kaynak" | "baslik">, profil?: Pick<FiltreProfili, "onlisans">): string | null {
+  if (ilan.kaynak === "osym") return null;
+  const b = sadelestir(ilan.baslik.replace(/[âÂ]/g, "a").replace(/[îÎ]/g, "i").replace(/[ûÛ]/g, "u"));
+  if (GOREVDE_YUKSELME.test(b)) return "görevde yükselme ilanı, yalnızca kurumun kendi personeline açık";
+  if (TAKIP_DUYURUSU.test(b) && (!ALIM_ILANI.test(b) || KESIN_TAKIP.test(b))) {
+    return "başvuru ilanı değil, önceki bir ilanın duyurusu (sınav, sonuç, belge)";
+  }
+  if (profil?.onlisans && new RegExp(AKADEMIK.source).test(b)) {
+    // Only when nothing but academic titles, the university's name and filler is left
+    const kalan = b
+      .replace(AKADEMIK, " ")
+      .replace(/\b[a-z]+ (teknik )?(universitesi|rektorlugu)\b/g, " ")
+      .replace(AKADEMIK_DOLGU, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!kalan) return "yalnızca akademik kadro (öğretim üyesi/elemanı), önlisansla başvurulamaz";
+  }
+  return null;
 }
 
 /** Modelin "bunlar da uyabilir" dediği yakın işler — ablam tıklayıp ekler, eklemezse yok sayılır */
@@ -331,6 +631,8 @@ export interface ProfilOnerisi {
  * ilan bir daha görülmüyor.
  */
 export function sertFiltre(ilan: HamIlan, profil: FiltreProfili): string | null {
+  const duyuru = duyuruEngeli(ilan, profil);
+  if (duyuru) return duyuru;
   if (profil.onlisans) {
     const engel = egitimEngeli(ilan);
     if (engel) return engel;

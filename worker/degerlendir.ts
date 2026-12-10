@@ -3,7 +3,7 @@
 // Sıra önemli ve her adım bir öncekinden ucuz:
 //   1. parmak izi -> zaten kayıtlıysa hiç dokunma (ücretsiz)
 //   2. sert filtre -> şehir uyuşmuyorsa model çağrılmaz (ücretsiz)
-//   3. model -> puan + gerekçe (~$0,003)
+//   3. model -> puan + gerekçe (~$0,016 per public ad, measured 09.12.2026)
 // Elenenler de kaydediliyor (karar = "ele", puan 0) ki aynı ilan bir sonraki
 // koşuda tekrar gelmesin ve "neden bildirilmedi" sorusunun cevabı dursun.
 //
@@ -15,12 +15,15 @@
 // Kaynaklar arası "benzer başlık" tekilleştirmesi DENENDİ ve KALDIRILDI: ilk
 // koşuda iki yanlış pozitif verdi (aynı üniversitenin "Araştırma Görevlisi" ile
 // "Öğretim Üyesi" ilanı). Yanlış eleme yanlış bildirimden kötü — gizlenen ilan
-// bir daha görülmüyor. Aynı ilanın iki kaynaktan gelmesi ara sıra çift e-posta
-// demek; kabul edildi. Tam parmak izi tekilleştirmesi (lib/kariyer.ts) duruyor.
+// bir daha görülmüyor. Tam parmak izi tekilleştirmesi (lib/kariyer.ts) duruyor.
+// Since 09.12.2026 copies of one announcement are recognised at READ time instead
+// (lib/kariyer.ts duyuruGruplari): one card on the site, one e-mail; every copy is
+// still stored and scored here, nothing is hidden at write time.
 
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { chatJsonOlculu } from "../lib/ai";
 import {
+  ekDogrula,
   ILAN_GUVENILIRLIGI,
   ISKUR_KAMU_KOSULU,
   kararVer,
@@ -35,7 +38,8 @@ import {
   type KariyerProfili,
   type Kaynak,
 } from "../lib/kariyer";
-import { degerlendirmePrompt, ilanMetni, onElemeMetni, onElemePrompt } from "../lib/kariyer-prompts";
+import { degerlendirmePrompt, ilanMetni, onElemeMetni, onElemePrompt, PROMPT_V2, type SabitBilgiler } from "../lib/kariyer-prompts";
+import { donemSirasi, durumDogrula } from "../lib/kpss-tercih";
 
 export interface DegerlendirmeOzeti {
   yeni: number;
@@ -89,7 +93,7 @@ async function bugunkuHarcama(db: SupabaseClient): Promise<number> {
 async function yenidenPuanlanacaklar(db: SupabaseClient, sinir: number) {
   const { data } = await db
     .from("kariyer_eslesmeler")
-    .select("ilan_id, olcum, kariyer_ilanlar!inner(id, kaynak, kaynak_id, baslik, sirket, sehir, aciklama, url, son_basvuru)")
+    .select("ilan_id, olcum, karar, bildirildi, kariyer_ilanlar!inner(id, kaynak, kaynak_id, baslik, sirket, sehir, aciklama, url, son_basvuru)")
     // Public-sector ads only: a flagged private-board ad is not worth a model call
     .not("kariyer_ilanlar.kaynak", "in", OZEL_KAYNAK_LISTESI)
     .or(ISKUR_KAMU_KOSULU, { referencedTable: "kariyer_ilanlar" })
@@ -102,8 +106,20 @@ async function yenidenPuanlanacaklar(db: SupabaseClient, sinir: number) {
     } | null;
     if (!i) return [];
     const o = (r.olcum ?? {}) as { maliyetUsd?: number; oncekiMaliyetUsd?: number };
-    return [{ ilan: i, oncekiMaliyetUsd: (Number(o.maliyetUsd) || 0) + (Number(o.oncekiMaliyetUsd) || 0) }];
+    return [
+      {
+        ilan: i,
+        oncekiMaliyetUsd: (Number(o.maliyetUsd) || 0) + (Number(o.oncekiMaliyetUsd) || 0),
+        onceki: { karar: r.karar as string, bildirildi: r.bildirildi as string | null } as OncekiSonuc,
+      },
+    ];
   });
+}
+
+/** The verdict a re-scored row had before; see `yukseldi` in puanlaVeKaydet */
+interface OncekiSonuc {
+  karar: string;
+  bildirildi: string | null;
 }
 
 interface ModelCevabi {
@@ -133,6 +149,21 @@ function makulTarih(v: unknown): string | null {
   return gun >= -365 && gun <= 730 ? v : null;
 }
 
+/**
+ * A deadline given by the source is checked too. Kariyer Kapısı puts a placeholder two
+ * years ahead on follow-up notices (2028-12-08 on a 08.12.2026 notice), which showed as
+ * the deadline and kept the model's real date out (that is only used when the source
+ * gave none). A public call runs days to weeks; eight months ahead is a placeholder.
+ */
+function kaynakTarihi(v: string | undefined): string | undefined {
+  const gun = v?.slice(0, 10);
+  if (!gun || !/^\d{4}-\d{2}-\d{2}$/.test(gun)) return undefined;
+  const t = Date.parse(gun + "T12:00:00Z");
+  if (Number.isNaN(t)) return undefined;
+  const fark = (t - Date.now()) / 86_400_000;
+  return fark >= -365 && fark <= 240 ? gun : undefined;
+}
+
 const metin = (v: unknown) => (typeof v === "string" ? v.trim() : "");
 // Etiketler: en fazla 3'er, 60 karakteri geçen cümleye dönmüş madde atılır (prompt'ta kural var)
 const dizi = (v: unknown) =>
@@ -159,9 +190,32 @@ async function olumsuzOrnekler(db: SupabaseClient): Promise<string[]> {
   });
 }
 
+/**
+ * Facts she entered herself in Tercih Rehberi (newest round's state: gender, program,
+ * KPSS P93) and today's date, for prompt v2. Best effort: missing pieces are left out.
+ */
+export async function sabitBilgileriOku(db: SupabaseClient): Promise<SabitBilgiler> {
+  const bugun = new Intl.DateTimeFormat("tr-TR", { day: "numeric", month: "long", year: "numeric", timeZone: "Europe/Istanbul" }).format(new Date());
+  const sabit: SabitBilgiler = { bugun };
+  const { data } = await db.from("kpss_tercih").select("donem, durum");
+  const satir = ((data ?? []) as { donem: string; durum: unknown }[]).sort((a, b) => donemSirasi(String(b.donem)) - donemSirasi(String(a.donem)))[0];
+  if (!satir) return sabit;
+  const durum = durumDogrula(satir.durum);
+  if (durum.cinsiyet) sabit.cinsiyet = durum.cinsiyet;
+  if (typeof durum.puan === "number") sabit.p93 = durum.puan;
+  if (durum.program) {
+    // The whole code -> name map (~800 entries): a numeric key in a PostgREST JSON path is read as an array index
+    const { data: p } = await db.from("kpss_tercih").select("programlar:veri->programlar").eq("donem", satir.donem).maybeSingle();
+    const ad = ((p as { programlar?: Record<string, unknown> } | null)?.programlar ?? {})[durum.program];
+    if (typeof ad === "string" && ad) sabit.program = ad;
+  }
+  return sabit;
+}
+
 /** Sistem prompt'u bir koşuda bir kez kuruluyor; her ilan için yeniden değil. */
 export async function degerlendiriciKur(db: SupabaseClient, profil: KariyerProfili, filtre?: FiltreProfili) {
-  return degerlendirmePrompt(profil, await olumsuzOrnekler(db), filtre);
+  const sabit = PROMPT_V2 ? await sabitBilgileriOku(db).catch(() => null) : null;
+  return degerlendirmePrompt(profil, await olumsuzOrnekler(db), filtre, sabit);
 }
 
 /**
@@ -207,13 +261,24 @@ async function puanlaVeKaydet(
   log: (m: string) => void,
   baglam: { kalanUsd: number },
   /** Yeniden puanlamada önceki ölçümün ücreti — günlük tavan hesabı bunu da sayar */
-  oncekiMaliyetUsd = 0
+  oncekiMaliyetUsd = 0,
+  /** Yeniden puanlamada önceki karar ve bildirim damgası */
+  onceki?: OncekiSonuc
 ) {
   const elenme = sertFiltre(ham, filtre);
   if (elenme) {
     ozet.filtreElenen++;
     await db.from("kariyer_eslesmeler").upsert(
-      { ilan_id: ilanId, puan: 0, karar: "ele", gerekce: `Filtre: ${elenme}` },
+      {
+        ilan_id: ilanId,
+        puan: 0,
+        karar: "ele",
+        gerekce: `Filtre: ${elenme}`,
+        // A re-score must replace olcum, or its "yeniden" flag survives and the ad is
+        // filtered again every run (10.12.2026: 34 ads re-filtered hourly). The earlier
+        // cost is kept like the other branches do.
+        ...(onceki ? { olcum: { filtre: true, ...(oncekiMaliyetUsd ? { oncekiMaliyetUsd } : {}) } } : {}),
+      },
       { onConflict: "ilan_id" }
     );
     return;
@@ -275,6 +340,12 @@ async function puanlaVeKaydet(
     const uyarilar = ILAN_GUVENILIRLIGI ? dizi(veri.uyarilar).slice(0, 3) : [];
     puan = riskliPuan(puan, risk);
     const karar = kararVer(puan);
+    const ek = ekDogrula(veri);
+    // A re-score that lifts an ad she was sent as "bakmaya değer" to a strong match is news:
+    // her mail called it weak (Zeytinburnu, 09.12.2026: 58 -> 80 once the women's posts
+    // without the licence rule were read). The stamp is cleared ONCE so it goes out again
+    // with a note; a strong match stays sent, and nothing is cleared on a drop.
+    const yukseldi = !!onceki?.bildirildi && onceki.karar !== "bildir" && karar === "bildir";
     ozet.degerlendirilen++;
     ozet.maliyetUsd += olcum.maliyetUsd ?? 0;
     baglam.kalanUsd -= olcum.maliyetUsd ?? 0;
@@ -294,8 +365,10 @@ async function puanlaVeKaydet(
         // degerlendirildi açıkça: upsert güncellemede varsayılanı yenilemiyor,
         // yeniden puanlanan satır "bugün" sayılmazdı (günlük tavan + sıralama)
         degerlendirildi: new Date().toISOString(),
-        olcum: { ...olcum, ...(oncekiMaliyetUsd ? { oncekiMaliyetUsd } : {}) },
-        // bildirildi'ye DOKUNULMUYOR: daha önce e-postalanmışsa yine gönderilmez
+        // Prompt v2's practical fields ride in olcum (jsonb): no schema change needed
+        olcum: { ...olcum, ...(oncekiMaliyetUsd ? { oncekiMaliyetUsd } : {}), ...(ek ? { ek } : {}), ...(yukseldi ? { yukseldi: true } : {}) },
+        // bildirildi'ye dokunulmuyor (daha önce e-postalanmışsa yine gönderilmez); tek istisna yukseldi
+        ...(yukseldi ? { bildirildi: null } : {}),
       },
       { onConflict: "ilan_id" }
     );
@@ -330,7 +403,10 @@ export async function ilanlariDegerlendir(
   const kapiSistem = onElemePrompt(profil);
   const butce = await butceyiKur(db, log);
 
-  for (const ham of ilanlar) {
+  for (const gelen of ilanlar) {
+    const sonBasvuru = kaynakTarihi(gelen.sonBasvuru);
+    if (gelen.sonBasvuru && !sonBasvuru) log(`  kaynağın son başvuru tarihi yok sayıldı (${gelen.sonBasvuru}): ${gelen.baslik}`);
+    const ham: HamIlan = { ...gelen, sonBasvuru };
     const { data: kayit, error: kayitHatasi } = await db
       .from("kariyer_ilanlar")
       .insert({
@@ -343,7 +419,7 @@ export async function ilanlariDegerlendir(
         aciklama: ham.aciklama ?? null,
         url: ham.url ?? null,
         yayin_tarihi: ham.yayinTarihi?.slice(0, 10) ?? null, // sütun date; ISO zaman damgası da gelebiliyor
-        son_basvuru: ham.sonBasvuru?.slice(0, 10) ?? null,
+        son_basvuru: ham.sonBasvuru ?? null,
         ham: ham.ham ?? null,
       })
       .select("id")
@@ -399,7 +475,7 @@ export async function yarimKalanlariTamamla(
     // 25 per run left a 937-ad backlog after the 10.11.2026 credit outage (~37 h to
     // clear). Most are dropped by the cheap gate; the daily cost cap still applies.
     .limit(YARIM_SINIRI);
-  const eslesmesizler = (data ?? []).map((r) => ({ ilan: r, oncekiMaliyetUsd: 0 }));
+  const eslesmesizler = (data ?? []).map((r) => ({ ilan: r, oncekiMaliyetUsd: 0, onceki: undefined as OncekiSonuc | undefined }));
   // Re-scores go FIRST and have their own allowance: they are ads that already scored
   // 25+, while the unscored backlog is mostly gate fodder. On 12.11.2026 a profile edit
   // reset 1,218 gate rows and the shared limit left 301 flagged re-scores waiting ~8 h.
@@ -412,7 +488,7 @@ export async function yarimKalanlariTamamla(
   log(`yarım kalan ${eslesmesizler.length} + yeniden puanlanacak ${yenidenler.length} ilan değerlendiriliyor`);
   const sistem = await degerlendiriciKur(db, profil, filtre);
   const kapiSistem = onElemePrompt(profil);
-  for (const { ilan: r, oncekiMaliyetUsd } of liste) {
+  for (const { ilan: r, oncekiMaliyetUsd, onceki } of liste) {
     const ham: HamIlan = {
       kaynak: r.kaynak as Kaynak,
       kaynakId: r.kaynak_id ?? undefined,
@@ -423,7 +499,7 @@ export async function yarimKalanlariTamamla(
       url: r.url ?? undefined,
       sonBasvuru: r.son_basvuru ?? undefined,
     };
-    await puanlaVeKaydet(db, r.id, ham, sistem, kapiSistem, filtre, ozet, log, butce, oncekiMaliyetUsd);
+    await puanlaVeKaydet(db, r.id, ham, sistem, kapiSistem, filtre, ozet, log, butce, oncekiMaliyetUsd, onceki);
   }
   return ozet;
 }

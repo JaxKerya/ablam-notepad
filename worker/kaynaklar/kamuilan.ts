@@ -23,11 +23,17 @@
 // The stored URL therefore stays the home page.
 // No robots.txt (404), so nothing is disallowed; requests are paced with
 // nazikBekle like every other source.
+//
+// Attachments (measured 10.12.2026, 21 files): each `kod` returns exactly one PDF
+// with the position table inside it and no embedded files. Links inside the PDFs
+// go to application portals, regulations, KVKK texts and scoring forms, so they
+// are not followed.
 
 import { createHash } from "node:crypto";
 import type { HamIlan } from "../../lib/kariyer";
 import { sadelestir } from "../../lib/kariyer";
-import { pdfMetni } from "./belge";
+import { belgeOku, katla, type BelgeSonucu } from "./belge";
+import { aciklamaKur, kes, kisiselListeMi, type Bolum, type EkKaydi } from "./ekler";
 import { getir, metneCevir, nazikBekle } from "./http";
 
 const SITE = "https://kamuilan.sbb.gov.tr/";
@@ -42,6 +48,16 @@ const DUYURU_BASLIGI = /(?:^|\s)(?:iptal|düzeltme|dületme)\s+ilan[ıi](?:\s|$)
 
 export function duyuruMu(baslik: string): boolean {
   return DUYURU_BASLIGI.test(baslik.toLocaleLowerCase("tr"));
+}
+
+// Results and candidate lists name people: such a notice is not an ad and its file
+// is never downloaded (none in the list on 10.12.2026; also used by iskurkamu.ts).
+// "mülakat"/"sözlü sınav" are left out on purpose: real ads name their exam stages.
+const SONUC_BASLIGI = /sonuc|kazanan|asil (ve )?yedek|yedek liste|aday listesi|sinava (girecek|cagrilan|davet)|basari sirasi|isim listesi/;
+
+export function sonucDuyurusuMu(baslik: string): boolean {
+  // The shared list (ekler.ts) adds call-ups, reserves and rankings ("Başarı Listesi")
+  return SONUC_BASLIGI.test(katla(baslik)) || kisiselListeMi(baslik);
 }
 
 // Skipping a notice must not lose what it says about the announcement it refers
@@ -69,7 +85,7 @@ function ayniTarihler(a: ListeOgesi, b: ListeOgesi): boolean {
 
 function duyuruNotu(d: ListeOgesi, metin: string): string {
   const govde = metin
-    ? `Duyurunun metni: ${metin.slice(0, 3_000)}`
+    ? `Duyurunun metni: ${kes(metin, 3_000)}`
     : "Duyurunun metni okunamadı; ilanın aslından doğrulanmalı.";
   return `[Dikkat: aynı kurumun listede ayrı bir "${d.baslik}" duyurusu var. Bu ilanı iptal etmiş ya da koşullarını değiştirmiş olabilir. ${govde}]`;
 }
@@ -79,6 +95,7 @@ function duyuruNotu(d: ListeOgesi, metin: string): string {
 // scorer sees an ad with no description and cannot tell "nothing was published"
 // from "the text could not be read".
 const TARANMIS_PDF_NOTU = "[İlanın PDF'i taranmış görüntü; metni okunamadı. Koşullar ilanın aslından doğrulanmalı.]";
+const okunamadiNotu = (neden: string) => `[İlanın dosyası okunamadı (${neden}); yalnız başlık biliniyor. Koşullar ilanın aslından doğrulanmalı.]`;
 
 export interface KamuIlanSecenekleri {
   bilinenKimlikler: Set<string>;
@@ -171,13 +188,17 @@ export async function kamuIlanTara(secenekler: KamuIlanSecenekleri) {
   const liste = listeyiAyikla(html, bugun);
   if (!liste.length) throw new Error("ilan listesi boş (sayfa yapısı değişmiş olabilir)");
   const suresiGecmemis = liste.filter((o) => !o.bit || o.bit.getTime() >= bugun.getTime());
-  const duyuruDegil = suresiGecmemis.filter((o) => !duyuruMu(o.baslik));
-  const atlanan = suresiGecmemis.length - duyuruDegil.length;
+  const sonucDegil = suresiGecmemis.filter((o) => !sonucDuyurusuMu(o.baslik));
+  if (sonucDegil.length < suresiGecmemis.length) {
+    log(`Kamu İlan: ${suresiGecmemis.length - sonucDegil.length} sonuç/aday listesi duyurusu atlandı (dosyası indirilmedi)`);
+  }
+  const duyuruDegil = sonucDegil.filter((o) => !duyuruMu(o.baslik));
+  const atlanan = sonucDegil.length - duyuruDegil.length;
   if (atlanan) log(`Kamu İlan: ${atlanan} iptal/düzeltme duyurusu atlandı`);
 
   // Notices are taken from the whole list: one whose own date window has passed
   // still applies to an announcement that is open
-  const duyurular = liste.filter((o) => duyuruMu(o.baslik));
+  const duyurular = liste.filter((o) => duyuruMu(o.baslik) && !sonucDuyurusuMu(o.baslik));
   const kurumDuyurulari = (o: ListeOgesi) => duyurular.filter((d) => sadelestir(d.kurum) === sadelestir(o.kurum));
   const iptalEden = (o: ListeOgesi) => kurumDuyurulari(o).find((d) => tamIptalMi(d.baslik) && ayniTarihler(d, o));
   const aktif = duyuruDegil.filter((o) => !iptalEden(o));
@@ -187,21 +208,28 @@ export async function kamuIlanTara(secenekler: KamuIlanSecenekleri) {
   const kullanilan = new Set(duyuruDegil.map(iptalEden).filter((d) => d !== undefined));
 
   let pdfHatasi = 0;
-  const pdfOku = async (o: ListeOgesi): Promise<{ metin: string; taranmis: boolean }> => {
+  // Downloads the file behind a `kod` and reads it with belgeOku, which tells the
+  // type from the bytes and sends a scan to Claude. The role decides what counts as
+  // a scan: "ana" treats a header-only text layer as one, "duyuru" accepts the short
+  // notices (a real cancellation can be 245 characters). null: nothing came back
+  // (an HTML page with HTTP 200, an HTTP error such as 404, which getir throws, or a timeout).
+  const dosyaOku = async (o: ListeOgesi, rol: "ana" | "duyuru"): Promise<BelgeSonucu | null> => {
+    const adres = `${SITE}ilanDetay.aspx?kod=${o.kod}`;
     try {
       await nazikBekle();
-      const cevap = await getir(`${SITE}ilanDetay.aspx?kod=${o.kod}`, { headers: { cookie: cerez, referer: SITE } });
-      if ((cevap.headers.get("content-type") ?? "").includes("pdf")) {
-        const metin = await pdfMetni(await cevap.arrayBuffer());
-        // A PDF did arrive but gave no text: a scan (or a file over pdfMetni's size limit)
-        return { metin, taranmis: !metin };
+      const cevap = await getir(adres, { headers: { cookie: cerez, referer: SITE } });
+      const tur = cevap.headers.get("content-type") ?? "";
+      if (/pdf|msword|officedocument|rtf|octet-stream/i.test(tur)) {
+        const etiket = `Kamu İlan${rol === "duyuru" ? " duyurusu" : ""} (${o.kurum})`;
+        return await belgeOku(await cevap.arrayBuffer(), { rol, etiket, log, gorselIzinli: true });
       }
-      await cevap.arrayBuffer(); // 404 page: the session expired or the markup changed
+      await cevap.arrayBuffer(); // HTML page: the session expired or the markup changed
+      log(`Kamu İlan: PDF yerine başka içerik geldi (${o.kurum}, ${tur || "tür yok"}): ${adres}`);
     } catch (e) {
-      pdfHatasi++;
       log(`Kamu İlan: PDF okunamadı (${o.kurum}): ${(e as Error).message}`);
     }
-    return { metin: "", taranmis: false };
+    pdfHatasi++;
+    return null;
   };
   // Each notice is downloaded at most once per run, and only when a new
   // announcement of its institution is about to be stored (at most 8 extra
@@ -216,16 +244,32 @@ export async function kamuIlanTara(secenekler: KamuIlanSecenekleri) {
     if (bilinenKimlikler.has(kimlik)) continue;
     if (ilanlar.length >= detaySiniri) break;
 
-    const { metin, taranmis } = await pdfOku(o);
+    // A scan (no text, or only a header line) is read from its page images by Claude
+    // inside belgeOku; its fragment is never passed on as the announcement
+    const dosya = await dosyaOku(o, "ana");
+    const metin = dosya?.metin ?? "";
+    const taranmis = !metin && (dosya?.durum === "taranmis" || dosya?.durum === "buyuk");
+    if (dosya && !metin) log(`Kamu İlan: ilan dosyası okunamadı (${o.kurum}): ${dosya.neden ?? dosya.durum}`);
     if (taranmis) taranmisSayisi++;
     const notlar: string[] = [];
     for (const d of kurumDuyurulari(o).filter((d) => !kullanilan.has(d))) {
-      if (!duyuruMetinleri.has(d.kod)) duyuruMetinleri.set(d.kod, (await pdfOku(d)).metin);
+      if (!duyuruMetinleri.has(d.kod)) duyuruMetinleri.set(d.kod, (await dosyaOku(d, "duyuru"))?.metin ?? "");
       notlar.push(duyuruNotu(d, duyuruMetinleri.get(d.kod) ?? ""));
     }
     if (notlar.length) notluSayisi++;
-    const govde = metin ? metin.slice(0, 12_000) : taranmis ? TARANMIS_PDF_NOTU : "";
-    const aciklama = [...notlar, govde].filter(Boolean).join("\n\n");
+    // A failed download gets the scanned note too: the scorer must know the text exists but was not read
+    const govde = metin || (taranmis || !dosya ? TARANMIS_PDF_NOTU : okunamadiNotu(dosya.neden ?? dosya.durum));
+    // Notices first (they may cancel or change the ad), then the announcement; long
+    // texts are cut with an explicit "[… N karakter kısaltıldı]" note
+    const bolumler: Bolum[] = [
+      // A notice quotes the announcement; it must not be merged into it as a near-duplicate
+      ...notlar.map((n) => ({ metin: n, oncelik: 10, tavan: 4_000, ayriTut: true })),
+      { metin: govde, oncelik: 20, tavan: 24_000, enAz: 12_000 },
+    ];
+    const aciklama = aciklamaKur(bolumler);
+    const kayit: EkKaydi = dosya
+      ? { ad: "İlan dosyası", sinif: "ilan", tur: dosya.tur, durum: dosya.durum, karakter: metin.length, ...(dosya.neden ? { neden: dosya.neden } : {}) }
+      : { ad: "İlan dosyası", sinif: "ilan", durum: "indirilemedi" };
 
     ilanlar.push({
       kaynak: "kamuilan",
@@ -239,7 +283,8 @@ export async function kamuIlanTara(secenekler: KamuIlanSecenekleri) {
       url: SITE,
       yayinTarihi: o.bas?.toISOString(),
       sonBasvuru: o.bit?.toISOString(),
-      ham: { kurum: o.kurum, baslik: o.baslik, pdf: Boolean(metin), taranmis, duyuruNotu: notlar.length },
+      // The `kod` link is session-bound, so the file record carries no URL
+      ham: { kurum: o.kurum, baslik: o.baslik, pdf: Boolean(metin), taranmis, duyuruNotu: notlar.length, ekler: [kayit], ekSurumu: 2 },
     });
   }
   if (notluSayisi) log(`Kamu İlan: ${notluSayisi} ilanın açıklamasına kurumun iptal/düzeltme duyurusu eklendi`);

@@ -58,8 +58,9 @@ export async function GET(request: Request) {
     return NextResponse.json({ durum: "sessiz, bugün uyarıldı", sonTaramaSaatOnce: Number(sessizSaat.toFixed(1)) });
   }
 
-  const { data: p } = await db.from("kariyer_profil").select("bildirim_eposta").eq("id", 1).maybeSingle();
-  const adres = process.env.UYARI_EPOSTA || p?.bildirim_eposta;
+  // Developer only: this mail carries server commands and must never reach the user
+  // (her notification address used to be the fallback)
+  const adres = process.env.UYARI_EPOSTA?.trim();
   const anahtar = process.env.RESEND_API_KEY;
   if (!adres || !anahtar) {
     return NextResponse.json({ durum: "sessiz ama uyarı adresi/anahtarı yok", sonTaramaSaatOnce: Number(sessizSaat.toFixed(1)) });

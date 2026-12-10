@@ -18,10 +18,9 @@ import { ILAN_GUVENILIRLIGI, profilMetni } from "./kariyer";
  *    öneriyi boğmasın diye ayrıldı — ilk sürümde model hiç öneri yapmıyordu ve
  *    profil "3d animatör + memur" diye kuru kalıyordu.
  *
- * Arama terimleri artık kaynak çeşitliliğine göre: İŞKUR Türkçe meslek adı
- * ister, LinkedIn'de yaratıcı/teknik ilanlar İngilizce başlıkla çıkıyor, kamu
- * ilanları "sözleşmeli personel" gibi kalıplarla yazılıyor. Tek dilli, tek
- * kalıplı terim listesi LinkedIn'de yarı sonuç kaçırıyordu.
+ * Public sector only since 08.12.2026: suggestions are public post titles, and
+ * search terms are no longer asked for (no source searches by term; the field
+ * stays in the JSON shape so stored profiles still validate).
  */
 export const PROFIL_PROMPT = `Bir kişi iş arıyor ve kendini, aradığı işi kendi cümleleriyle anlattı. Sen deneyimli bir
 kariyer danışmanısın. Görevin bu metni iş ilanı eşleştirmede kullanılacak bir profile çevirmek
@@ -44,23 +43,17 @@ ve kişinin aklına gelmemiş olabilecek yakın işleri önermek.
    - "guclu": beceri, program, belge, sınav, dil, deneyim — metinde geçenler.
 
 2) "oneriler" — senin katkın. Kişinin becerisiyle YAPABİLECEĞİ ama kendisinin
-   yazmadığı 3-6 yakın iş. Her biri için tek cümle neden. Somut pozisyon adı olsun
-   ("motion designer", "hukuk sekreteri"), sektör adı değil. Kişi bu listeden
-   istediğini tıklayıp profile ekleyecek; eklemediği yok sayılacak. Bu yüzden burada
-   cesur ol, ama saçmalama: metindeki beceriden gerçekten ulaşılabilen işler.
-   Örnek: Maya animatörü -> motion designer, 3D generalist, oyun stüdyosunda junior
-   animatör; KPSS önlisans + hukuka ilgi -> hukuk sekreteri, icra takip elemanı,
-   adliye/büro personeli (sözleşmeli), arşiv memuru.
+   yazmadığı 3-6 yakın iş. Her biri için tek cümle neden. Bu sistem YALNIZCA KAMU
+   ilanlarını izliyor (resmî siteler: ilan.gov.tr, Kariyer Kapısı, İŞKUR kamu
+   işyerleri); özel sektör işi önerme. Öneriler kamu ilanlarında geçen kadro/unvan
+   adları olsun, sektör adı değil. Kişi bu listeden istediğini tıklayıp profile
+   ekleyecek; eklemediği yok sayılacak. Cesur ol ama saçmalama: metindeki eğitim ve
+   beceriden gerçekten başvurulabilen kadrolar.
+   Örnek: bilgisayar/grafik/animasyon önlisansı -> tekniker (bilgisayar), veri hazırlama
+   ve kontrol işletmeni (VHKİ), bilgisayar işletmeni, büro personeli (sözleşmeli);
+   KPSS önlisans + hukuka ilgi -> zabıt kâtibi, icra kâtibi, mübaşir, arşiv memuru.
 
-3) "aramaTerimleri" — iş sitelerinin arama kutusuna yazılacak 5-12 kısa terim (1-3
-   kelime). Profildeki işleri VE önerilenleri kapsasın; kaynaklar farklı dil konuşuyor:
-   - İŞKUR / Türk siteleri: Türkçe meslek adı ("büro memuru", "hukuk sekreteri").
-   - LinkedIn: yaratıcı ve teknik roller çoğunlukla İngilizce başlıkla çıkar; böyle
-     bir rol varsa İngilizce karşılığını da ekle ("3d animator", "motion designer").
-   - Kamu ilanları: "sözleşmeli personel", "büro personeli" gibi kalıplarla yazılır;
-     memurluk hedefi varsa bunlardan ekle.
-   Genel sözcük yazma ("iş", "eleman", "personel" tek başına olmaz). En olası işlerden
-   başla.
+3) "aramaTerimleri" — artık kullanılmıyor (kaynaklar baştan sona okunuyor); boş liste [] yaz.
 
 Yazım: her madde kısa, küçük harfle başlayan, noktasız; kişinin kelimelerini koru.
 
@@ -124,13 +117,19 @@ export const onElemeMetni = (ilan: { baslik: string; sirket?: string | null; seh
  * var: yalnızca başlıkla 90 verilmez. Yanlış bildirimin bedeli, kaçan ilanın
  * bedelinden yüksek — ablam sistemi susturursa hiçbir ilan ulaşmaz.
  */
-export const degerlendirmePrompt = (profil: KariyerProfili, olumsuzOrnekler: string[], sartlar?: FiltreProfili) =>
+export const degerlendirmePrompt = (
+  profil: KariyerProfili,
+  olumsuzOrnekler: string[],
+  sartlar?: FiltreProfili,
+  sabit?: SabitBilgiler | null,
+  v2: boolean = PROMPT_V2
+) =>
   `Sen bir iş arayan için ilanları eleyen bir kariyer danışmanısın. Sana kişinin profili ve bir
 ilan veriliyor. Görevin: bu ilan bu kişi için ne kadar uygun, 0-100 puanla.
 
 KİŞİNİN PROFİLİ:
 ${profilMetni(profil)}
-${sartlariYaz(sartlar)}${olumsuzOrnekler.length ? `
+${v2 ? sabitleriYaz(sabit) : ""}${sartlariYaz(sartlar)}${olumsuzOrnekler.length ? `
 KİŞİNİN DAHA ÖNCE "İLGİLENMEDİM" DEDİĞİ İLANLAR — bunlara benzeyenlere düşük puan ver.
 Benzerliği tırnak içindeki SEBEBE göre kur: sebep "alanım değil" ise aynı tür işleri düşür;
 sebep şehir, mesafe ya da maaşsa aynı işin başka şehirdeki ya da maaşı yazmayan ilanını
@@ -163,7 +162,7 @@ KURALLAR:
   uyuyor diye yüksek puan verme — aynı başlıklı ilan lisans şartı taşıyor olabilir.
 - Deneyim şartı kişinin profilini açıkça aşıyorsa (ör. "5 yıl yöneticilik") puanı düşür.
 - Kişinin güçlü yanlarından biri ilanda özellikle aranıyorsa puanı yükselt ve gerekçede yaz.
-- Gerekçe TEK cümle, kişiye hitap ederek (sen dili), somut: neden uygun ya da değil.
+- Gerekçe TEK cümle${v2 ? " (en fazla 25 kelime)" : ""}, kişiye hitap ederek (sen dili), somut: neden uygun ya da değil.
 - "uyusan" ve "uyusmayan" ETİKET, cümle değil: her madde 1-4 kelime ("Maya", "KPSS önlisans",
   "Ankara", "5 yıl deneyim şartı", "vardiya"). En fazla 3'er tane, en önemlileri.
   uyusan = ilanın istediği ve kişide OLAN şeyler. uyusmayan = ilanın istediği ve kişide
@@ -176,11 +175,64 @@ KURALLAR:
 - İlan metninde son başvuru tarihi AÇIKÇA yazıyorsa "sonBasvuru" alanına YYYY-AA-GG olarak
   yaz; yazmıyorsa null. Tahmin etme, "15 gün içinde" gibi göreli ifadeyi tarihe çevirme.
 
-${ILAN_GUVENILIRLIGI ? GUVENILIRLIK_BOLUMU : ""}
+${v2 ? EK_ALANLAR_BOLUMU : ""}${ILAN_GUVENILIRLIGI ? GUVENILIRLIK_BOLUMU : ""}
 SADECE geçerli JSON döndür:
 {"puan": 0, "gerekce": "...", "uyusan": ["..."], "uyusmayan": ["..."], "sonBasvuru": null${
-    ILAN_GUVENILIRLIGI ? `,\n "risk": null, "uyarilar": []` : ""
-  }}`;
+    v2 ? `,\n "uygunKadro": null, "basvuruYolu": null, "belgeler": [], "sinavTarihi": null, "dogrula": []` : ""
+  }${ILAN_GUVENILIRLIGI ? `,\n "risk": null, "uyarilar": []` : ""}}`;
+
+/**
+ * Prompt v2 (09.12.2026): fixed facts the user entered herself (Tercih Rehberi: gender,
+ * program, KPSS P93) plus today's date, and the practical fields she needs to act on an
+ * ad (which post fits her, how to apply, documents, exam date, what to check). Off until
+ * the developer approves it after a sample run: KARIYER_PROMPT_V2=1 in .env.local.
+ */
+export const PROMPT_V2 = process.env.KARIYER_PROMPT_V2 === "1";
+
+export interface SabitBilgiler {
+  /** "9 Aralık 2026" */
+  bugun: string;
+  cinsiyet?: "kadin" | "erkek";
+  /** Name of the associate-degree program she graduated from */
+  program?: string;
+  /** KPSS P93 score she entered */
+  p93?: number;
+}
+
+function sabitleriYaz(s?: SabitBilgiler | null): string {
+  if (!s) return "";
+  const satirlar = [
+    `- Bugünün tarihi: ${s.bugun}. Yaşı, süreleri ve tarihleri buna göre hesapla.`,
+    s.cinsiyet
+      ? `- Cinsiyet: ${s.cinsiyet === "kadin" ? "kadın" : "erkek"}. Yalnızca ${s.cinsiyet === "kadin" ? "erkek" : "kadın"} adaylara açık kadro kişiye KAPALIDIR; ilandaki tek uygun kadro buysa 0-24 ver.`
+      : "",
+    // Without the closed-list rule a post was offered as fitting while "bölüm listede yok" was
+    // tagged on it (İçişleri 1170, 10.12.2026: 58 for one copy, 30 and 35 for the others)
+    s.program
+      ? `- Mezun olduğu önlisans programı: ${s.program}. Bir kadro kabul ettiği programları TEK TEK sayıyorsa ve bu program
+  listede yoksa o kadro kişiye KAPALIDIR (adı benzeyen program aynı sayılmaz): uygunKadro'ya yazma; ilanda kişiye
+  açık başka kadro yoksa en fazla 30 ver. İlan "herhangi bir önlisans" diyorsa ya da bölüm yerine sertifika gibi başka
+  bir yol tanıyorsa kadro AÇIKTIR. Bölüm listesi metinde hiç yoksa kapalı sayma, "dogrula"ya yaz.`
+      : "",
+    typeof s.p93 === "number"
+      ? `- KPSS P93 puanı: ${String(s.p93).replace(".", ",")}. İlan bir taban puan yazıyorsa ve bu puan tabanın altındaysa o kadro kapalıdır.`
+      : "",
+  ].filter(Boolean);
+  return `\nKESİN BİLGİLER (kişinin kendi girdiği, doğru kabul et):\n${satirlar.join("\n")}\n`;
+}
+
+const EK_ALANLAR_BOLUMU = `EK ALANLAR — kişi ilanı açmadan ne yapacağını görsün; YALNIZCA ilan metninde AÇIKÇA yazanı yaz,
+yazmıyorsa null ya da boş liste. Tahmin etme.
+- "uygunKadro": kişinin başvurabileceği kadronun kısa adı ve kilit şartı, en fazla 60 karakter
+  ("Büro Personeli · önlisans · P93 ≥ 70", "Tekniker (Bilgisayar) · ilgili önlisans"). Kişiye açık
+  kadro yoksa null.
+- "basvuruYolu": "e-Devlet" | "Kariyer Kapısı" | "şahsen" | "posta" | "kurum sitesi" | "ÖSYM" | null.
+- "belgeler": istenen belgeler, en fazla 5 kısa etiket ("diploma", "KPSS sonuç belgesi").
+- "sinavTarihi": sınav ya da mülakat tarihi YYYY-AA-GG; yazmıyorsa null.
+- "dogrula": başvurmadan önce kişinin kendisinin kontrol etmesi gereken en fazla 3 kısa madde
+  (ilanın istediği ama profilde bilinmeyen şartlar: "35 yaş sınırı", "B sınıfı ehliyet").
+
+`;
 
 /** İlan güvenilirliği bölümü — yalnızca ILAN_GUVENILIRLIGI açıkken prompt'a girer */
 const GUVENILIRLIK_BOLUMU = `İLAN GÜVENİLİRLİĞİ — uygunluktan AYRI değerlendir; uygun görünen ilan da tuzak olabilir.
@@ -220,16 +272,19 @@ export function ilanMetni(ilan: {
   aciklama?: string | null;
   maas?: string | null;
   kaynak: string;
-}): string {
+}, v2: boolean = PROMPT_V2): string {
+  // v2: 24.000. A third of the scored public ads hit 12.000, and multi-post tables lost the
+  // post she could apply to ("İnfaz ve Koruma Memuru kısmında yarım kaldı", Adli Tıp).
+  const sinir = v2 ? 24_000 : 12_000;
   return [
     `Başlık: ${ilan.baslik}`,
     ilan.sirket ? `Şirket: ${ilan.sirket}` : "",
     ilan.sehir ? `Şehir: ${ilan.sehir}` : "",
     ilan.maas ? `Maaş: ${ilan.maas}` : "",
     `Kaynak: ${ilan.kaynak}`,
-    // 12.000: kaynakların kendi sınırıyla aynı; Kariyer Kapısı'nda pozisyonlar
-    // önde, genel şartlar sonda — 10.000 sondaki genel şartı kesiyordu (inceleme bulgusu)
-    ilan.aciklama ? `\nAçıklama:\n${ilan.aciklama.slice(0, 12_000)}` : "\n(Açıklama yok — yalnızca başlık ve şehir biliniyor.)",
+    // Sources store up to 30.000 (since 09.12.2026). Kariyer Kapısı puts the posts first and
+    // the general terms last; 10.000 used to cut those terms (review finding)
+    ilan.aciklama ? `\nAçıklama:\n${ilan.aciklama.slice(0, sinir)}` : "\n(Açıklama yok — yalnızca başlık ve şehir biliniyor.)",
   ]
     .filter(Boolean)
     .join("\n");

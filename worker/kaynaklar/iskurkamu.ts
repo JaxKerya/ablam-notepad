@@ -22,14 +22,20 @@
 // adapter has never completed a live scan. Province-page parsing, the PDF
 // download and the stored URL are therefore unverified against the live site,
 // and the source should stay unregistered until the owner decides what to do.
+//
+// Attachments (measured 10.12.2026, 34 live rows): every row has one PDF and no
+// embedded files; .docx/.rtf rows are read too in case they appear. Links inside
+// the PDFs (portals, regulations, forms) are not followed.
 
 import { createHash } from "node:crypto";
 import type { HamIlan } from "../../lib/kariyer";
 import { sadelestir } from "../../lib/kariyer";
-import { pdfMetni } from "./belge";
+import { belgeOku, belgeTuru } from "./belge";
+import { aciklamaKur, type EkKaydi } from "./ekler";
 import type { Page } from "playwright-core";
 import { metneCevir, nazikBekle, varliklariCoz } from "./http";
 import { tarayiciAc } from "./iskur";
+import { sonucDuyurusuMu } from "./kamuilan";
 
 const KOK = "https://www.iskur.gov.tr";
 const SAYFA = `${KOK}/ilanlar/kamu-memur-alim-ilanlari/`;
@@ -74,6 +80,12 @@ interface Satir {
 // was published" from "the text could not be read".
 const TARANMIS_PDF_NOTU = "[İlanın PDF'i taranmış görüntü; metni okunamadı. Koşullar ilanın aslından doğrulanmalı.]";
 const INDIRILEMEDI_NOTU = "[İlanın PDF'i indirilemedi; yalnız başlık biliniyor. Koşullar ilanın aslından doğrulanmalı.]";
+const DOSYA_YOK_NOTU = "[İlanın dosyası yok; yalnız başlık biliniyor.]";
+const okunamadiNotu = (neden: string) => `[İlanın dosyası okunamadı (${neden}); yalnız başlık biliniyor. Koşullar ilanın aslından doğrulanmalı.]`;
+/** File types read here; the real type is still told from the bytes */
+const OKUNAN_DOSYA = /\.(pdf|docx?|rtf)$/i;
+/** Same as belge.ts GORSEL_EN_BUYUK_BAYT: larger files are not brought over */
+const EN_BUYUK_BAYT = 20_000_000;
 
 const reddedildiMi = (html: string) => html.length < 2000 && /Request Rejected/i.test(html);
 
@@ -85,34 +97,38 @@ function reddiDenetle(html: string) {
 }
 
 /**
- * Downloads one announcement PDF. The outcomes are kept apart because they are
- * handled differently: a WAF rejection is retried on the next run, the other
- * failures are not expected to heal by themselves.
+ * Downloads one announcement file of any type. The outcomes are kept apart because
+ * they are handled differently: a WAF rejection is retried on the next run, the
+ * other failures are not expected to heal by themselves.
  */
-export async function pdfOku(
+export async function dosyaIndir(
   sayfa: Page,
   adres: string
-): Promise<{ durum: "metin" | "taranmis" | "reddedildi" | "pdfDegil"; metin: string }> {
+): Promise<{ durum: "tamam"; bayt: Uint8Array } | { durum: "reddedildi" | "dosyaDegil" | "buyuk"; bayt?: undefined }> {
   // Fetched by the page itself (same origin, the browser's own request), then handed
-  // over as base64. Files over 8 MB are left unread, like pdfMetni's own limit.
-  const cevap = await sayfa.evaluate(async (url) => {
-    const r = await fetch(url);
-    const tur = r.headers.get("content-type") ?? "";
-    if (!tur.includes("pdf")) return { tur, b64: "", metin: (await r.text()).slice(0, 3000) };
-    const bayt = new Uint8Array(await r.arrayBuffer());
-    if (bayt.length > 8_000_000) return { tur, b64: "", metin: "" };
-    let ikili = "";
-    for (let i = 0; i < bayt.length; i += 0x8000) ikili += String.fromCharCode(...bayt.subarray(i, i + 0x8000));
-    return { tur, b64: btoa(ikili), metin: "" };
-  }, adres);
-  if (cevap.tur.includes("pdf")) {
-    const tampon = Buffer.from(cevap.b64, "base64");
-    const metin = cevap.b64 ? await pdfMetni(tampon.buffer.slice(tampon.byteOffset, tampon.byteOffset + tampon.byteLength) as ArrayBuffer) : "";
-    // A PDF did arrive but gave no text: a scan (or a file over the size limit)
-    return metin ? { durum: "metin", metin } : { durum: "taranmis", metin: "" };
+  // over as base64. Up to 20 MB comes over: the text path skips PDFs over 8 MB, and
+  // such a file is almost always a scan, which Claude reads from its page images.
+  const cevap = await sayfa.evaluate(
+    async ({ url, sinir }) => {
+      const r = await fetch(url);
+      const bayt = new Uint8Array(await r.arrayBuffer());
+      if (bayt.length > sinir) return { buyuk: true, b64: "" };
+      let ikili = "";
+      for (let i = 0; i < bayt.length; i += 0x8000) ikili += String.fromCharCode(...bayt.subarray(i, i + 0x8000));
+      return { buyuk: false, b64: btoa(ikili) };
+    },
+    { url: adres, sinir: EN_BUYUK_BAYT }
+  );
+  if (cevap.buyuk) return { durum: "buyuk" };
+  // A copy, not a view on Buffer's shared pool: unpdf detaches the buffer it reads
+  const bayt = new Uint8Array(Buffer.from(cevap.b64, "base64"));
+  // The type comes from the bytes: the WAF's block page (HTTP 200, text/html) or a
+  // moved file's HTML page would otherwise pass for the announcement
+  if (belgeTuru(bayt) === "html") {
+    const html = Buffer.from(bayt.subarray(0, 3000)).toString("utf8");
+    return { durum: reddedildiMi(html) ? "reddedildi" : "dosyaDegil" };
   }
-  // Not a PDF: the WAF's block page (HTTP 200, text/html) or a moved file
-  return { durum: reddedildiMi(cevap.metin) ? "reddedildi" : "pdfDegil", metin: "" };
+  return { durum: "tamam", bayt };
 }
 
 /** Opens a page in the browser and returns its HTML */
@@ -220,41 +236,70 @@ async function tara(
     throw new Error(`ilan tablosu okunamadı (${iller.length} ilde sayaç var, ${ilHatasi} il sayfası hata verdi)`);
   }
 
-  const aktif = [...satirlar].filter(([, s]) => !s.bit || s.bit.getTime() >= bugun.getTime());
+  const suresiGecmemis = [...satirlar].filter(([, s]) => !s.bit || s.bit.getTime() >= bugun.getTime());
+  const aktif = suresiGecmemis.filter(([, s]) => !sonucDuyurusuMu(s.baslik));
+  if (aktif.length < suresiGecmemis.length) {
+    log(`İŞKUR Kamu: ${suresiGecmemis.length - aktif.length} sonuç/aday listesi duyurusu atlandı (dosyası indirilmedi)`);
+  }
 
   const ilanlar: HamIlan[] = [];
   let pdfHatasi = 0;
   let reddedilen = 0;
+  let taranmisSayisi = 0;
   for (const [kimlik, s] of aktif) {
     if (bilinenKimlikler.has(kimlik)) continue;
     if (ilanlar.length >= detaySiniri) break;
 
     // new URL percent-encodes the Turkish letters Umbraco keeps in file names
     const dosyaAdresi = s.dosya ? new URL(s.dosya, KOK).href : null;
+    const kisaBaslik = s.baslik.slice(0, 60);
     let metin = "";
-    let not: string | undefined;
-    if (dosyaAdresi && /\.pdf$/i.test(s.dosya ?? "")) {
+    let not = DOSYA_YOK_NOTU;
+    let kayit: EkKaydi | undefined;
+    if (dosyaAdresi && !OKUNAN_DOSYA.test(s.dosya ?? "")) {
+      not = okunamadiNotu(`${s.dosya?.match(/\.[a-z0-9]+$/i)?.[0] ?? "uzantısız"} dosya okunmuyor`);
+      kayit = { ad: "İlan dosyası", url: dosyaAdresi, sinif: "ilan", durum: "atlandi", neden: "desteklenmeyen uzantı" };
+    } else if (dosyaAdresi) {
+      kayit = { ad: "İlan dosyası", url: dosyaAdresi, sinif: "ilan", durum: "indirilemedi" };
       try {
         await nazikBekle();
-        const sonuc = await pdfOku(sayfa, dosyaAdresi);
-        if (sonuc.durum === "reddedildi") {
+        const indirilen = await dosyaIndir(sayfa, dosyaAdresi);
+        if (indirilen.durum === "reddedildi") {
           // Emitting the announcement now would put its id among the known ones
-          // and the PDF would never be fetched again; leave it (and the rest,
+          // and the file would never be fetched again; leave it (and the rest,
           // rather than keep knocking on a WAF that said no) to the next run
           reddedilen++;
           break;
         }
-        metin = sonuc.metin;
-        if (sonuc.durum === "taranmis") not = TARANMIS_PDF_NOTU;
-        if (sonuc.durum === "pdfDegil") {
+        if (indirilen.durum === "dosyaDegil") {
           pdfHatasi++;
           not = INDIRILEMEDI_NOTU;
-          log(`İŞKUR Kamu: PDF yerine başka içerik geldi (${s.baslik.slice(0, 60)})`);
+          log(`İŞKUR Kamu: dosya yerine başka içerik geldi (${kisaBaslik})`);
+        } else if (indirilen.durum === "buyuk") {
+          // Over Claude's PDF limit too; such a file has always been a scan
+          taranmisSayisi++;
+          not = TARANMIS_PDF_NOTU;
+          kayit = { ...kayit, durum: "buyuk", neden: "20 MB üstü" };
+        } else if (indirilen.durum === "tamam") {
+          // A scan (no text, or only a header line) is read from its page images by
+          // Claude inside belgeOku; its fragment is never passed on as the announcement
+          const sonuc = await belgeOku(indirilen.bayt, { rol: "ana", etiket: `İŞKUR Kamu (${s.baslik.slice(0, 50)})`, log, gorselIzinli: true });
+          metin = sonuc.metin;
+          kayit = { ...kayit, tur: sonuc.tur, durum: sonuc.durum, karakter: metin.length, ...(sonuc.neden ? { neden: sonuc.neden } : {}) };
+          if (!metin) {
+            log(`İŞKUR Kamu: ilan dosyası okunamadı (${kisaBaslik}): ${sonuc.neden ?? sonuc.durum}`);
+            if (sonuc.durum === "taranmis" || sonuc.durum === "buyuk") {
+              taranmisSayisi++;
+              not = TARANMIS_PDF_NOTU;
+            } else {
+              not = okunamadiNotu(sonuc.neden ?? sonuc.durum);
+            }
+          }
         }
       } catch (e) {
         pdfHatasi++;
         not = INDIRILEMEDI_NOTU;
-        log(`İŞKUR Kamu: PDF okunamadı (${s.baslik.slice(0, 60)}): ${(e as Error).message}`);
+        log(`İŞKUR Kamu: dosya okunamadı (${kisaBaslik}): ${(e as Error).message}`);
       }
     }
 
@@ -270,10 +315,19 @@ async function tara(
       // nationwide, so the province is not a reliable work location; left empty
       // ("unknown") like Kamu İlan and kept in ham
       sehir: undefined,
-      aciklama: metin ? metin.slice(0, 12_000) : not,
+      // A long text is cut with an explicit "[… N karakter kısaltıldı]" note
+      aciklama: aciklamaKur([{ metin: metin || not, oncelik: 20, tavan: 24_000 }]),
       url: dosyaAdresi ?? s.sayfaAdresi,
       sonBasvuru: s.bit?.toISOString(),
-      ham: { il: s.il, baslik: s.baslik, dosya: s.dosya, pdf: Boolean(metin), taranmis: not === TARANMIS_PDF_NOTU },
+      ham: {
+        il: s.il,
+        baslik: s.baslik,
+        dosya: s.dosya,
+        pdf: Boolean(metin),
+        taranmis: !metin && not === TARANMIS_PDF_NOTU,
+        ekler: kayit ? [kayit] : [],
+        ekSurumu: 2,
+      },
     });
   }
   if (reddedilen) {
@@ -281,7 +335,6 @@ async function tara(
     if (!ilanlar.length) throw new Error("ilan PDF'i reddedildi (iskur.gov.tr güvenlik duvarı 'Request Rejected' döndü)");
     log("İŞKUR Kamu: bir PDF isteği reddedildi, kalan ilanlar sonraki taramaya bırakıldı");
   }
-  const taranmisSayisi = ilanlar.filter((i) => i.aciklama === TARANMIS_PDF_NOTU).length;
   if (taranmisSayisi) log(`İŞKUR Kamu: ${taranmisSayisi} ilanın PDF'i taranmış görüntü, metni okunamadı`);
   if (pdfHatasi) log(`İŞKUR Kamu: ${pdfHatasi} ilanın PDF'i okunamadı, yalnız başlıkla değerlendirilecek`);
   return { ilanlar, gorulen: aktif.length };

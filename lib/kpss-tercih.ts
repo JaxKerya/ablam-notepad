@@ -295,3 +295,31 @@ export function sorulacakKodlar(veri: TercihVerisi, durum: TercihDurumu): Tercih
     .map(([kod, n]) => ({ kod, metin: kodMetni(kod, veri), ...n }))
     .sort((a, b) => b.kontenjan - a.kontenjan || a.kod.localeCompare(b.kod));
 }
+
+// ---------------------------------------------------------------- round announcements
+
+const HARF_SADE: Record<string, string> = { ç: "c", ğ: "g", ı: "i", ö: "o", ş: "s", ü: "u", â: "a", î: "i", û: "u" };
+
+/** Same folding as worker/kpss/ayristir.ts `sade` (case, diacritics, punctuation); kept here so the site does not load the PDF parser */
+function baslikSade(s: string): string {
+  return s
+    .toLocaleLowerCase("tr")
+    .replace(/[çğıöşüâîû]/g, (c) => HARF_SADE[c])
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+/** "KPSS-2026/2: Bazı Kamu Kurum ve Kuruluşlarının … Tercih Kılavuzu ve Tablolar" -> "2026/2"; null for anything else */
+export function tercihKilavuzuDonemi(baslik: string): string | null {
+  const b = baslikSade(baslik);
+  const m = b.match(/\bkpss (20\d{2}) (\d{1,2})\b/);
+  return m && /bazi kamu kurum/.test(b) && /tercih kilavuzu/.test(b) && /tablo/.test(b) ? `${m[1]}/${Number(m[2])}` : null;
+}
+
+/** "2026/2" -> 202602: rounds in the order they were held; anything else sorts first */
+export function donemSirasi(donem: string): number {
+  const m = /^(\d{4})\/(\d{1,2})$/.exec(donem);
+  return m ? Number(m[1]) * 100 + Number(m[2]) : -1;
+}

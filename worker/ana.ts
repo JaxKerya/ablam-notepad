@@ -33,8 +33,8 @@ import { adaletTara } from "./kaynaklar/adalet";
 import { osymTara } from "./kaynaklar/osym";
 import { iskurKamuTara } from "./kaynaklar/iskurkamu";
 import { bosOzet, ilanlariDegerlendir, yarimKalanlariTamamla, type DegerlendirmeOzeti } from "./degerlendir";
-import { bildirimleriGonder, kirilmaUyarisi } from "./bildir";
-import { kpssDuyurulariniIsle } from "./kpss/yukle";
+import { bildirimleriGonder, kirilmaUyarisi, sessizSifirUyarisi } from "./bildir";
+import { kpssDuyurulariniIsle, kpssSonuclariniIsle } from "./kpss/yukle";
 
 const log = (m: string) => console.log(`[${new Date().toISOString().slice(11, 19)}] ${m}`);
 
@@ -66,6 +66,8 @@ interface KaynakSonucu {
   arananlar?: string[];
   /** Partial failure worth showing on the scan record (e.g. "8/12 terim düştü: HTTP 429") */
   uyari?: string;
+  /** ÖSYM only: KPSS results announcements, read into Tercih Rehberi (kpssSonuclariniIsle) */
+  sonucDuyurulari?: { donem: string; url: string }[];
 }
 
 interface KaynakTanimi {
@@ -273,6 +275,8 @@ async function kaynagiKos(db: Db, k: KaynakTanimi, profil: KariyerProfili, filtr
     // A new "KPSS-<year>/<n> … Tercih Kılavuzu ve Tablolar" announcement: load its tables for the
     // Tercih Rehberi page. Catches and logs its own failures, so the scan goes on either way.
     if (k.ad === "osym") await kpssDuyurulariniIsle(db, sonuc.ilanlar, log);
+    // A round's results ("en küçük ve en büyük puanlar"): merged into the stored round automatically
+    if (k.ad === "osym" && sonuc.sonucDuyurulari?.length) await kpssSonuclariniIsle(db, sonuc.sonucDuyurulari, log);
     if (sonuc.tumKimlikler) await kaybolanlariIsaretle(db, k.ad, sonuc.tumKimlikler, sonuc.arananlar);
 
     const ozet = await ilanlariDegerlendir(db, sonuc.ilanlar, profil, filtre, log);
@@ -281,6 +285,7 @@ async function kaynagiKos(db: Db, k: KaynakTanimi, profil: KariyerProfili, filtr
       yeni: ozet.yeni,
       hata: [sonuc.uyari, ...ozet.hatalar.slice(0, 5)].filter(Boolean).join(" | ") || null,
     });
+    if (!sonuc.gorulen) await sessizSifirUyarisi(db, k.ad, k.etiket).catch((h) => log(`uyarı gönderilemedi: ${h}`));
     return ozet;
   } catch (e) {
     const mesaj = (e as Error).message;

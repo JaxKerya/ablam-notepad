@@ -13,8 +13,14 @@
 // strict and nothing else on the page is ever fetched. The site has no
 // robots.txt (302 to the home page); one list request per run plus one detail
 // request per new announcement.
+//
+// Attachments (10.12.2026): general rounds' PDFs are not read here, worker/kpss/yukle.ts
+// parses them into the Tercih Rehberi. An institution's own round gets its kılavuz and
+// nitelik PDFs read (about 40k and 15k characters); its TABLO-1/2/3 files are
+// 100-250 pages each (up to 995k characters, sorted by province) and are never fetched.
 
 import type { HamIlan } from "../../lib/kariyer";
+import { aciklamaKur, ekleriOku, type Bolum, type EkAdayi, type EkKaydi } from "./ekler";
 import { getir, metneCevir, nazikBekle, varliklariCoz } from "./http";
 
 const SITE = "https://www.osym.gov.tr";
@@ -35,6 +41,13 @@ const ACILIS = /tercih|kılavuz|yerleştir/;
 const KAPANIS = /sonuç|sayısal bilgi|sıralama|en küçük|en büyük|itiraz/;
 // General rounds; anything else is a single institution's round, which may have no önlisans post.
 const GENEL_TUR = /bazı kamu kurum/;
+// Follow-up notices of an open round ("… Tercih Yapan/Yapacak Olan Adayların Dikkatine!"):
+// their attachments are never downloaded
+const TAKIP = /dikkatine/;
+
+// dokuman.osym.gov.tr answers a browser-like User-Agent with an HTTP-200 block page;
+// documents are requested as what we are (same rule as worker/kpss/yukle.ts BELGE_BASLIKLARI)
+const BELGE_BASLIKLARI = { "user-agent": "node" };
 
 const AYLAR = ["ocak", "şubat", "mart", "nisan", "mayıs", "haziran", "temmuz", "ağustos", "eylül", "ekim", "kasım", "aralık"];
 const AY_DESENI = AYLAR.join("|");
@@ -106,10 +119,16 @@ export function sonTercihGunu(metin: string): Date | null {
   return new Date(`${[...gunler][0]}T23:59:00+03:00`);
 }
 
-/** Body of an announcement page: text plus the guide/table PDF links, which the text alone would lose */
-function detayMetni(html: string): string {
+interface Detay {
+  metin: string;
+  /** The guide/table PDF links, which the text alone would lose */
+  belgeler: { ad: string; url: string }[];
+}
+
+/** Body of an announcement page: text plus its PDF links */
+function detayOku(html: string): Detay {
   const bas = html.indexOf('class="row content"');
-  if (bas < 0) return "";
+  if (bas < 0) return { metin: "", belgeler: [] };
   // The side menu column follows the text column; cut at its opening tag
   const menu = html.indexOf("sinavGrubuYanMenu", bas);
   const son = menu > 0 ? html.lastIndexOf('class="col-sm-3"', menu) : -1;
@@ -117,15 +136,138 @@ function detayMetni(html: string): string {
   const metin = varliklar(metneCevir(govde))
     .replace(/\n\s*\n+/g, "\n")
     .trim();
-  const belgeler: string[] = [];
+  const belgeler: Detay["belgeler"] = [];
   for (const a of govde.matchAll(/<a\b[^>]*href="([^"]+\.pdf)"[^>]*>([\s\S]*?)<\/a>/gi)) {
+    // An empty link text is skipped: the 2026/1 page hides a stale 2015 guide behind one
     const ad = varliklar(metneCevir(a[2])).replace(/\s+/g, " ").trim();
-    if (ad) belgeler.push(`- ${ad}: ${a[1].startsWith("//") ? `https:${a[1]}` : a[1]}`);
+    if (ad) belgeler.push({ ad, url: a[1].startsWith("//") ? `https:${a[1]}` : a[1] });
   }
-  return belgeler.length ? `${metin}\n\nBelgeler:\n${belgeler.join("\n")}` : metin;
+  return { metin, belgeler };
 }
 
-export async function osymTara(secenekler: OsymSecenekleri = {}): Promise<{ ilanlar: HamIlan[]; gorulen: number }> {
+/** Folded for matching link texts ("TABLO-2 ÖN LİSANS", "Aranan Nitelikler") */
+const sade = (s: string) => s.toLocaleLowerCase("tr").replace(/[ıİ]/g, "i").normalize("NFD").replace(/[̀-ͯ]/g, "");
+
+/**
+ * An institution's own round: reads the round's kılavuz and nitelik PDFs, never its
+ * position tables. Only links into the round's own folder
+ * (dokuman.osym.gov.tr/pdfdokuman/<yyyy>/KPSS/TERCIH<n>/) are taken.
+ */
+async function kurumaOzelEkler(
+  belgeler: Detay["belgeler"],
+  tur: { yil: string; no: string },
+  sayfaUrl: string,
+  log: (m: string) => void
+): Promise<{ bolumler: Bolum[]; kayit: EkKaydi[]; ozetSatiri: string; tablolar: string[] }> {
+  const klasor = new RegExp(`/pdfdokuman/${tur.yil}/kpss/tercih0*${Number(tur.no)}/`, "i");
+  const adaylar: EkAdayi[] = [];
+  const tablolar: string[] = [];
+  for (const b of belgeler) {
+    const ad = sade(b.ad);
+    if (!klasor.test(b.url)) continue;
+    // The class is given here because ÖSYM's titles ("Genel Bilgiler") say little to
+    // ekSinifi; anything else (e.g. "Özel Koşullar") is left to ekSinifi
+    const sinif = /kilavuz|genel bilgi/.test(ad) ? "kilavuz" : /nitelik/.test(ad) ? "sart" : undefined;
+    // TABLO-1/2/3: hundreds of pages each, rows sorted by province
+    if (!sinif && /\btablo/.test(ad)) {
+      // "TABLO-2. 657 SAYILI DMK'NIN 4/B …" -> "TABLO-2"
+      tablolar.push(b.ad.match(/^tablo\s*-?\s*\d+/i)?.[0] ?? b.ad.slice(0, 60));
+      continue;
+    }
+    adaylar.push({ url: b.url, ad: b.ad, ...(sinif ? { sinif } : {}) });
+  }
+  const atlanan = belgeler.length - adaylar.length - tablolar.length;
+  if (atlanan) log(`ÖSYM: turun klasörü dışındaki ${atlanan} PDF bağlantısı okunmadı (${sayfaUrl})`);
+  if (!adaylar.length) return { bolumler: [], kayit: [], ozetSatiri: "", tablolar };
+  const sonuc = await ekleriOku(adaylar, {
+    etiket: "ÖSYM",
+    log,
+    taban: sayfaUrl,
+    indir: async (u) => {
+      const bayt = await (await getir(u, { headers: BELGE_BASLIKLARI }, 60_000)).arrayBuffer();
+      // A block page comes with HTTP 200; never retried under another identity
+      if (Buffer.from(bayt.slice(0, 5)).toString("latin1") !== "%PDF-") throw new Error("PDF yerine başka bir yanıt geldi");
+      return bayt;
+    },
+    // The guide holds the round's rules (which KPSS year, P93 for önlisans, dates)
+    oncelik: { kilavuz: 30 },
+    tavan: { kilavuz: 10_000 },
+  });
+  return { ...sonuc, tablolar };
+}
+
+/**
+ * One announcement page -> ad record. Exported for dry runs on past rounds (the
+ * list page only reaches back to January); the scanner calls it for each new row.
+ */
+export async function osymIlani(d: OsymDuyurusu, html: string, log: (m: string) => void = () => {}): Promise<HamIlan> {
+  const url = `${SITE}/${d.slug}`;
+  const { metin, belgeler } = detayOku(html);
+  // A page that loads but yields no text is a layout change, not a transient
+  // error: retrying would never succeed, so the notice still goes out with its link.
+  if (!metin) log(`ÖSYM: duyuru metni ayrıştırılamadı, yalnızca başlık kaydediliyor (${d.baslik.slice(0, 60)})`);
+
+  const b = d.baslik.toLocaleLowerCase("tr");
+  const turEslesme = b.match(YERLESTIRME_TURU);
+  const genel = GENEL_TUR.test(b);
+  const takip = TAKIP.test(b);
+  const son = sonTercihGunu(metin);
+  const satirlar = [ACIKLAMA_BASI];
+  if (genel) satirlar.push("Genel tur: önlisans kadroları ve sana uygunluğu Tercih Rehberi'nde (/kariyer/tercih) il il listelenir; kılavuz ve tablo PDF'leri burada okunmadı.");
+  else satirlar.push("Kuruma özel yerleştirme: önlisans kadrosu olup olmadığı kılavuzdan ve tablolardan doğrulanmalı.");
+  if (son) {
+    const gun = new Date(son.getTime() + 3 * 3_600_000);
+    const ay = AYLAR[gun.getUTCMonth()];
+    satirlar.push(`Son tercih günü: ${gun.getUTCDate()} ${ay[0].toLocaleUpperCase("tr")}${ay.slice(1)} ${gun.getUTCFullYear()}, saat 23.59.`);
+  }
+
+  let ekler: Awaited<ReturnType<typeof kurumaOzelEkler>> = { bolumler: [], kayit: [], ozetSatiri: "", tablolar: [] };
+  if (!genel && !takip && turEslesme && belgeler.length) {
+    ekler = await kurumaOzelEkler(belgeler, { yil: turEslesme[1], no: turEslesme[2] }, url, log);
+    if (ekler.tablolar.length)
+      satirlar.push(`Tablo dosyaları okunmadı (${ekler.tablolar.join(", ")}): yüzlerce sayfalık il il kadro listeleri; önlisans kadroları TABLO-2'de.`);
+  }
+  if (metin) satirlar.push("", metin);
+  // A follow-up notice's files are only counted: they may name candidates
+  if (takip && belgeler.length) satirlar.push("", `${belgeler.length} ek dosya (takip duyurusu, okunmadı).`);
+  else if (belgeler.length) satirlar.push("", "Belgeler:", ...belgeler.map((x) => `- ${x.ad}: ${x.url}`));
+
+  return {
+    kaynak: "osym",
+    kaynakId: d.slug,
+    baslik: d.baslik,
+    sirket: "ÖSYM",
+    // Nationwide placement; empty means "unknown", so the city filter does not drop it
+    sehir: undefined,
+    aciklama: aciklamaKur([{ metin: satirlar.join("\n"), oncelik: 10, tavan: 12_000 }, ...ekler.bolumler], ekler.ozetSatiri),
+    url,
+    yayinTarihi: d.tarih?.toISOString(),
+    sonBasvuru: son?.toISOString(),
+    ham: { tur: turEslesme?.slice(1, 3).join("/"), detay: Boolean(metin), ekler: ekler.kayit, ekSurumu: 2 },
+  };
+}
+
+/** A general round's results announcement: its page links the "en küçük ve en büyük puanlar" PDFs */
+export interface SonucDuyurusu {
+  /** "2026/1" */
+  donem: string;
+  url: string;
+}
+
+/**
+ * "KPSS-2026/1: Bazı Kamu Kurum ve Kuruluşların … Yerleştirme Sonuçlarına İlişkin Sayısal Bilgiler"
+ * -> "2026/1"; null for anything else. That page (not "… Sonuçları Açıklandı") carries the
+ * per-level minimum/maximum score PDFs (checked on KPSS-2025/2 and 2026/1).
+ */
+export function sonucDuyurusuDonemi(baslik: string): string | null {
+  const b = baslik.toLocaleLowerCase("tr");
+  const m = b.match(YERLESTIRME_TURU);
+  return m && GENEL_TUR.test(b) && /sayısal bilgi/.test(b) ? `${m[1]}/${Number(m[2])}` : null;
+}
+
+export async function osymTara(
+  secenekler: OsymSecenekleri = {}
+): Promise<{ ilanlar: HamIlan[]; gorulen: number; sonucDuyurulari: SonucDuyurusu[] }> {
   const { bilinenKimlikler = new Set<string>(), gunSiniri = 45 } = secenekler;
   const bugun = secenekler.bugun ?? new Date();
   const log = secenekler.log ?? (() => {});
@@ -141,12 +283,10 @@ export async function osymTara(secenekler: OsymSecenekleri = {}): Promise<{ ilan
   let atlanan = 0;
   for (const d of uygun) {
     if (bilinenKimlikler.has(d.slug)) continue;
-    const url = `${SITE}/${d.slug}`;
-
-    let metin = "";
+    let html: string;
     try {
       await nazikBekle();
-      metin = detayMetni(await (await getir(url)).text());
+      html = await (await getir(`${SITE}/${d.slug}`)).text();
     } catch (e) {
       // Skip instead of saving a body-less record: once the slug is stored it is
       // never fetched again, so one timeout would permanently lose the deadline
@@ -155,37 +295,18 @@ export async function osymTara(secenekler: OsymSecenekleri = {}): Promise<{ ilan
       atlanan++;
       continue;
     }
-    // A page that loads but yields no text is a layout change, not a transient
-    // error: retrying would never succeed, so the notice still goes out with its link.
-    if (!metin) log(`ÖSYM: duyuru metni ayrıştırılamadı, yalnızca başlık kaydediliyor (${d.baslik.slice(0, 60)})`);
-
-    const son = sonTercihGunu(metin);
-    const satirlar = [ACIKLAMA_BASI];
-    if (!GENEL_TUR.test(d.baslik.toLocaleLowerCase("tr")))
-      satirlar.push("Kuruma özel yerleştirme: önlisans kadrosu olup olmadığı kılavuzdan doğrulanmalı.");
-    if (son) {
-      const gun = new Date(son.getTime() + 3 * 3_600_000);
-      const ay = AYLAR[gun.getUTCMonth()];
-      satirlar.push(`Son tercih günü: ${gun.getUTCDate()} ${ay[0].toLocaleUpperCase("tr")}${ay.slice(1)} ${gun.getUTCFullYear()}, saat 23.59.`);
-    }
-    if (metin) satirlar.push("", metin);
-
-    ilanlar.push({
-      kaynak: "osym",
-      kaynakId: d.slug,
-      baslik: d.baslik,
-      sirket: "ÖSYM",
-      // Nationwide placement; empty means "unknown", so the city filter does not drop it
-      sehir: undefined,
-      aciklama: satirlar.join("\n").slice(0, 12_000),
-      url,
-      yayinTarihi: d.tarih?.toISOString(),
-      sonBasvuru: son?.toISOString(),
-      ham: { tur: d.baslik.toLocaleLowerCase("tr").match(YERLESTIRME_TURU)?.slice(1, 3).join("/"), detay: Boolean(metin) },
-    });
+    ilanlar.push(await osymIlani(d, html, log));
   }
   log(`ÖSYM: ${liste.length} duyuru, ${uygun.length} KPSS tercih duyurusu (son ${gunSiniri} gün), ${ilanlar.length} yeni${atlanan ? `, ${atlanan} okunamadı` : ""}`);
+  // Results announcements are not stored as ads: worker/kpss/yukle.ts reads their score
+  // PDF into Tercih Rehberi (kpssSonuclariniIsle), and checks itself what is already loaded
+  const sonucDuyurulari = liste
+    .filter((d) => !d.tarih || d.tarih.getTime() >= esik)
+    .flatMap((d) => {
+      const donem = sonucDuyurusuDonemi(d.baslik);
+      return donem ? [{ donem, url: `${SITE}/${d.slug}` }] : [];
+    });
   // gorulen is the whole list, not the matches: matches are 0 most of the year,
   // and a non-zero count is what shows the page still parses
-  return { ilanlar, gorulen: liste.length };
+  return { ilanlar, gorulen: liste.length, sonucDuyurulari };
 }

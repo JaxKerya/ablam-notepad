@@ -40,6 +40,11 @@ import {
   OZEL_KAYNAK_LISTESI,
   profilBosMu,
   profilDogrula,
+  duyuruGruplari,
+  ekDogrula,
+  kadroAyir,
+  kisaBaslik,
+  okunurYazim,
   sadelestir,
   sehirleriDogrula,
   sonBasvuruMetni,
@@ -63,6 +68,15 @@ function ilanNormalle(ham: unknown): Eslesme["ilan"] {
   const ilan = (Array.isArray(ham) ? ham[0] : ham) as Eslesme["ilan"];
   return ilan?.kaldirildi ? { ...ilan, url: null } : ilan;
 }
+
+/** "23 Ara" for a deadline day ("8 Ara 2028" outside this year); date-only values are read as that calendar day */
+const kisaGun = (gun: string) =>
+  new Date(`${gun.slice(0, 10)}T12:00:00Z`).toLocaleDateString("tr-TR", {
+    day: "numeric",
+    month: "short",
+    ...(gun.slice(0, 4) !== String(new Date().getFullYear()) ? { year: "numeric" as const } : {}),
+    timeZone: "UTC",
+  });
 
 interface Eslesme {
   ilan_id: string;
@@ -91,6 +105,10 @@ interface Eslesme {
     /** Set by the worker when the ad left its source (Careerjet: the link then 404s) */
     kaldirildi?: string | null;
   };
+  /** Scoring measurement; `ek` holds the practical fields of prompt v2 (lib/kariyer.ts IlanEki) */
+  olcum?: { ek?: unknown } | null;
+  /** The same announcement on other official sites; set on the card that stands for the group */
+  kopyalar?: { kaynak: string; url: string | null }[];
 }
 
 interface ProfilSatiri {
@@ -309,7 +327,7 @@ function KariyerUygulamasi() {
       supabase
         .from("kariyer_eslesmeler")
         .select(
-          "ilan_id, puan, gerekce, uyusan, uyusmayan, karar, geri_bildirim, geri_bildirim_notu, risk, uyarilar, basvuru_durumu, basvuru_ts, basvuru_hatirlatma, degerlendirildi, kariyer_ilanlar!inner(baslik, sirket, sehir, url, kaynak, son_basvuru, kaldirildi)"
+          "ilan_id, puan, gerekce, uyusan, uyusmayan, karar, geri_bildirim, geri_bildirim_notu, risk, uyarilar, basvuru_durumu, basvuru_ts, basvuru_hatirlatma, degerlendirildi, olcum, kariyer_ilanlar!inner(baslik, sirket, sehir, url, kaynak, son_basvuru, kaldirildi)"
         )
         .neq("karar", "ele")
         // Ads that left their source are hidden like an expired deadline (the row stays)
@@ -376,7 +394,7 @@ function KariyerUygulamasi() {
     const { data } = await supabase
       .from("kariyer_eslesmeler")
       .select(
-        "ilan_id, puan, gerekce, uyusan, uyusmayan, karar, geri_bildirim, geri_bildirim_notu, risk, uyarilar, basvuru_durumu, basvuru_ts, basvuru_hatirlatma, degerlendirildi, kariyer_ilanlar!inner(baslik, sirket, sehir, url, kaynak, son_basvuru, kaldirildi)"
+        "ilan_id, puan, gerekce, uyusan, uyusmayan, karar, geri_bildirim, geri_bildirim_notu, risk, uyarilar, basvuru_durumu, basvuru_ts, basvuru_hatirlatma, degerlendirildi, olcum, kariyer_ilanlar!inner(baslik, sirket, sehir, url, kaynak, son_basvuru, kaldirildi)"
       )
       .not("kariyer_ilanlar.kaynak", "in", OZEL_KAYNAK_LISTESI)
       .or(ISKUR_KAMU_KOSULU, { referencedTable: "kariyer_ilanlar" })
@@ -395,7 +413,7 @@ function KariyerUygulamasi() {
     const { data } = await supabase
       .from("kariyer_eslesmeler")
       .select(
-        "ilan_id, puan, gerekce, uyusan, uyusmayan, karar, geri_bildirim, geri_bildirim_notu, risk, uyarilar, basvuru_durumu, basvuru_ts, basvuru_hatirlatma, degerlendirildi, kariyer_ilanlar(baslik, sirket, sehir, url, kaynak, son_basvuru, kaldirildi)"
+        "ilan_id, puan, gerekce, uyusan, uyusmayan, karar, geri_bildirim, geri_bildirim_notu, risk, uyarilar, basvuru_durumu, basvuru_ts, basvuru_hatirlatma, degerlendirildi, olcum, kariyer_ilanlar(baslik, sirket, sehir, url, kaynak, son_basvuru, kaldirildi)"
       )
       .not("basvuru_durumu", "is", null)
       .order("basvuru_guncelleme", { ascending: false })
@@ -439,8 +457,39 @@ function KariyerUygulamasi() {
 
   const gruplar = useMemo(() => {
     const g: Record<Karar, Eslesme[]> = { bildir: [], ozet: [], listele: [], ele: [] };
-    for (const e of suzulmus) g[e.karar]?.push(e);
-    for (const k of SIRA) g[k].sort((a, b) => b.puan - a.puan);
+    // Copies of one announcement from several official sites become one card
+    // (lib/kariyer.ts duyuruGruplari). The card is the copy she marked applied or liked,
+    // else the best-rated one; a copy she called "not for me" stands for the group only
+    // when every copy was. The others are linked from the card, none is lost.
+    const oncelik = (e: Eslesme) => [
+      e.basvuru_durumu ? 0 : 1,
+      e.geri_bildirim === "ilgilenmedim" ? 2 : e.geri_bildirim ? 0 : 1,
+      SIRA.indexOf(e.karar),
+      -e.puan,
+    ];
+    const once = (a: Eslesme, b: Eslesme) => {
+      const x = oncelik(a);
+      const y = oncelik(b);
+      for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return x[i] - y[i];
+      return 0;
+    };
+    const kartlar = duyuruGruplari(suzulmus, (e) => ({
+      kaynak: e.ilan?.kaynak ?? "",
+      baslik: e.ilan?.baslik ?? "",
+      sirket: e.ilan?.sirket ?? null,
+      son_basvuru: e.ilan?.son_basvuru ?? null,
+    })).map((grup) => {
+      const [ana, ...diger] = [...grup].sort(once);
+      return diger.length ? { ...ana, kopyalar: diger.map((d) => ({ kaynak: d.ilan.kaynak, url: d.ilan.url })) } : ana;
+    });
+    for (const e of kartlar) g[e.karar]?.push(e);
+    // Inside each group: deadline within three days first (a 60 closing tomorrow must not
+    // sit under a 70 with three weeks left), then by score
+    const acil = (e: Eslesme) => {
+      const k = kalanGun(e.ilan?.son_basvuru);
+      return k !== null && k >= 0 && k <= 3 ? 0 : 1;
+    };
+    for (const k of SIRA) g[k].sort((a, b) => acil(a) - acil(b) || b.puan - a.puan);
     return g;
   }, [suzulmus]);
 
@@ -1177,9 +1226,6 @@ const SEBEPLER = ["Alanım değil", "Şartları taşımıyorum", "Şehir / mesaf
 /** Eşleşme var mı — süzgeç satırı boş listede de görünsün ama hiç eşleşme yokken görünmesin */
 const eslesmeVarMi = (g: Record<Karar, Eslesme[]>) => SIRA.some((k) => g[k].length > 0);
 
-/** Small inline chip on the meta row */
-const META_CIP = "inline-flex h-5 flex-shrink-0 items-center rounded-md px-1.5 text-[11.5px]";
-
 function EslesmeKarti({
   e,
   onGeriBildir,
@@ -1295,158 +1341,117 @@ function EslesmeKarti({
   }
 
   const kalan = kalanGun(e.ilan.son_basvuru);
+  // Prompt v2 fields; empty for ads scored before it
+  const ek = ekDogrula(e.olcum?.ek) ?? {};
+  const { kadro, sart } = kadroAyir(ek.uygunKadro);
   const { sirket, sehir } = e.ilan;
+  // With the post as headline and no institution stored (İŞKUR Kamu), the official title says who is hiring
+  const kurum = sirket ? okunurYazim(sirket) : kadro ? okunurYazim(e.ilan.baslik) : "";
+  const il = sehir ? okunurYazim(sehir) : "";
+  // The post she can apply to is the headline; announcement titles rarely name it
+  const baslik = kadro ?? kisaBaslik(e.ilan.baslik, sirket);
+  // One line each: what the post asks, what she meets, what stands in the way, how to apply.
+  // Only uyusan gets the check mark: the post's terms are not confirmed to be hers.
+  // With the post named, labels that only repeat it ("KPSS P93 78", "Kadın kadrosu") stay in the details.
+  const kadroSade = kadro ? sadelestir(kadro) : "";
+  const tekrar = (u: string) =>
+    !!sart && (/ön ?lisans|kpss|p ?93/i.test(u) || sadelestir(u).split(" ").some((k) => k.length > 3 && kadroSade.includes(k)));
+  const uyan = e.uyusan.filter((u) => !tekrar(u)).slice(0, 2).join(" · ");
+  const engeller = [...e.uyusmayan, ...(ek.dogrula ?? []).map((d) => `Kontrol et: ${d}`)];
+  const engel = engeller.length > 1 ? `${engeller[0]} · ${engeller.length - 1} madde daha` : (engeller[0] ?? "");
+  const nasil = [ek.basvuruYolu ? `Başvuru: ${ek.basvuruYolu}` : "", ek.sinavTarihi ? `sınav ${kisaGun(ek.sinavTarihi)}` : ""].filter(Boolean).join(" · ");
   const orta = !!e.risk && !kritik;
   const halka = kritik ? "ring-rose-300/30" : basvurdu ? "ring-[var(--accent)]/25" : "ring-[var(--k-hair)]";
   const kunye = [kaynakEtiketi(e.ilan.kaynak), `${tarihMetni(e.degerlendirildi)} bulundu`, sonBasvuruMetni(e.ilan.son_basvuru)].filter(Boolean).join(" · ");
 
   return (
-    <article className={`rounded-2xl p-4 ring-1 sm:p-5 ${basvurdu ? "bg-[var(--accent)]/[0.06]" : "bg-[var(--k-card)]"} ${halka}`}>
-      {/* 1: title (+ new dot, open-ad corner button) */}
-      <div className="flex items-start gap-3">
-        {yeni && <span aria-hidden className="mt-[7px] h-1.5 w-1.5 flex-shrink-0 rounded-full bg-[var(--accent)]" />}
-        <h3 className="min-w-0 flex-1 break-words text-[15px] font-semibold leading-5 text-[var(--k-t1)]">
-          {yeni && <span className="sr-only">Yeni: </span>}
-          {e.ilan.url ? (
-            <a
-              href={e.ilan.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className={`line-clamp-2 rounded-sm transition-colors hover:text-[var(--accent-light)] ${ODAK}`}
-            >
-              {e.ilan.baslik}
-              <span className="sr-only"> (yeni sekmede açılır)</span>
-            </a>
-          ) : (
-            <span className="line-clamp-2">{e.ilan.baslik}</span>
-          )}
-        </h3>
+    // Applied cards differ by ring and button only: a lighter ground washed the small text out
+    <article className={`rounded-2xl bg-[var(--k-card)] p-4 ring-1 sm:p-5 ${halka}`}>
+      <div className="flex items-start gap-3 sm:gap-4">
+        {/* 1: last day, always in the same place so dates line up down the list */}
+        <SonGunKutusu gun={e.ilan.son_basvuru} kalan={kalan} />
+
+        {/* 2: who, what, and whether it fits */}
+        <div className="min-w-0 flex-1">
+          <p className="flex items-baseline gap-2 text-[12.5px] leading-[18px] text-[var(--k-t2)]">
+            {/* The institution truncates first, the city stays readable */}
+            <span className="flex min-w-0 flex-1">
+              {yeni && <span className="flex-shrink-0 whitespace-pre font-semibold text-[var(--accent-light)]">Yeni · </span>}
+              {(kurum || !il) && <span className="min-w-0 truncate">{kurum || kaynakEtiketi(e.ilan.kaynak)}</span>}
+              {il && <span className="max-w-[55%] flex-shrink-0 truncate whitespace-pre">{kurum ? ` · ${il}` : il}</span>}
+            </span>
+            <span className={`flex-shrink-0 tabular-nums ${e.karar === "bildir" ? "font-semibold text-[var(--accent-light)]" : ""}`}>
+              <span aria-hidden>Uyum {e.puan}</span>
+              <span className="sr-only">Uyum {e.puan}/100</span>
+            </span>
+          </p>
+          <h3 className="mt-0.5 break-words text-[16px] font-semibold leading-[22px] text-[var(--k-t1)]">
+            {kadro && <span className="sr-only">Kadro: </span>}
+            {e.ilan.url ? (
+              <a
+                href={e.ilan.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={`line-clamp-3 rounded-sm transition-colors hover:text-[var(--accent-light)] ${ODAK}`}
+              >
+                {baslik}
+                <span className="sr-only"> (yeni sekmede açılır)</span>
+              </a>
+            ) : (
+              <span className="line-clamp-3">{baslik}</span>
+            )}
+          </h3>
+          {sart && <p className="mt-0.5 text-[13px] leading-[19px] text-[var(--k-t2)]">İstenen: {sart}</p>}
+
+          <ul className="mt-1.5 space-y-0.5 text-[13px] leading-[19px]">
+            {uyan && (
+              <li className="flex gap-1.5 text-[var(--accent-light)]">
+                <Check size={14} aria-hidden className="mt-[2.5px] flex-shrink-0" />
+                <span className="sr-only">Uyuyor: </span>
+                <span className="min-w-0">{uyan}</span>
+              </li>
+            )}
+            {engel && (
+              <li className="flex gap-1.5 text-amber-200">
+                <TriangleAlert size={14} aria-hidden className="mt-[2.5px] flex-shrink-0" />
+                <span className="sr-only">Dikkat: </span>
+                <span className="min-w-0">{engel}</span>
+              </li>
+            )}
+            {nasil && (
+              <li className="flex gap-1.5 text-[var(--k-t2)]">
+                <Send size={14} aria-hidden className="mt-[2.5px] flex-shrink-0" />
+                <span className="min-w-0">{nasil}</span>
+              </li>
+            )}
+            {!uyan && !engel && !sart && e.gerekce && <li className="line-clamp-2 text-[var(--k-t2)]">{e.gerekce}</li>}
+          </ul>
+        </div>
+      </div>
+
+      {kritik && <UyariSeridi risk={e.risk!} uyarilar={e.uyarilar} className="mt-3" />}
+      {orta && <UyariSeridi risk={e.risk!} uyarilar={e.uyarilar} className="mt-3" />}
+
+      {/* 3: actions. Reading the ad comes first; "applied" follows it */}
+      <div className="mt-3 flex items-center gap-2">
         {e.ilan.url && (
-          // Touch shortcut to the same link: small to the eye, 40 px to the finger (after:),
-          // and it does not grow the title row. The title link covers keyboard and screen readers.
+          // Same link as the title, so it stays out of the tab order
           <a
             href={e.ilan.url}
             target="_blank"
             rel="noopener noreferrer"
             tabIndex={-1}
             aria-hidden
-            className="relative -mt-0.5 grid h-7 w-7 flex-shrink-0 place-items-center rounded-full bg-white/[0.06] text-[var(--k-t2)] transition-colors after:absolute after:-inset-1.5 after:content-[''] hover:bg-white/[0.10] hover:text-[var(--k-t1)]"
+            className="flex h-11 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)]/12 px-2 text-[13.5px] font-semibold text-[var(--accent-light)] ring-1 ring-[var(--accent)]/35 transition-colors hover:bg-[var(--accent)]/20"
           >
-            <ExternalLink size={14} aria-hidden />
+            İlanı aç
+            <ExternalLink size={14} aria-hidden className="flex-shrink-0 max-[369px]:hidden" />
           </a>
         )}
-      </div>
-
-      {/* 2: where (city kept whole, company truncates first) + deadline + fit. Chips wrap below
-          when the place would get narrower than ~9rem. */}
-      <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[12.5px] leading-5 text-[var(--k-t2)]">
-        <span className="flex min-w-0 flex-[1_1_9rem]">
-          {sirket && <span className="min-w-0 truncate">{sirket}</span>}
-          {sirket && sehir && (
-            <span aria-hidden className="flex-shrink-0 px-1">
-              ·
-            </span>
-          )}
-          {sehir && <span className={`truncate ${sirket ? "max-w-[65%] flex-shrink-0" : "min-w-0"}`}>{sehir}</span>}
-        </span>
-        <span className="ml-auto flex flex-shrink-0 items-center gap-1.5">
-          {orta && (
-            <span className={`${META_CIP} gap-1 bg-amber-300/[0.10] text-amber-200`}>
-              <TriangleAlert size={11} aria-hidden />
-              Kontrol et
-            </span>
-          )}
-          {kalan !== null && kalan >= 0 && kalan <= 14 && (
-            <span className={`${META_CIP} ${kalan <= 3 ? "bg-amber-300/[0.10] text-amber-200" : "bg-white/[0.08] text-[var(--k-t2)]"}`}>
-              {kalan === 0 ? "Bugün son gün" : `${kalan} gün kaldı`}
-            </span>
-          )}
-          <span className={`${META_CIP} font-semibold tabular-nums ${KARAR_STIL[e.karar]}`}>
-            <span aria-hidden>Uyum {e.puan}</span>
-            <span className="sr-only">Uyum {e.puan}/100</span>
-          </span>
-        </span>
-      </div>
-
-      {/* 3: why it fits, one line; also the details toggle */}
-      <button
-        type="button"
-        onClick={() => setGerekceAcik((a) => !a)}
-        aria-expanded={gerekceAcik}
-        aria-controls={ayrintiId}
-        className={`-mx-1.5 mt-1 flex min-h-9 w-[calc(100%+0.75rem)] items-center gap-1.5 rounded-lg px-1.5 text-left text-[12.5px] transition-colors hover:bg-white/[0.04] ${ODAK}`}
-      >
-        <span className="sr-only">Neden uygun: </span>
-        {e.uyusan.length > 0 ? (
-          <>
-            <Check size={13} aria-hidden className="flex-shrink-0 text-[var(--accent)]" />
-            <span className="min-w-0 truncate text-[var(--accent-light)]/90">{e.uyusan.slice(0, 2).join(" · ")}</span>
-            {e.uyusan.length > 2 && <span className="flex-shrink-0 text-[var(--k-t3)]">+{e.uyusan.length - 2}</span>}
-          </>
-        ) : e.gerekce ? (
-          <span className="min-w-0 truncate text-[var(--k-t2)]">{e.gerekce}</span>
-        ) : (
-          <span className="text-[var(--k-t2)]">Ayrıntılar</span>
-        )}
-        {e.uyusmayan.length > 0 && <span className="flex-shrink-0 whitespace-nowrap text-[var(--k-t3)]">· {e.uyusmayan.length} eksik</span>}
-        <ChevronDown
-          size={16}
-          aria-hidden
-          className={`ml-auto flex-shrink-0 text-[var(--k-t3)] transition-transform duration-150 motion-reduce:transition-none ${gerekceAcik ? "rotate-180" : ""}`}
-        />
-      </button>
-
-      {kritik && <UyariSeridi risk={e.risk!} uyarilar={e.uyarilar} className="mt-2" />}
-
-      {gerekceAcik && (
-        <div id={ayrintiId} className="mt-2 space-y-2.5 rounded-xl bg-[var(--k-card-open)] p-3">
-          {e.gerekce && <p className="text-[13px] leading-5 text-[var(--k-t2)]">{e.gerekce}</p>}
-          {e.uyusan.length > 0 && (
-            <div>
-              <p className="text-[11.5px] text-[var(--k-t3)]">Uyanlar</p>
-              <div className="mt-1 flex flex-wrap gap-1">
-                {e.uyusan.map((u) => (
-                  <span key={"+" + u} className="h-6 max-w-full truncate rounded-full bg-[var(--accent)]/10 px-2 text-[12px] leading-6 text-[var(--accent-light)]/90">
-                    {u}
-                  </span>
-                ))}
-              </div>
-            </div>
-          )}
-          {e.uyusmayan.length > 0 && (
-            <div>
-              <p className="text-[11.5px] text-[var(--k-t3)]">Eksikler</p>
-              <div className="mt-1 flex flex-wrap gap-1">
-                {e.uyusmayan.map((u) => (
-                  <span key={"-" + u} className="h-6 max-w-full truncate rounded-full bg-white/[0.06] px-2 text-[12px] leading-6 text-[var(--k-t2)]">
-                    {u}
-                  </span>
-                ))}
-              </div>
-            </div>
-          )}
-          <p className="text-[12px] text-[var(--k-t3)]">{kunye}</p>
-          {orta && <UyariSeridi risk={e.risk!} uyarilar={e.uyarilar} />}
-          {e.ilan.url && (
-            <a
-              href={e.ilan.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className={`flex h-10 w-full items-center justify-center gap-1.5 rounded-xl bg-white/[0.06] text-[13px] text-[var(--k-t1)] transition-colors hover:bg-white/[0.10] ${ODAK}`}
-            >
-              İlanı sitede aç
-              <ExternalLink size={14} aria-hidden />
-            </a>
-          )}
-        </div>
-      )}
-
-      {/* 4: actions. On an applied card the feedback buttons are hidden (they are locked anyway). */}
-      <div className="mt-2.5 grid grid-cols-3 gap-2">
         <EylemDugmesi
           ref={basvuruDugme}
           aktif={basvurdu}
-          birincil
+          birincil={basvurdu}
           onClick={() => {
             setPanelAcik(false);
             onBasvuru(e, !basvurdu);
@@ -1454,33 +1459,53 @@ function EslesmeKarti({
           Ikon={basvurdu ? CircleCheckBig : CircleCheck}
           etiket={basvurdu ? "Başvurdun" : "Başvurdum"}
         />
-        {basvurdu ? (
-          <p className="col-span-2 self-center text-[12px] leading-4 text-[var(--k-t2)]">
-            {"Başvurularım'da takip ediliyor"}
-            <span className="block">Kaldırmak için yeniden bas</span>
-          </p>
-        ) : (
-          <>
-            <EylemDugmesi
-              aktif={e.geri_bildirim === "ilgilendim" && !panelAcik}
-              onClick={() => {
-                // Tek değer: biri seçilince öbürü düşer; açık sebep paneli de kapanır
-                setPanelAcik(false);
-                onGeriBildir(e, e.geri_bildirim === "ilgilendim" ? null : "ilgilendim");
-              }}
-              Ikon={ThumbsUp}
-              etiket="İlgimi çekti"
-            />
-            <EylemDugmesi
-              ref={uymazDugme}
-              aktif={sonuk || panelAcik}
-              aktifSinif="bg-black/[0.18] text-[var(--k-t1)]"
-              onClick={ilgilenmedimTikla}
-              Ikon={ThumbsDown}
-              etiket="Bana uymaz"
-            />
-          </>
-        )}
+      </div>
+
+      {/* 4: details on the left, her two opinions on the right, all quiet. On an applied card
+          the opinions are hidden (they are locked anyway). */}
+      <div className={`-mx-2 mt-1 flex min-h-10 items-center ${panelAcik || gerekceAcik ? "" : "-mb-2 sm:-mb-3"}`}>
+        <button
+          type="button"
+          onClick={() => setGerekceAcik((a) => !a)}
+          aria-expanded={gerekceAcik}
+          aria-controls={ayrintiId}
+          className={`flex h-10 flex-shrink-0 items-center gap-1 rounded-xl px-2 text-[12.5px] font-medium text-[var(--k-t2)] transition-colors hover:bg-white/[0.05] hover:text-[var(--k-t1)] ${ODAK}`}
+        >
+          Ayrıntılar
+          <ChevronDown
+            size={15}
+            aria-hidden
+            className={`flex-shrink-0 transition-transform duration-150 motion-reduce:transition-none ${gerekceAcik ? "rotate-180" : ""}`}
+          />
+        </button>
+        <div className="ml-auto flex min-w-0 items-center">
+          {basvurdu ? (
+            <p className="px-2 text-right text-[12px] leading-4 text-[var(--k-t2)]">{"Başvurularım'da · kaldırmak için yeniden bas"}</p>
+          ) : (
+            <>
+              <EylemDugmesi
+                sade
+                aktif={e.geri_bildirim === "ilgilendim" && !panelAcik}
+                onClick={() => {
+                  // Tek değer: biri seçilince öbürü düşer; açık sebep paneli de kapanır
+                  setPanelAcik(false);
+                  onGeriBildir(e, e.geri_bildirim === "ilgilendim" ? null : "ilgilendim");
+                }}
+                Ikon={ThumbsUp}
+                etiket="İlgimi çekti"
+              />
+              <EylemDugmesi
+                ref={uymazDugme}
+                sade
+                aktif={sonuk || panelAcik}
+                aktifSinif="bg-black/[0.18] text-[var(--k-t1)]"
+                onClick={ilgilenmedimTikla}
+                Ikon={ThumbsDown}
+                etiket="Bana uymaz"
+              />
+            </>
+          )}
+        </div>
       </div>
 
       {panelAcik && !sonuk && (
@@ -1542,7 +1567,95 @@ function EslesmeKarti({
           </div>
         </div>
       )}
+
+      {gerekceAcik && (
+        <div id={ayrintiId} className="mt-2 space-y-2.5 rounded-xl bg-[var(--k-card-open)] p-3">
+          {/* The card's headline is shortened or is the fitting post; the official title stays readable here */}
+          <p className="break-words text-[12.5px] leading-[18px] text-[var(--k-t2)]">
+            {e.ilan.baslik}
+            {(sirket || sehir) && <span className="block">{[sirket ? okunurYazim(sirket) : "", il].filter(Boolean).join(" · ")}</span>}
+          </p>
+          {e.gerekce && <p className="text-[13px] leading-5 text-[var(--k-t1)]">{e.gerekce}</p>}
+          {e.uyusan.length > 0 && (
+            <div>
+              <p className="text-[11.5px] text-[var(--k-t3)]">Uyanlar</p>
+              <div className="mt-1 flex flex-wrap gap-1">
+                {e.uyusan.map((u) => (
+                  <span key={"+" + u} className="h-6 max-w-full truncate rounded-full bg-[var(--accent)]/10 px-2 text-[12px] leading-6 text-[var(--accent-light)]/90">
+                    {u}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+          {e.uyusmayan.length > 0 && (
+            <div>
+              <p className="text-[11.5px] text-[var(--k-t3)]">Eksikler</p>
+              <div className="mt-1 flex flex-wrap gap-1">
+                {e.uyusmayan.map((u) => (
+                  <span key={"-" + u} className="h-6 max-w-full truncate rounded-full bg-white/[0.06] px-2 text-[12px] leading-6 text-[var(--k-t2)]">
+                    {u}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+          {!!(ek.belgeler?.length || ek.dogrula?.length) && (
+            <div className="space-y-1 text-[12.5px] leading-[18px] text-[var(--k-t2)]">
+              {ek.belgeler?.length ? <p>İstenen belgeler: {ek.belgeler.join(", ")}</p> : null}
+              {ek.dogrula?.length ? <p className="text-amber-200/90">Başvurmadan kontrol et: {ek.dogrula.join(" · ")}</p> : null}
+            </div>
+          )}
+          <p className="text-[12px] text-[var(--k-t3)]">{kunye}</p>
+          {e.kopyalar && e.kopyalar.length > 0 && (
+            <p className="text-[12px] leading-[18px] text-[var(--k-t3)]">
+              Aynı ilan ayrıca:{" "}
+              {e.kopyalar.map((k, i) => (
+                <span key={`${k.kaynak}-${i}`}>
+                  {i > 0 && ", "}
+                  {k.url ? (
+                    <a href={k.url} target="_blank" rel="noopener noreferrer" className={`rounded-sm text-[var(--k-t2)] underline underline-offset-2 hover:text-[var(--k-t1)] ${ODAK}`}>
+                      {kaynakEtiketi(k.kaynak)}
+                      <span className="sr-only"> (yeni sekmede açılır)</span>
+                    </a>
+                  ) : (
+                    kaynakEtiketi(k.kaynak)
+                  )}
+                </span>
+              ))}
+            </p>
+          )}
+        </div>
+      )}
     </article>
+  );
+}
+
+/** The card's deadline column: day, month and days left; warm when three days or fewer remain */
+function SonGunKutusu({ gun, kalan }: { gun: string | null; kalan: number | null }) {
+  const kutu = "flex w-[58px] flex-shrink-0 flex-col items-center rounded-xl px-1 py-2 text-center";
+  if (!gun || kalan === null || kalan < 0) {
+    return (
+      <div className={`${kutu} bg-white/[0.05] text-[11px] leading-[14px] text-[var(--k-t2)]`}>
+        {/* The page can stay open past midnight */}
+        <span>{kalan !== null && kalan < 0 ? "süresi" : "son gün"}</span>
+        <span className="mt-1">{kalan !== null && kalan < 0 ? "geçti" : "belli değil"}</span>
+      </div>
+    );
+  }
+  const t = new Date(`${gun.slice(0, 10)}T12:00:00Z`);
+  const ay = t.toLocaleDateString("tr-TR", { month: "short", timeZone: "UTC" });
+  const acil = kalan <= 3;
+  return (
+    <div className={`${kutu} ${acil ? "bg-amber-300/[0.14] text-amber-100" : "bg-white/[0.06] text-[var(--k-t2)]"}`}>
+      <span className="text-[11px] leading-[14px]">son gün</span>
+      <span className="text-[21px] font-semibold leading-[26px] tabular-nums text-[var(--k-t1)]">{t.getUTCDate()}</span>
+      <span className="text-[12px] leading-[15px] text-[var(--k-t1)]">{ay}</span>
+      <span className={`mt-1 whitespace-nowrap text-[11px] leading-[14px] ${acil ? "font-semibold" : ""}`}>
+        {kalan === 0 ? "bugün" : kalan === 1 ? "yarın" : `${kalan} gün`}
+        {kalan > 1 && <span className="sr-only"> kaldı</span>}
+      </span>
+    </div>
   );
 }
 
@@ -1687,8 +1800,8 @@ function BasvurularEkrani({
 }
 
 /**
- * Card action button. Label always visible, icon beside it in one 40 px row
- * (the icon drops below 370 px so the label fits). birincil: "Başvurdum", accent-tinted.
+ * Card action button; the icon drops below 370 px so the label fits. Default: 44 px, shares
+ * the row's width. sade: quiet text button of the lower row. birincil: accent-tinted.
  */
 function EylemDugmesi({
   aktif,
@@ -1696,6 +1809,7 @@ function EylemDugmesi({
   Ikon,
   etiket,
   birincil = false,
+  sade = false,
   aktifSinif = "bg-[var(--accent)]/15 text-[var(--accent-light)]",
   ref,
 }: {
@@ -1704,6 +1818,7 @@ function EylemDugmesi({
   Ikon: typeof ThumbsUp;
   etiket: string;
   birincil?: boolean;
+  sade?: boolean;
   aktifSinif?: string;
   ref?: React.Ref<HTMLButtonElement>;
 }) {
@@ -1713,16 +1828,18 @@ function EylemDugmesi({
       : "bg-[var(--accent)]/12 text-[var(--accent-light)] hover:bg-[var(--accent)]/20"
     : aktif
       ? aktifSinif
-      : "bg-white/[0.05] text-[var(--k-t2)] hover:bg-white/[0.08] hover:text-[var(--k-t1)]";
+      : `${sade ? "" : "bg-white/[0.05]"} text-[var(--k-t2)] hover:bg-white/[0.08] hover:text-[var(--k-t1)]`;
   return (
     <button
       ref={ref}
       type="button"
       onClick={onClick}
       aria-pressed={aktif}
-      className={`flex h-10 min-w-0 items-center justify-center gap-1 rounded-xl px-1 text-[12.5px] font-medium leading-tight transition-colors sm:gap-1.5 sm:text-[13px] ${ODAK} ${durum}`}
+      className={`flex min-w-0 items-center justify-center rounded-xl px-2 font-medium leading-tight transition-colors ${
+        sade ? "h-10 gap-1 text-[12.5px]" : "h-11 flex-1 gap-1.5 text-[13.5px]"
+      } ${ODAK} ${durum}`}
     >
-      <Ikon size={15} className="flex-shrink-0 max-[369px]:hidden" aria-hidden />
+      <Ikon size={sade ? 14 : 15} className="flex-shrink-0 max-[369px]:hidden" aria-hidden />
       <span className="max-w-full truncate">{etiket}</span>
     </button>
   );
@@ -1747,28 +1864,6 @@ function ProfilEkrani({ satir, onKaydedildi }: { satir: ProfilSatiri | null; onK
   const [cikariliyor, setCikariliyor] = useState(false);
   const [kaydediliyor, setKaydediliyor] = useState(false);
   const [sifirlaniyor, setSifirlaniyor] = useState(false);
-  const [temizleniyor, setTemizleniyor] = useState(false);
-
-  /**
-   * Bütün ilanlar ve eşleşmeler silinir; profil ve tarama geçmişi kalır.
-   * Sonraki tarama her şeyi sıfırdan çekip yeniden puanlar — onay bunu söylüyor.
-   */
-  const ilanlariTemizle = async () => {
-    if (temizleniyor) return;
-    if (!window.confirm("Bütün ilanlar, puanlar ve geri bildirimler silinecek; profil kalır. Bir sonraki tarama her şeyi sıfırdan çekip yeniden puanlar (ilk koşu paralı, günlük tavan geçerli). Devam?")) return;
-    setTemizleniyor(true);
-    try {
-      const res = await fetch("/api/kariyer/ilanlar", { method: "DELETE" });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data?.hata ?? "Temizlenemedi.");
-      addToast(`${data.silinen} ilan silindi${data.korunan ? `, ${data.korunan} başvurun korundu` : ""} — liste bir sonraki taramada yeniden dolar`, "success");
-      onKaydedildi();
-    } catch (err) {
-      addToast((err as Error).message, "error");
-    } finally {
-      setTemizleniyor(false);
-    }
-  };
   const [yenidenSayi, setYenidenSayi] = useState<number | null>(null);
   const [yenideniliyor, setYenideniliyor] = useState(false);
 
@@ -1782,11 +1877,14 @@ function ProfilEkrani({ satir, onKaydedildi }: { satir: ProfilSatiri | null; onK
     });
   }, [satir]);
 
-  /** Paralı, o yüzden onaylı: son 7 günün puanları silinir, tarayıcı yeni profille yeniden puanlar */
+  /**
+   * Paralı, o yüzden onaylı: son 7 günün puanları silinir, tarayıcı yeni profille yeniden puanlar.
+   * No dollar figure in the prompt: this screen is the user's. "Tüm ilanları temizle" was
+   * removed from this tab (09.12.2026): mass deletes go through SQL the developer runs.
+   */
   const yenidenPuanla = async () => {
     if (yenideniliyor || !yenidenSayi) return;
-    const tahmin = (yenidenSayi * 0.004).toFixed(2);
-    if (!window.confirm(`Son 7 günün ${yenidenSayi} ilanı yeni profile göre yeniden puanlanacak (yaklaşık $${tahmin}, saat başı 25'er). Geri bildirim verdiklerin korunur. Devam?`)) return;
+    if (!window.confirm(`Son 7 günün ${yenidenSayi} ilanı yeni profiline göre yeniden puanlanacak; sonuçlar sonraki taramalarda gelir. Geri bildirim verdiklerin korunur. Devam?`)) return;
     setYenideniliyor(true);
     try {
       const res = await fetch("/api/kariyer/yeniden-degerlendir", { method: "POST" });
@@ -2052,16 +2150,6 @@ function ProfilEkrani({ satir, onKaydedildi }: { satir: ProfilSatiri | null; onK
               yikici
               baslik="Profili sıfırla"
               aciklama="Anlattığın metin, profil ve şehirler silinir; ilanlar kalır."
-            />
-            <IslemSatiri
-              onClick={ilanlariTemizle}
-              disabled={temizleniyor}
-              yukleniyor={temizleniyor}
-              Ikon={Trash2}
-              ikonSinifi="text-rose-300/80"
-              yikici
-              baslik="Tüm ilanları temizle"
-              aciklama="İlanlar, uyum sonuçları ve geri bildirimler silinir; profil kalır."
             />
           </div>
         </details>

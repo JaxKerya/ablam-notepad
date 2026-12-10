@@ -401,7 +401,10 @@ interface Yuklenen {
   simdi: number;
 }
 
-type Yuk = { asama: "yukleniyor" } | { asama: "bos" } | { asama: "hata"; mesaj: string } | ({ asama: "hazir" } & Yuklenen);
+/** A round ÖSYM announced whose tables are not loaded yet (see app/api/kariyer/tercih) */
+type BekleyenDonem = { donem: string; url: string };
+
+type Yuk = { asama: "yukleniyor" } | { asama: "bos"; bekleyen: BekleyenDonem | null } | { asama: "hata"; mesaj: string } | ({ asama: "hazir" } & Yuklenen);
 
 function TercihUygulamasi() {
   const [yuk, setYuk] = useState<Yuk>({ asama: "yukleniyor" });
@@ -440,8 +443,10 @@ function TercihUygulamasi() {
       return;
     }
     const veri = govde?.veri as TercihVerisi | null | undefined;
+    const b = govde?.bekleyen as Partial<BekleyenDonem> | null | undefined;
+    const bekleyen = b && typeof b.donem === "string" && typeof b.url === "string" && /^https:\/\//i.test(b.url) ? { donem: b.donem, url: b.url } : null;
     if (!veri || typeof govde?.donem !== "string" || !Array.isArray(veri.kadrolar)) {
-      setYuk({ asama: "bos" });
+      setYuk({ asama: "bos", bekleyen });
       return;
     }
     // A round whose preference window closed long ago is an archive, not something to act on.
@@ -450,7 +455,7 @@ function TercihUygulamasi() {
     const bitis = veri.tercihBitis ? new Date(veri.tercihBitis).getTime() : NaN;
     const arsiv = Number.isFinite(bitis) && Date.now() - bitis > ARSIV_GUN * 86_400_000;
     if (arsiv && !new URLSearchParams(window.location.search).has("gecmis")) {
-      setYuk({ asama: "bos" });
+      setYuk({ asama: "bos", bekleyen });
       return;
     }
     // A change of this round that the server has not confirmed yet is newer than the row just read
@@ -557,8 +562,23 @@ function TercihUygulamasi() {
 
         {yuk.asama === "bos" && (
           <div className="rounded-2xl p-6 text-center text-[13.5px] leading-5 text-[var(--k-t2)] ring-1 ring-[var(--k-hair)]">
-            Yeni tercih kılavuzu henüz yayımlanmadı.
-            <span className="mt-1 block text-[12.5px]">ÖSYM yeni tercih kılavuzunu yayımlayınca tablolar burada görünecek.</span>
+            {yuk.bekleyen ? (
+              <>
+                {donemAdi(yuk.bekleyen.donem)} tercih kılavuzu yayımlandı; tablolar hazırlanıyor.
+                <span className="mt-1 block text-[12.5px]">
+                  Bu arada kılavuza ÖSYM&apos;nin duyurusundan bakabilirsin:{" "}
+                  <a href={yuk.bekleyen.url} target="_blank" rel="noopener noreferrer" className={`rounded-sm text-[var(--accent-light)] underline underline-offset-2 ${ODAK}`}>
+                    ÖSYM duyurusu
+                    <span className="sr-only"> (yeni sekmede açılır)</span>
+                  </a>
+                </span>
+              </>
+            ) : (
+              <>
+                Yeni tercih kılavuzu henüz yayımlanmadı.
+                <span className="mt-1 block text-[12.5px]">ÖSYM yeni tercih kılavuzunu yayımlayınca tablolar burada görünecek.</span>
+              </>
+            )}
           </div>
         )}
 
@@ -789,10 +809,20 @@ function Rehber({
           {gecmis && (
             <p className="mb-2 inline-block rounded-full bg-white/[0.10] px-2.5 text-[11.5px] leading-5 text-[var(--k-t2)]">Geçmiş dönem · örnek olarak</p>
           )}
-          <p className="text-[13px] text-[var(--k-t2)]">Tablodaki {sayi(veri.kadrolar.length)} kadrodan</p>
-          <p className="mt-1 text-[24px] font-semibold leading-8 text-[var(--k-t1)]">
-            <span className="tabular-nums text-[var(--accent-light)]">{sayi(ozet.uygun)}</span> tanesini {gecmis ? "tercih edebilirdin" : "tercih edebilirsin"}
-          </p>
+          {ozet.uygun > 0 ? (
+            <>
+              <p className="text-[13px] text-[var(--k-t2)]">Tablodaki {sayi(veri.kadrolar.length)} kadrodan</p>
+              <p className="mt-1 text-[24px] font-semibold leading-8 text-[var(--k-t1)]">
+                <span className="tabular-nums text-[var(--accent-light)]">{sayi(ozet.uygun)}</span> tanesini {gecmis ? "tercih edebilirdin" : "tercih edebilirsin"}
+              </p>
+            </>
+          ) : (
+            // Never a big "0": no open post is shown as plain information, without a number (morale rule)
+            <p className="text-[14px] leading-[21px] text-[var(--k-t1)]">
+              Tablodaki {sayi(veri.kadrolar.length)} kadroya baktım; {gecmis ? "bu dönem" : "şimdilik"} açık görünen kadro yok.
+              <span className="mt-1 block text-[13px] text-[var(--k-t2)]">Kurumların kendi ilanlarını Ablam Kariyer&apos;de takip etmeye devam ediyorum.</span>
+            </p>
+          )}
           <ul className="mt-2 space-y-1 text-[13px] leading-5 text-[var(--k-t2)]">
             {ozet.uygun > 0 && <li className="tabular-nums">Toplam {sayi(ozet.kontenjan)} kontenjan.</li>}
             {ozet.bekleyen > 0 && (
@@ -1074,6 +1104,7 @@ function Rehber({
             <li>Bu sayfa ÖSYM&apos;nin resmî tablolarını okur; yine de bağlayıcı olan ÖSYM&apos;nin kılavuzudur. Listene aldığın kadrolara kılavuzdan da bak.</li>
             <li>Tek bir şartı bile karşılamıyorsan o kadro sana kapalıdır; yerleşsen bile ataman yapılmaz.</li>
             <li>Bir kadroya yerleşen aday, aynı puanla sonraki yerleştirmelere başvuramaz.</li>
+            <li>Tercihlerini onayladıktan sonra yerleştirme ücretini yatırman gerekir; ücret yatırılmazsa tercihler geçersiz sayılır. Tutarı ve son ödeme günü kılavuzda yazar.</li>
             <li>
               Tablodaki şartların dışında herkes için geçerli genel şartlar da var: Türk vatandaşı olmak, 18 yaşını doldurmuş olmak, belirli suçlardan
               hüküm giymemiş olmak, görevi yapmaya engel bir sağlık sorunu bulunmamak. Bu sayfa bunları sormuyor; kılavuzun “Başvurma Genel Şartları”

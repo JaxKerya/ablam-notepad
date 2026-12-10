@@ -91,6 +91,98 @@ function mesajlariCevir(mesajlar: ChatMesaj[]) {
   return { system, messages };
 }
 
+/** USD for one response, from usage × list price (the API does not report cost) */
+function maliyetHesapla(
+  cevapModeli: string,
+  istenenModel: string,
+  u: { input_tokens: number; output_tokens: number; cache_read_input_tokens?: number | null; cache_creation_input_tokens?: number | null },
+): number {
+  const okuma = u.cache_read_input_tokens ?? 0;
+  const yazma = u.cache_creation_input_tokens ?? 0;
+  let fiyat = FIYAT[cevapModeli] ?? FIYAT[istenenModel];
+  if (!fiyat) {
+    // The Kariyer daily cap counts this number; an unpriced model must not read as free.
+    fiyat = BILINMEYEN_FIYAT;
+    console.warn(`[ai] ${cevapModeli} fiyat tablosunda yok; maliyet en pahalı modelden tahmin ediliyor`);
+  }
+  return (
+    (u.input_tokens * fiyat.girdi +
+      yazma * fiyat.girdi * YAZMA_CARPANI +
+      okuma * (fiyat.okuma ?? fiyat.girdi * OKUMA_CARPANI) +
+      u.output_tokens * fiyat.cikti) /
+    1_000_000
+  );
+}
+
+/** Same as the API's PDF limit leaves room for the rest of the request (32 MB per request) */
+const PDF_EN_BUYUK_BAYT = 20 * 1024 * 1024;
+
+/**
+ * Reads a PDF with Claude (base64 `document` block) and returns its text as the
+ * model transcribed it. For scanned announcements whose PDF has no text layer:
+ * the model reads the page images. Anthropic route only (no OpenRouter fallback);
+ * throws AnthropicYoluHatasi on any failure so the caller can keep its old note.
+ */
+export async function anthropicPdfOku(secenek: {
+  /** OpenRouter-style slug, e.g. "anthropic/claude-sonnet-5.5" */
+  model: string;
+  pdf: Uint8Array;
+  /** What to do with the document (the instruction text block after it) */
+  talimat: string;
+  maxTokens?: number;
+  timeoutMs?: number;
+  effort?: Effort;
+}): Promise<{ metin: string; maliyetUsd: number; model: string }> {
+  if (!anthropicAcikMi()) throw new AnthropicYoluHatasi("ANTHROPIC_API_KEY tanımlı değil", true);
+  if (secenek.pdf.byteLength > PDF_EN_BUYUK_BAYT) throw new AnthropicYoluHatasi(`PDF çok büyük (${Math.round(secenek.pdf.byteLength / 1048576)} MB)`, false);
+  const model = anthropicModelKimligi(secenek.model);
+  const timeoutMs = secenek.timeoutMs ?? 180_000;
+  const kesici = new AbortController();
+  const sayac = setTimeout(() => kesici.abort(), timeoutMs);
+  let cevap: Anthropic.Beta.BetaMessage;
+  try {
+    cevap = await istemciyiAl()
+      .beta.messages.stream(
+        {
+          model,
+          max_tokens: (secenek.maxTokens ?? 24_000) + THINKING_HEADROOM,
+          messages: [
+            {
+              role: "user",
+              content: [
+                // Document first, instruction after it (recommended order for PDF input)
+                { type: "document", source: { type: "base64", media_type: "application/pdf", data: Buffer.from(secenek.pdf).toString("base64") } },
+                { type: "text", text: secenek.talimat },
+              ],
+            },
+          ],
+          ...(secenek.effort ? { output_config: { effort: secenek.effort } } : {}),
+          betas: ["server-side-fallback-2026-07-01"],
+          fallbacks: "default",
+        },
+        { timeout: timeoutMs, signal: kesici.signal },
+      )
+      .finalMessage();
+  } catch (e) {
+    if (e instanceof Anthropic.AuthenticationError || e instanceof Anthropic.PermissionDeniedError) {
+      throw new AnthropicYoluHatasi(`Anthropic anahtarı reddedildi (${e.status})`, true);
+    }
+    if (e instanceof Anthropic.APIError) throw new AnthropicYoluHatasi(`Anthropic ${e.status ?? "bağlantı"}: ${e.message.slice(0, 160)}`, false);
+    throw new AnthropicYoluHatasi(`Anthropic'e ulaşılamadı: ${(e as Error).message}`, false);
+  } finally {
+    clearTimeout(sayac);
+  }
+  const maliyetUsd = maliyetHesapla(cevap.model, model, cevap.usage);
+  if (cevap.stop_reason === "refusal") throw new AnthropicYoluHatasi("Anthropic PDF okumayı reddetti (refusal)", false, maliyetUsd);
+  const metin = cevap.content
+    .filter((b): b is Anthropic.Beta.BetaTextBlock => b.type === "text")
+    .map((b) => b.text)
+    .join("")
+    .trim();
+  if (!metin) throw new AnthropicYoluHatasi(`PDF okuması boş döndü (stop_reason: ${cevap.stop_reason})`, false, maliyetUsd);
+  return { metin, maliyetUsd, model: `anthropic/${cevap.model}` };
+}
+
 export async function anthropicChat(secenek: {
   /** OpenRouter-style slug, e.g. "anthropic/claude-sonnet-5.5" */
   model: string;
@@ -143,18 +235,7 @@ export async function anthropicChat(secenek: {
   const u = cevap.usage;
   const okuma = u.cache_read_input_tokens ?? 0;
   const yazma = u.cache_creation_input_tokens ?? 0;
-  let fiyat = FIYAT[cevap.model] ?? FIYAT[model];
-  if (!fiyat) {
-    // The Kariyer daily cap counts this number; an unpriced model must not read as free.
-    fiyat = BILINMEYEN_FIYAT;
-    console.warn(`[ai] ${cevap.model} fiyat tablosunda yok; maliyet en pahalı modelden tahmin ediliyor`);
-  }
-  const maliyetUsd =
-    (u.input_tokens * fiyat.girdi +
-      yazma * fiyat.girdi * YAZMA_CARPANI +
-      okuma * (fiyat.okuma ?? fiyat.girdi * OKUMA_CARPANI) +
-      u.output_tokens * fiyat.cikti) /
-    1_000_000;
+  const maliyetUsd = maliyetHesapla(cevap.model, model, u);
 
   if (cevap.stop_reason === "refusal") throw new AnthropicYoluHatasi("Anthropic isteği reddetti (refusal)", false, maliyetUsd);
   const icerik = cevap.content

@@ -19,11 +19,17 @@
 // Arama terimi kullanılmıyor: kamu ilanı zaten az (Ankara'da ~25 aktif),
 // "sözleşmeli personel alım ilanı" başlığından ne aradığı anlaşılmıyor,
 // hangisinin uyduğuna model karar veriyor. Yalnızca yeni ilanın metni çekilir.
+//
+// Attachments: GetAdDetail.files[] (medya.ilan.gov.tr/IlanEki/…, e.g. İçişleri's
+// DOCX with every position table) and file links inside the content HTML are read
+// with ekleriOku; plain getir works on medya.ilan.gov.tr. Links are never taken
+// from the page DOM, which is full of site-wide banners and share links.
 
 import type { HamIlan } from "../../lib/kariyer";
 import { sadelestir } from "../../lib/kariyer";
 import type { Page } from "playwright-core";
-import { metneCevir, nazikBekle } from "./http";
+import { EK_ONCELIGI, EK_TAVANI, aciklamaKur, ekAdresi, ekleriOku, ekSinifi, kisiselListeMi, type Bolum, type EkAdayi } from "./ekler";
+import { metneCevir, nazikBekle, varliklariCoz } from "./http";
 import { tarayiciAc } from "./iskur";
 
 const SITE = "https://www.ilan.gov.tr";
@@ -91,10 +97,130 @@ function sehirKimlikleriBul(sayaclar: ListeCevabi["result"]["cityCounts"], sehir
     .filter((id): id is number => typeof id === "number");
 }
 
-async function detayAl(tarayiciSayfasi: Page, k: ListeKaydi): Promise<string | null> {
-  const veri = await sayfaVerisi<{ result?: { content?: string | null } }>(tarayiciSayfasi, `${SITE}${k.urlStr}`, "/AdDetail/GetAdDetail");
-  const html = veri?.result?.content;
-  return html ? metneCevir(html).slice(0, 12_000) : null;
+interface DetayDosyasi {
+  id?: unknown;
+  fileLink?: string | null;
+  fileType?: number | null;
+  displayName?: string | null;
+}
+
+interface DetayCevabi {
+  result?: {
+    content?: string | null;
+    files?: DetayDosyasi[] | null;
+    adTypeFilters?: Record<string, unknown>[] | null;
+    adNo?: string | null;
+    adSourceCode?: string | null;
+    isNotFound?: boolean | null;
+  } | null;
+}
+
+interface Detay {
+  aciklama?: string;
+  sonBasvuru?: string;
+  /** Detail fields kept in ham so attachments can be re-read later */
+  ham: Record<string, unknown>;
+}
+
+const MEDYA = "https://medya.ilan.gov.tr/";
+/** Resmî Gazete PDFs repeat the content; only worth a request when the page text is a stub */
+const KISA_ICERIK = 1_500;
+const EK_ADI = /\b(ilan|ek|tablo|kadro|pozisyon|kontenjan)/;
+
+/**
+ * Follow-up notices (results, candidate lists) carry other people's names in their
+ * files; those files are only counted, never downloaded. "sözlü sınav ile alım"
+ * is an intake, so the exam words alone do not make a follow-up.
+ */
+const takipMi = (baslik: string) => kisiselListeMi(baslik) || /sonuc/.test(sadelestir(baslik));
+
+const dosyaAdiCoz = (url: URL) => {
+  const son = url.pathname.split("/").pop() ?? "";
+  try {
+    return decodeURIComponent(son);
+  } catch {
+    return son;
+  }
+};
+
+/** Attachment links: files[] first (specific to the ad), then file links inside the raw content HTML */
+function ekAdaylari(files: DetayDosyasi[], html: string, icerikBoyu: number, takip: boolean, adNo: string): EkAdayi[] {
+  const adaylar: EkAdayi[] = [];
+  for (const f of files) {
+    if (!f.fileLink || !f.displayName) continue;
+    const kok = f.displayName.replace(/\.[a-z0-9]{2,5}$/i, "");
+    // The site names uploads with a hex id; such a file is the announcement itself (İçişleri 2299814)
+    const anlamsiz = /^[0-9a-f]{16,}$/i.test(kok);
+    adaylar.push({
+      url: MEDYA + f.fileLink + f.displayName,
+      ad: anlamsiz ? `İlan metni${adNo ? ` (${adNo})` : ""}` : kok,
+      ...(anlamsiz ? { sinif: "ilan" as const } : {}),
+    });
+  }
+  let digerAlindi = false;
+  for (const m of html.matchAll(/<a\b[^>]*?\bhref\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)) {
+    const url = ekAdresi(m[1]);
+    if (!url) continue;
+    const ad = varliklariCoz(m[2].replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
+    const host = url.hostname.toLowerCase();
+    if (host === "medya.ilan.gov.tr") {
+      adaylar.push({ url: url.href, ad });
+    } else if (/(^|\.)resmigazete\.gov\.tr$/.test(host)) {
+      if (icerikBoyu < KISA_ICERIK && /\.pdf$/i.test(url.pathname)) adaylar.push({ url: url.href, ad });
+    } else if (!digerAlindi && /\.(gov|edu|bel)\.tr$/.test(host)) {
+      const ad2 = `${ad} ${dosyaAdiCoz(url)}`;
+      const s = sadelestir(ad2).replace(/[_\-.]+/g, " ");
+      if (EK_ADI.test(s) && ekSinifi(ad2) !== "mevzuat") {
+        adaylar.push({ url: url.href, ad });
+        digerAlindi = true;
+      }
+    }
+  }
+  return takip ? adaylar.map((a) => ({ ...a, sinif: "kisisel" as const })) : adaylar;
+}
+
+/** "Son başvuru Tarihi" from adTypeFilters (dd.MM.yyyy) -> end of that day in Turkey (UTC+3) */
+function sonBasvuruBul(filtreler: Record<string, unknown>[], log: (m: string) => void, id: string): string | undefined {
+  for (const f of filtreler) {
+    const degerler = Object.values(f ?? {}).filter((v): v is string => typeof v === "string");
+    if (!degerler.some((v) => /son basvuru/.test(sadelestir(v)))) continue;
+    const m = degerler.map((v) => v.match(/\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b/)).find(Boolean);
+    if (m) {
+      const [g, a, y] = [Number(m[1]), Number(m[2]), Number(m[3])];
+      const t = new Date(Date.UTC(y, a - 1, g, 20, 59));
+      if (t.getUTCDate() === g && t.getUTCMonth() === a - 1) return t.toISOString();
+    }
+    log(`ilan.gov.tr: son başvuru tarihi okunamadı (${id}): ${degerler.join(" / ").slice(0, 80)}`);
+    return undefined;
+  }
+  return undefined;
+}
+
+async function detayAl(tarayiciSayfasi: Page, k: ListeKaydi, log: (m: string) => void): Promise<Detay> {
+  const veri = await sayfaVerisi<DetayCevabi>(tarayiciSayfasi, `${SITE}${k.urlStr}`, "/AdDetail/GetAdDetail");
+  const r = veri?.result ?? {};
+  const id = String(k.id);
+  const files = Array.isArray(r.files) ? r.files : [];
+  const adTypeFilters = Array.isArray(r.adTypeFilters) ? r.adTypeFilters : [];
+  const detayHam = { adNo: r.adNo ?? null, adSourceCode: r.adSourceCode ?? null, files, adTypeFilters };
+  if (r.isNotFound) {
+    log(`ilan.gov.tr: ilan kaldırılmış (${id})`);
+    return { ham: detayHam };
+  }
+
+  const html = r.content ?? "";
+  const icerik = html ? metneCevir(html) : "";
+  const adaylar = ekAdaylari(files, html, icerik.length, takipMi(k.title), r.adNo ?? "");
+  const ekler = await ekleriOku(adaylar, { etiket: `ilan.gov.tr ${id}`, log, enCokDosya: 4 });
+  // The page text is the announcement itself; a files[] DOCX holding it plus the tables replaces it in aciklamaKur
+  // enAz: a long page gives way so attachments and the Ekler line stay in the model's window
+  const bolumler: Bolum[] = [{ metin: icerik, oncelik: EK_ONCELIGI.ilan, tavan: EK_TAVANI.ilan, enAz: 12_000 }, ...ekler.bolumler];
+  const aciklama = aciklamaKur(bolumler, ekler.ozetSatiri);
+  return {
+    aciklama: aciklama || undefined,
+    sonBasvuru: sonBasvuruBul(adTypeFilters, log, id),
+    ham: { ...detayHam, ekler: ekler.kayit, ekSurumu: 2 },
+  };
 }
 
 export async function ilangovTara(secenekler: IlangovSecenekleri) {
@@ -149,9 +275,9 @@ async function tara(
     }
     if (ilanlar.length >= detaySiniri) break;
 
-    let aciklama: string | null = null;
+    let detay: Detay | null = null;
     try {
-      aciklama = await detayAl(tarayiciSayfasi, k);
+      detay = await detayAl(tarayiciSayfasi, k, log);
     } catch (e) {
       log(`ilan.gov.tr detay okunamadı (${k.id}): ${(e as Error).message}`);
     }
@@ -161,10 +287,11 @@ async function tara(
       baslik: k.title.trim(),
       sirket: k.advertiserName?.trim() || undefined,
       sehir: k.addressCityName?.trim() || undefined,
-      aciklama: aciklama ?? undefined,
+      aciklama: detay?.aciklama,
       url: `${SITE}${k.urlStr}`,
       yayinTarihi: k.publishStartDate ?? undefined,
-      ham: k,
+      sonBasvuru: detay?.sonBasvuru,
+      ham: detay ? { ...k, ...detay.ham } : k,
     });
     await nazikBekle();
   }

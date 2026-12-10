@@ -16,10 +16,13 @@
 
 import type { HamIlan } from "../../lib/kariyer";
 import { sadelestir } from "../../lib/kariyer";
-import { docxMetni, metniToparla, pdfMetni, rtfMetni } from "./belge";
+import { metniToparla } from "./belge";
+import { aciklamaKur, ekleriOku, ekSinifi, kisiselListeMi, type Bolum, type EkAdayi, type EkKaydi } from "./ekler";
 import { getir, metneCevir, nazikBekle } from "./http";
 
 const SITE = "https://yerelyonetimler.csb.gov.tr";
+/** Name given to the announcement file itself; its section is headed "## İlan metni" */
+const ANA_EK_ADI = "İlan metni";
 
 export interface YerelYonetimSecenekleri {
   /** Profile cities; empty = every province */
@@ -59,6 +62,8 @@ export function haritayiAyikla(xml: string): ListeOgesi[] {
 /** Hiring announcements only: cancellations, results and corrections are not jobs */
 export function alimIlaniMi(kisaAd: string): boolean {
   if (/iptal|sonuc|duzeltme|erteleme|degisiklik|gorevde-yukselme/.test(kisaAd)) return false;
+  // Call-up and ranking pages ("…-sozlu-sinava-cagrilan-adaylar", "…-basari-listesi")
+  if (kisiselListeMi(kisaAd.replace(/-/g, " "))) return false;
   return /alim|alin|atanmak|istihdam|personel/.test(kisaAd);
 }
 
@@ -85,20 +90,33 @@ async function detayOku(url: string): Promise<{ baslik: string; ozet: string; ek
   const baslik = metneCevir(html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/)?.[1] ?? "").replace(/\s+/g, " ").trim();
   const govde = html.match(/<h1[\s\S]*?(?=Duyurulara geri d)/)?.[0] ?? "";
   const ekler = [...new Set([...govde.matchAll(/href="(https:\/\/webdosya\.csb\.gov\.tr\/[^"]+\.(?:docx?|pdf|rtf))"/gi)].map((m) => m[1]))]
-    // The site-wide footer links a generic council document; only this announcement's files
-    .filter((e) => !/\/dokumanlar\//.test(e));
+    // Site-wide files on every page: a council guide under /dokumanlar/ and the
+    // mayoral election "pusula" sample DOCX, whose URL looks like an attachment's
+    .filter((e) => !/\/dokumanlar\//.test(e) && !/pusula/i.test(e.split("/").pop() ?? ""));
   return { baslik, ozet: metniToparla(metneCevir(govde)), ekler };
 }
 
-async function ekMetni(url: string): Promise<string> {
-  const veri = await (await getir(url, {}, 60_000)).arrayBuffer();
-  // By content, not by extension: Word also saves RTF under a .doc name
-  const bas = Buffer.from(veri.slice(0, 5)).toString("latin1");
-  if (bas.startsWith("%PDF")) return pdfMetni(veri);
-  if (bas.startsWith("PK")) return docxMetni(veri);
-  if (bas.startsWith("{\\rtf")) return rtfMetni(veri);
-  // Legacy binary .doc (OLE) has no parser here; the caller logs it
-  throw new Error(`desteklenmeyen ek biçimi (${url.match(/\.\w+$/)?.[0] ?? "?"})`);
+/**
+ * Attachment links -> ekleriOku candidates. The links have no text, so classes come
+ * from file names. The announcement itself is the first file named as one ("…-Ilan-…"),
+ * else the first file that is not a form, regulation or list; it is read as "ana"
+ * (a header-only text layer counts as a scan) and comes first.
+ */
+export function ekAdaylari(ekler: string[]): EkAdayi[] {
+  const siniflar = ekler.map((u) => {
+    const son = u.split("/").pop() ?? "";
+    try {
+      return ekSinifi(decodeURIComponent(son));
+    } catch {
+      return ekSinifi(son);
+    }
+  });
+  let ana = siniflar.indexOf("ilan");
+  if (ana < 0) ana = siniflar.findIndex((s) => s !== "kisisel" && s !== "form" && s !== "mevzuat");
+  // Only forms/regulations by name: the announcement may still be one of them
+  // ("Başvuru Formu ve İlan Metni"), so the first file that is not a candidate list is read
+  if (ana < 0) ana = siniflar.findIndex((s) => s !== "kisisel");
+  return ekler.map((url, i) => (i === ana ? { url, ad: ANA_EK_ADI, sinif: "ilan", rol: "ana" } : { url, ad: "" }));
 }
 
 /**
@@ -160,7 +178,9 @@ export async function yerelYonetimTara(secenekler: YerelYonetimSecenekleri) {
 
     let baslik = "";
     let ozet = "";
-    const ekMetinleri: string[] = [];
+    let ekBolumleri: Bolum[] = [];
+    let ekKaydi: EkKaydi[] = [];
+    let ozetSatiri = "";
     let ekVar = false;
     let detayOkundu = false;
     try {
@@ -170,24 +190,24 @@ export async function yerelYonetimTara(secenekler: YerelYonetimSecenekleri) {
       ozet = d.ozet;
       detayOkundu = true;
       ekVar = d.ekler.length > 0;
-      for (const ek of d.ekler.slice(0, 2)) {
-        await nazikBekle();
-        const metin = await ekMetni(ek).catch((e) => {
-          log(`Yerel Yönetimler: ek okunamadı (${o.id}): ${(e as Error).message}`);
-          return "";
-        });
-        if (metin) ekMetinleri.push(`## İlan metni\n${metin}`);
+      if (ekVar) {
+        const sonuc = await ekleriOku(ekAdaylari(d.ekler), { etiket: `Yerel Yönetimler (${o.id})`, log, taban: SITE, enCokDosya: 5 });
+        // The announcement file keeps the heading it always had
+        ekBolumleri = sonuc.bolumler.map((b) => (b.baslik === `## Ek: ${ANA_EK_ADI}` ? { ...b, baslik: `## ${ANA_EK_ADI}` } : b));
+        ekKaydi = sonuc.kayit;
+        ozetSatiri = sonuc.ozetSatiri;
       }
     } catch (e) {
       log(`Yerel Yönetimler: detay okunamadı (${o.id}): ${(e as Error).message}`);
     }
     // The summary alone never names the post or the education requirement, so
     // such an announcement is scored blind; make that visible in the run log
-    if (detayOkundu && !ekMetinleri.length) {
+    if (detayOkundu && !ekBolumleri.length) {
       log(`Yerel Yönetimler: ilan metni yok, yalnızca özet (${o.id}): ${ekVar ? "ek okunamadı" : "sayfada okunabilir ek yok"}`);
     }
-    // Attachment first: if the model's input is cut, the summary goes, not the requirements
-    const aciklama = [...ekMetinleri, ozet].filter(Boolean).join("\n\n").slice(0, 12_000);
+    // Attachments first; the ~500-character page summary is the first thing to shrink
+    const aciklama = aciklamaKur([...ekBolumleri, { metin: ozet, oncelik: 80, tavan: 2_000, enAz: 500 }], ozetSatiri);
+    const anaMetin = ekBolumleri.find((b) => b.baslik === `## ${ANA_EK_ADI}`)?.metin;
     // Without the detail page the slug is the only title there is
     const gosterilen = baslik || o.kisaAd.replace(/-/g, " ").toLocaleUpperCase("tr");
 
@@ -200,8 +220,9 @@ export async function yerelYonetimTara(secenekler: YerelYonetimSecenekleri) {
       aciklama: aciklama || undefined,
       url: o.url,
       yayinTarihi: o.tarih?.toISOString(),
-      sonBasvuru: sonBasvuruBul(ekMetinleri.join("\n"), o.tarih),
-      ham: { id: o.id, ekSayisi: ekMetinleri.length },
+      // The announcement file holds the application window; other files may carry exam dates
+      sonBasvuru: sonBasvuruBul(anaMetin ?? ekBolumleri.map((b) => b.metin).join("\n"), o.tarih),
+      ham: { id: o.id, ekSayisi: ekBolumleri.length, ekler: ekKaydi, ekSurumu: 2 },
     });
   }
 
