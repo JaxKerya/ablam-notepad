@@ -215,6 +215,9 @@ export async function sabitBilgileriOku(db: SupabaseClient): Promise<SabitBilgil
 /** Sistem prompt'u bir koşuda bir kez kuruluyor; her ilan için yeniden değil. */
 export async function degerlendiriciKur(db: SupabaseClient, profil: KariyerProfili, filtre?: FiltreProfili) {
   const sabit = PROMPT_V2 ? await sabitBilgileriOku(db).catch(() => null) : null;
+  // Age is only in her own words ("26 yaşında"), so it is read from the profile summary
+  const yas = Number(/(\d{2})\s*yaşında/i.exec(profil.ozet)?.[1]);
+  if (sabit && yas >= 15 && yas <= 70) sabit.yas = yas;
   return degerlendirmePrompt(profil, await olumsuzOrnekler(db), filtre, sabit);
 }
 

@@ -989,7 +989,10 @@ function EslesmeEkrani({
   onSuzgec: (sehirler: string[], son24: boolean) => void;
 }) {
   const toplam = SIRA.reduce((n, k) => n + gruplar[k].length, 0);
-  const sorunlu = kaynaklar.filter((k) => k.bayat || k.sonHata);
+  // One failed attempt is not a delay: government servers hiccup and the next hourly run retries.
+  // A site counts only once it is past its own interval (bayat); the panel still lists the failure.
+  const sorunlu = kaynaklar.filter((k) => k.bayat);
+  const sonKontrol = kaynaklar.reduce<string | null>((s, k) => (k.sonBasari && (!s || k.sonBasari > s) ? k.sonBasari : s), null);
   const suzgecAcik = secilenSehirler.length > 0 || son24;
   const sehirDegistir = (sehir: string) =>
     onSuzgec(secilenSehirler.includes(sehir) ? secilenSehirler.filter((x) => x !== sehir) : [...secilenSehirler, sehir], son24);
@@ -1021,7 +1024,8 @@ function EslesmeEkrani({
 
   const tetik = !profilBos && kaynaklar.length > 0 ? <KaynakPaneli kaynaklar={kaynaklar} sorunlu={sorunlu.length} /> : null;
   const sessiz = !!sonTarama?.sessiz;
-  const aksadi = !sessiz && !!sonTarama?.hata;
+  // The warning box replaces the summary, so it needs every site to be failing, not just the last one tried
+  const aksadi = !sessiz && kaynaklar.length > 0 && kaynaklar.every((k) => k.bayat || k.sonHata);
 
   return (
     <div className="animate-fade-in motion-reduce:animate-none">
@@ -1059,8 +1063,8 @@ function EslesmeEkrani({
             </p>
             {/* "Bakmak" is the sister's verb above; the system "checks". Today's count only once. */}
             <p className="truncate text-[12px] leading-[18px] text-[var(--k-t2)]">
-              {sonTarama
-                ? `Siteler en son ${tarihMetni(sonTarama.baslangic)} kontrol edildi${
+              {sonKontrol
+                ? `Siteler en son ${tarihMetni(sonKontrol)} kontrol edildi${
                     bugun && sonZiyaret ? ` · bugün ${bugun.kaynak} siteden ${bugun.yeni} yeni ilan` : ""
                   }`
                 : "Siteler henüz kontrol edilmedi"}

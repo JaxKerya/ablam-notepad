@@ -152,11 +152,14 @@ KURALLAR:
   düzeyine açıksa (önlisans / P93, ya da ortaöğretim-önlisans kabul eden kadro) ve KPSS taban
   puanını kişi geçiyorsa bu "yapabildiği iş"tir, 75 ve üstü ver. Lisans (P3) isteyen kadro
   kişiye kapalıdır; ilanda hem lisans hem önlisans kadrosu varsa önlisans kadrolarına göre puanla.
-- BİLİNMEYEN ŞART EKSİK DEĞİLDİR: ilanın istediği ama profilde hiç geçmeyen şartlar (ehliyet,
-  yaş, boy-kilo, KPSS puanının yılı, belirli bir bölüm adı, belge) için puanı 75'in altına
-  ÇEKME; gerekçede "başvurmadan önce şunu doğrula: …" diye yaz. Puanı yalnızca profil o şartı
-  AÇIKÇA sağlamıyorsa düşür (ör. ilan lisans istiyor, kişi önlisans; ilan 30 yaş sınırı
-  koymuş, profilde yaş 34 yazıyor). Profilde yazan bilgiyi (ehliyet, yaş, bölüm, puan yılı) kullan.
+- BİLİNMEYEN ŞART EKSİK DEĞİLDİR: ilanın istediği ama profilde hiç geçmeyen şartlar (boy-kilo,
+  sağlık şartı, sertifika, belge) için puanı 75'in altına ÇEKME; ${v2 ? `"dogrula"ya yaz` : `gerekçede "başvurmadan önce şunu doğrula: …" diye yaz`}.
+  Puanı yalnızca profil o şartı AÇIKÇA sağlamıyorsa düşür (ör. ilan lisans istiyor, kişi önlisans;
+  ilan 30 yaş sınırı koymuş, profilde yaş 34 yazıyor). Profilde yazan bilgiyi (yaş, ehliyet,
+  bölüm, KPSS puanı ve yılı) BİLİNEN say ve kendin karşılaştır: uyuyorsa sorun yok, uymuyorsa uyusmayan.
+  Profilin açıkça sağlamadığı bir şart kadroyu kapatır (ör. ilan B ehliyeti istiyor, profilde ehliyet
+  yok): ilanda kişiye açık başka kadro yoksa en fazla 40 ver. Kadro aynı şart için başka bir yol
+  tanıyorsa (bölüm yerine sertifika) şart AÇIKTIR: "uyusmayan"a yazma, o yolu "dogrula"ya yaz.
 - İlanda AÇIKLAMA YOKSA ya da metin okunamadıysa (yalnızca başlık ve şehir, ya da "metni
   okunamadı" notu varsa) temkinli ol: en fazla 70 ver ve gerekçede "açıklama yok" de. Başlık
   uyuyor diye yüksek puan verme — aynı başlıklı ilan lisans şartı taşıyor olabilir.
@@ -197,6 +200,8 @@ export interface SabitBilgiler {
   program?: string;
   /** KPSS P93 score she entered */
   p93?: number;
+  /** Age as she wrote it in her profile ("26 yaşında") */
+  yas?: number;
 }
 
 function sabitleriYaz(s?: SabitBilgiler | null): string {
@@ -217,6 +222,11 @@ function sabitleriYaz(s?: SabitBilgiler | null): string {
     typeof s.p93 === "number"
       ? `- KPSS P93 puanı: ${String(s.p93).replace(".", ",")}. İlan bir taban puan yazıyorsa ve bu puan tabanın altındaysa o kadro kapalıdır.`
       : "",
+    // She wrote her age in the profile, yet "Sınav günü 30 yaşını doldurmamış olma" was listed as
+    // something to check (Zeytinburnu zabıta, 12.12.2026)
+    typeof s.yas === "number"
+      ? `- Yaş: ${s.yas}. İlanın yaş sınırını bununla kendin karşılaştır; yaş "dogrula"ya hiç girmez.`
+      : "",
   ].filter(Boolean);
   return `\nKESİN BİLGİLER (kişinin kendi girdiği, doğru kabul et):\n${satirlar.join("\n")}\n`;
 }
@@ -229,8 +239,21 @@ yazmıyorsa null ya da boş liste. Tahmin etme.
 - "basvuruYolu": "e-Devlet" | "Kariyer Kapısı" | "şahsen" | "posta" | "kurum sitesi" | "ÖSYM" | null.
 - "belgeler": istenen belgeler, en fazla 5 kısa etiket ("diploma", "KPSS sonuç belgesi").
 - "sinavTarihi": sınav ya da mülakat tarihi YYYY-AA-GG; yazmıyorsa null.
-- "dogrula": başvurmadan önce kişinin kendisinin kontrol etmesi gereken en fazla 3 kısa madde
-  (ilanın istediği ama profilde bilinmeyen şartlar: "35 yaş sınırı", "B sınıfı ehliyet").
+- "dogrula": kişinin başvurmadan önce KENDİNDE kontrol etmesi gereken, ilanın açıkça koyduğu ve
+  sistemin bilemeyeceği kişisel şartlar; en fazla 3, her biri eşiğiyle birlikte 2-7 kelime
+  ("Boy en az 1,60 m", "Bilgisayar işletmenliği sertifikası", "3 dakikada 90 kelime yazma").
+  Kişi bu listeyi "başvurmadan önce şunlara bak" diye okuyacak; işe yaramayan madde onu yorar. YAZMA:
+  · Profilde ya da KESİN BİLGİLER'de cevabı olanı (yaş, cinsiyet, öğrenim, bölüm, KPSS puanı ve yılı,
+    ehliyet): karşılaştırmayı sen yap; uyuyorsa hiç yazma, uymuyorsa "uyusmayan"a yaz. Tek istisna:
+    profil kişinin bir şeyi almaya hazırlandığını söylüyorsa (ör. ehliyet) ve ilan onu istiyorsa
+    "B ehliyeti <son tarih>e kadar" diye yazılabilir.
+  · İlan metninin cevapladığını ya da cevaplaması gerekeni: bir şartın OLMADIĞI ("kadın kadroda
+    ehliyet şartı yok"), taban puanı, tarih, il, kontenjan, bölüm listesi. Metni sen okuyorsun.
+    Metin kısaltılmış ya da tablo eksik olduğu için kadronun şartı görünmüyorsa bunu gerekçeye yaz ve
+    buraya TEK madde ekle: "İlanda <kadro adı> şartlarına bak".
+  · Her adayın zaten sağladığı genel şartları (T.C. vatandaşlığı, adli sicil, kamu hakları, askerlik).
+  · Sınavın nasıl yapılacağını, kişinin ilgisini ya da isteğini, aynı şartı ikinci kez.
+  Kontrol edilecek böyle bir şart yoksa boş liste; çoğu ilanda 0-2 madde olur.
 
 `;
 
