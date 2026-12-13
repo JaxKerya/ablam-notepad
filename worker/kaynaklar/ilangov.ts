@@ -29,8 +29,9 @@ import type { HamIlan } from "../../lib/kariyer";
 import { sadelestir } from "../../lib/kariyer";
 import type { Page } from "playwright-core";
 import { EK_ONCELIGI, EK_TAVANI, aciklamaKur, ekAdresi, ekleriOku, ekSinifi, kisiselListeMi, type Bolum, type EkAdayi } from "./ekler";
-import { metneCevir, nazikBekle, varliklariCoz } from "./http";
+import { gomuluBelgeAdresleri, metneCevir, nazikBekle, varliklariCoz } from "./http";
 import { tarayiciAc } from "./iskur";
+import { sonBasvuruBul as metindenSonBasvuru } from "./tarih";
 
 const SITE = "https://www.ilan.gov.tr";
 const PERSONEL_ALIMI = 5;
@@ -123,9 +124,12 @@ interface Detay {
 }
 
 const MEDYA = "https://medya.ilan.gov.tr/";
-/** Resmî Gazete PDFs repeat the content; only worth a request when the page text is a stub */
-const KISA_ICERIK = 1_500;
-const EK_ADI = /\b(ilan|ek|tablo|kadro|pozisyon|kontenjan)/;
+/**
+ * Official public hosts besides resmigazete.gov.tr whose document links in the content
+ * are taken (the same list as Kariyer Kapısı's RESMI_ALAN): universities, municipalities,
+ * schools, the armed forces and the police publish their files on their own domains
+ */
+const RESMI_ALAN = /\.(gov|edu|bel|k12|tsk|pol)\.tr$/;
 
 /**
  * Follow-up notices (results, candidate lists) carry other people's names in their
@@ -143,8 +147,16 @@ const dosyaAdiCoz = (url: URL) => {
   }
 };
 
-/** Attachment links: files[] first (specific to the ad), then file links inside the raw content HTML */
-function ekAdaylari(files: DetayDosyasi[], html: string, icerikBoyu: number, takip: boolean, adNo: string): EkAdayi[] {
+/**
+ * Attachment links: files[] first (specific to the ad), then file links inside the raw
+ * content HTML. The Resmî Gazete PDF is read whatever the page length (before
+ * 12.12.2026 only under a 1,500-character page): a page often abridges the RG text.
+ * Every document link to another official host counts (before 12.12.2026 only files
+ * whose name matched a word list: "Duyuru Metni", "Sınav Kılavuzu", "Unvanlar.xlsx"
+ * were dropped without a trace), except personal-data lists, which are never taken.
+ * ekleriOku orders them by class; how many is left to its per-ad safety ceiling.
+ */
+function ekAdaylari(files: DetayDosyasi[], html: string, takip: boolean, adNo: string): EkAdayi[] {
   const adaylar: EkAdayi[] = [];
   for (const f of files) {
     if (!f.fileLink || !f.displayName) continue;
@@ -157,30 +169,33 @@ function ekAdaylari(files: DetayDosyasi[], html: string, icerikBoyu: number, tak
       ...(anlamsiz ? { sinif: "ilan" as const } : {}),
     });
   }
-  let digerAlindi = false;
-  for (const m of html.matchAll(/<a\b[^>]*?\bhref\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)) {
-    const url = ekAdresi(m[1]);
+  // Links, then documents embedded in the content (<iframe>/<embed>/<object>), under one rule
+  const baglantilar: { adres: string; ad: string }[] = [
+    ...[...html.matchAll(/<a\b[^>]*?\bhref\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)].map((m) => ({
+      adres: m[1],
+      ad: varliklariCoz(m[2].replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim(),
+    })),
+    ...gomuluBelgeAdresleri(html, SITE).map((adres) => ({ adres, ad: "" })),
+  ];
+  for (const { adres, ad: baglantiAdi } of baglantilar) {
+    const url = ekAdresi(adres);
     if (!url) continue;
-    const ad = varliklariCoz(m[2].replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
+    const ad = baglantiAdi || dosyaAdiCoz(url);
     const host = url.hostname.toLowerCase();
     if (host === "medya.ilan.gov.tr") {
       adaylar.push({ url: url.href, ad });
     } else if (/(^|\.)resmigazete\.gov\.tr$/.test(host)) {
-      if (icerikBoyu < KISA_ICERIK && /\.pdf$/i.test(url.pathname)) adaylar.push({ url: url.href, ad });
-    } else if (!digerAlindi && /\.(gov|edu|bel)\.tr$/.test(host)) {
-      const ad2 = `${ad} ${dosyaAdiCoz(url)}`;
-      const s = sadelestir(ad2).replace(/[_\-.]+/g, " ");
-      if (EK_ADI.test(s) && ekSinifi(ad2) !== "mevzuat") {
-        adaylar.push({ url: url.href, ad });
-        digerAlindi = true;
-      }
+      if (/\.pdf$/i.test(url.pathname)) adaylar.push({ url: url.href, ad });
+    } else if (RESMI_ALAN.test(host)) {
+      // Personal-data lists (results, candidates) are never taken: not even their address
+      if (ekSinifi(`${ad} ${dosyaAdiCoz(url)}`) !== "kisisel") adaylar.push({ url: url.href, ad });
     }
   }
   return takip ? adaylar.map((a) => ({ ...a, sinif: "kisisel" as const })) : adaylar;
 }
 
 /** "Son başvuru Tarihi" from adTypeFilters (dd.MM.yyyy) -> end of that day in Turkey (UTC+3) */
-function sonBasvuruBul(filtreler: Record<string, unknown>[], log: (m: string) => void, id: string): string | undefined {
+function filtredenSonBasvuru(filtreler: Record<string, unknown>[], log: (m: string) => void, id: string): string | undefined {
   for (const f of filtreler) {
     const degerler = Object.values(f ?? {}).filter((v): v is string => typeof v === "string");
     if (!degerler.some((v) => /son basvuru/.test(sadelestir(v)))) continue;
@@ -196,6 +211,9 @@ function sonBasvuruBul(filtreler: Record<string, unknown>[], log: (m: string) =>
   return undefined;
 }
 
+/** "2026-12-19" -> end of that day in Turkey (UTC+3), the form filtredenSonBasvuru gives */
+const gunSonu = (gun: string) => `${gun}T20:59:00.000Z`;
+
 async function detayAl(tarayiciSayfasi: Page, k: ListeKaydi, log: (m: string) => void): Promise<Detay> {
   const veri = await sayfaVerisi<DetayCevabi>(tarayiciSayfasi, `${SITE}${k.urlStr}`, "/AdDetail/GetAdDetail");
   const r = veri?.result ?? {};
@@ -209,17 +227,36 @@ async function detayAl(tarayiciSayfasi: Page, k: ListeKaydi, log: (m: string) =>
   }
 
   const html = r.content ?? "";
-  const icerik = html ? metneCevir(html) : "";
-  const adaylar = ekAdaylari(files, html, icerik.length, takipMi(k.title), r.adNo ?? "");
-  const ekler = await ekleriOku(adaylar, { etiket: `ilan.gov.tr ${id}`, log, enCokDosya: 4 });
-  // The page text is the announcement itself; a files[] DOCX holding it plus the tables replaces it in aciklamaKur
-  // enAz: a long page gives way so attachments and the Ekler line stay in the model's window
-  const bolumler: Bolum[] = [{ metin: icerik, oncelik: EK_ONCELIGI.ilan, tavan: EK_TAVANI.ilan, enAz: 12_000 }, ...ekler.bolumler];
+  const takip = takipMi(k.title);
+  const adaylar = ekAdaylari(files, html, takip, r.adNo ?? "");
+  // An embedded document taken as an attachment needs no "not read" line in the page text
+  const gomuluHepsi = gomuluBelgeAdresleri(html, SITE).every((u) => adaylar.some((a) => a.url === u));
+  const icerik = html ? metneCevir(html, { gomuluBelgeNotu: !gomuluHepsi }) : "";
+  // File, scan and time limits: ekleriOku's defaults (safety ceilings, not content rules)
+  const ekler = await ekleriOku(adaylar, { etiket: `ilan.gov.tr ${id}`, log });
+  // The page text is the announcement itself; a files[] DOCX holding it plus the tables
+  // replaces it in aciklamaKur. Kept whole: the class cap is the safety ceiling, no shrink floor
+  const bolumler: Bolum[] = [{ metin: icerik, oncelik: EK_ONCELIGI.ilan, tavan: EK_TAVANI.ilan }, ...ekler.bolumler];
   const aciklama = aciklamaKur(bolumler, ekler.ozetSatiri);
+  // Most ads have no structured deadline (67 of 95 open, 12.12.2026); then the page text,
+  // else the announcement file, is read for it. A follow-up notice has no window of its own.
+  let sonBasvuru = filtredenSonBasvuru(adTypeFilters, log, id);
+  let sonBasvuruKaynagi: string | undefined = sonBasvuru ? "filtre" : undefined;
+  if (!sonBasvuru && !takip) {
+    const yayin = k.publishStartDate ?? undefined;
+    const gun =
+      metindenSonBasvuru(icerik, yayin) ??
+      ekler.bolumler.map((b) => metindenSonBasvuru(b.metin, yayin)).find(Boolean) ??
+      null;
+    if (gun) {
+      sonBasvuru = gunSonu(gun);
+      sonBasvuruKaynagi = "metin";
+    }
+  }
   return {
     aciklama: aciklama || undefined,
-    sonBasvuru: sonBasvuruBul(adTypeFilters, log, id),
-    ham: { ...detayHam, ekler: ekler.kayit, ekSurumu: 2 },
+    sonBasvuru,
+    ham: { ...detayHam, ekler: ekler.kayit, ekSurumu: 4, ...(sonBasvuruKaynagi ? { sonBasvuruKaynagi } : {}) },
   };
 }
 

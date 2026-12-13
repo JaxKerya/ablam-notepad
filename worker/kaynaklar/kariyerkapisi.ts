@@ -22,6 +22,7 @@
 
 import type { HamIlan } from "../../lib/kariyer";
 import { sadelestir } from "../../lib/kariyer";
+import { ILAN_MODEL_SINIRI } from "../../lib/kariyer-prompts";
 import { aciklamaKur, ekAdresi, ekleriOku, kisiselListeMi, type Bolum, type EkAdayi, type EkKaydi } from "./ekler";
 import { getir, nazikBekle } from "./http";
 
@@ -85,11 +86,19 @@ const BBCODE_BAGLANTI = /\[url(?:=["']?([^\]"']+)["']?)?\]([\s\S]*?)\[\/url\]/gi
 /** Link texts that say nothing about the file ("tıklayınız.", a bare address) */
 const ANLAMSIZ_BAGLANTI = /^(https?:|www\.)|t[ıi]kla|^(indir|ek|dosya|link|ba[gğ]lant[ıi]|buraya)\.?$/i;
 
-/** Attachment worth fetching: a file under kariyerkapisi.gov.tr/Ups/, or a pdf/doc(x)/rtf on a *.gov.tr host */
+/**
+ * Official public hosts besides *.gov.tr: universities, municipalities, schools, the
+ * armed forces and the police publish their tables on their own domains
+ */
+const RESMI_ALAN = /\.(gov|edu|bel|k12|tsk|pol)\.tr$/;
+/** Document and spreadsheet files; position tables often come as xls/xlsx/ods */
+const EK_UZANTISI = /\.(pdf|docx?|rtf|xlsx?|odt|ods)$/i;
+
+/** Attachment worth fetching: a file under kariyerkapisi.gov.tr/Ups/, or a document/spreadsheet on an official public host */
 function ekMi(url: URL): boolean {
   const host = url.hostname.toLowerCase();
   if ((host === "kariyerkapisi.gov.tr" || host.endsWith(".kariyerkapisi.gov.tr")) && /^\/ups\//i.test(url.pathname)) return true;
-  return host.endsWith(".gov.tr") && /\.(pdf|docx?|rtf)$/i.test(url.pathname);
+  return RESMI_ALAN.test(host) && EK_UZANTISI.test(url.pathname);
 }
 
 function dosyaAdi(url: URL): string {
@@ -149,27 +158,29 @@ function uyanSehir(p: Pozisyon, sehirler: string[]): string | null {
 
 const pozisyonAdi = (p: Pozisyon) => (p.unvan || p.ilanBaslik || "Pozisyon").trim();
 
+/** Marks a post whose quota provinces are all outside her cities */
+const IL_DISI = " (il dışı)";
+
 /**
- * The position's fields: title, service class, quota per province, stages. A quota
- * spread over many provinces (81-province posts) is summed up, with the profile's
- * provinces and the first few named, so one post cannot take the whole block.
+ * The position's fields: title, service class, quota per province, stages. Every
+ * province's quota is listed (12.12.2026: no summary of 81-province posts any more,
+ * the scorer sees each one); with more than 10 provinces the total comes first and
+ * the profile's provinces lead the list, followed by all the others.
  */
-function pozisyonBasligi(p: Pozisyon, sehirler: string[]): string {
+function pozisyonBasligi(p: Pozisyon, sehirler: string[], ilDisi: boolean): string {
   const liste = (p.kontenjanList ?? []).filter((k) => k.il);
   const yaz = (k: { il: string; kontenjan: number }) => `${k.il} ${k.kontenjan}`;
   let kontenjan = liste.map(yaz).join(", ");
   if (liste.length > 10) {
     const istenen = sehirler.map(sadelestir);
     const uyan = liste.filter((k) => istenen.includes(sadelestir(k.il)));
+    const diger = liste.filter((k) => !uyan.includes(k));
     const toplam = liste.reduce((t, k) => t + (Number(k.kontenjan) || 0), 0);
-    kontenjan =
-      `${liste.length} ilde toplam ${toplam} kişi` +
-      (uyan.length ? `; ${uyan.map(yaz).join(", ")}` : "") +
-      ` (ilk iller: ${liste.slice(0, 5).map(yaz).join(", ")} …)`;
+    kontenjan = `${liste.length} ilde toplam ${toplam} kişi: ${[...uyan, ...diger].map(yaz).join(", ")}`;
   }
   const asamalar = (p.degerlemeAsamaList ?? []).map((a) => a.asamaAdi).filter(Boolean).join(" → ");
   return [
-    `### ${pozisyonAdi(p)}`,
+    `### ${pozisyonAdi(p)}${ilDisi ? IL_DISI : ""}`,
     p.hizmetSinifi ? `Hizmet sınıfı: ${p.hizmetSinifi}` : "",
     kontenjan ? `Kontenjan: ${kontenjan}` : "",
     asamalar ? `Değerlendirme: ${asamalar}` : "",
@@ -178,23 +189,32 @@ function pozisyonBasligi(p: Pozisyon, sehirler: string[]): string {
     .join("\n");
 }
 
-const satirAnahtari = (s: string) => s.replace(/\s+/g, " ").trim();
+/** Folded line for comparison: case, Turkish letters, punctuation and spacing do not count */
+const satirAnahtari = (s: string) => sadelestir(s);
+/**
+ * A preview line this long that is also in a position text is a repeated paragraph.
+ * Shorter lines are always kept, repeated or not: a deadline, "KPSS P93" or a heading
+ * costs nothing and gives the paragraphs around it their sense.
+ */
+const TEKRAR_SATIRI = 40;
 
 /**
  * The preview repeats each position's requirement paragraphs ("Mühendis (Harita)
- * Pozisyonu İçin: … KPSSP3 …"). Left whole, it would swallow the position texts in
- * aciklamaKur's dedupe and then be cut to fit the window, losing exactly those
- * paragraphs (Doğa Koruma: 26 positions, 31k preview). Lines already in a position
- * text are dropped; when little is left, the preview was a copy (Sağlık) and goes.
+ * Pozisyonu İçin: … KPSSP3 …"), which are already in the position texts. Only those
+ * repeated lines are dropped (after folding); every line found nowhere else stays,
+ * short ones included. Before 12.12.2026 the whole preview went when under 300
+ * characters of long lines were left, taking unique short lines (a deadline, a score
+ * type) with it.
  */
 function genelKisim(govde: string, pozisyonGovdeleri: string[]): string {
   const ortak = new Set(
-    pozisyonGovdeleri.flatMap((g) => g.split("\n").map(satirAnahtari)).filter((s) => s.length >= 40)
+    pozisyonGovdeleri.flatMap((g) => g.split("\n").map(satirAnahtari)).filter((s) => s.length >= TEKRAR_SATIRI)
   );
   if (!ortak.size) return govde;
   const kalan = govde.split("\n").filter((s) => !ortak.has(satirAnahtari(s)));
-  const uzunKalan = kalan.map(satirAnahtari).filter((s) => s.length >= 40).join("").length;
-  return uzunKalan >= 300 ? kalan.join("\n").replace(/\n{3,}/g, "\n\n").trim() : "";
+  // Nothing but blank lines and "[Ek: …]" placeholders left: the preview was a copy (Sağlık)
+  if (!kalan.some((s) => sadelestir(s.replace(/\[Ek(?::[^\]]*)?\]/g, "")))) return "";
+  return kalan.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
 export async function kariyerKapisiTara(secenekler: KariyerKapisiSecenekleri) {
@@ -231,18 +251,26 @@ export async function kariyerKapisiTara(secenekler: KariyerKapisiSecenekleri) {
     // OLMAYAN pozisyon "bilinmiyor"dur, uyumsuz değil — kalır, model bakar.
     // Bütün pozisyonların kontenjanı var ve hiçbiri uymuyorsa ilan burada elenir —
     // kayıt düşmez; kontenjan illeri değişirse yeniden bakılır.
-    const kontenjansiz = pozisyonlar.filter((p) => !p.kontenjanList?.length);
+    const kontenjansiz = pozisyonlar.filter((p) => !p.kontenjanList?.some((k) => k.il));
     const uyanlar = pozisyonlar.filter((p) => uyanSehir(p, sehirler));
     if (sehirler.length && pozisyonlar.length && !uyanlar.length && !kontenjansiz.length) {
       sehirDisi++;
       continue;
     }
-    const gosterilecek = uyanlar.length || kontenjansiz.length ? [...uyanlar, ...kontenjansiz] : pozisyonlar;
+    // Posts in other provinces stay in the text, labelled and last: their own texts often
+    // carry the shared conditions, and an ad's posts are judged together (12.12.2026)
+    // Only with a city preference, and only posts that name a province: a quota list with
+    // empty province fields is "unknown", like a post without one
+    const ilDisi = new Set(
+      sehirler.length ? pozisyonlar.filter((p) => p.kontenjanList?.some((k) => k.il) && !uyanSehir(p, sehirler)) : []
+    );
+    const gosterilecek = [...uyanlar, ...kontenjansiz, ...ilDisi];
+    const ilIcinde = gosterilecek.filter((p) => !ilDisi.has(p));
     // With no city preference the ad's own spread is shown: before 12.11.2026 a post
     // open in 67 provinces was stored as "ADANA" (the first one in the list).
-    const tumIller = [...new Set(gosterilecek.flatMap((p) => (p.kontenjanList ?? []).map((k) => k.il).filter(Boolean)))];
+    const tumIller = [...new Set(ilIcinde.flatMap((p) => (p.kontenjanList ?? []).map((k) => k.il).filter(Boolean)))];
     const sehir = sehirler.length
-      ? (gosterilecek.map((p) => uyanSehir(p, sehirler)).find(Boolean) ?? undefined)
+      ? (ilIcinde.map((p) => uyanSehir(p, sehirler)).find(Boolean) ?? undefined)
       : tumIller.length > 3
         ? `Türkiye geneli (${tumIller.length} il)`
         : tumIller.join(", ") || undefined;
@@ -253,38 +281,46 @@ export async function kariyerKapisiTara(secenekler: KariyerKapisiSecenekleri) {
     const govde = bbcodeTemizle(bbcodeEkleri(onizlemeMetni, ekAdaylari, takip));
     const pozisyonGovdeleri = gosterilecek.map((p) => bbcodeTemizle(bbcodeEkleri(p.ilanMetni || "", ekAdaylari, takip)));
 
-    // Order inside the model's window (aciklamaKur): position fields first, so a cut
-    // never loses "büro personeli, KPSS P93, Ankara 2 kişi" (denetim bulgusu); then
-    // the requirement/position tables from the attachments (ilan 20, şart 30,
-    // tablo 40); position texts (near-copies of each other drop out); what the
-    // preview adds to them (general conditions); guides and other files last (60, 70).
+    // Order of the sections (aciklamaKur): position fields first, then the
+    // requirement/position tables from the attachments (ilan 20, şart 30, tablo 40);
+    // position texts (50); what the preview adds to them (general conditions, 55); other
+    // provinces' position texts (58); guides and other files last (60, 70). Nothing is
+    // cut to a window any more (12.12.2026): every section is kept whole, only the
+    // technical safety ceiling (ILAN_MODEL_SINIRI) remains.
     const bolumler: Bolum[] = [];
     if (i.ilanTipi === 2 && !govde && !pozisyonGovdeleri.some(Boolean) && i.basvuruLinki) {
-      bolumler.push({ metin: `İlan metni kurum sitesinde: ${i.basvuruLinki}`, oncelik: 0, tavan: 1_000 });
+      bolumler.push({ metin: `İlan metni kurum sitesinde: ${i.basvuruLinki}`, oncelik: 0, tavan: ILAN_MODEL_SINIRI });
     }
     if (gosterilecek.length) {
-      // Scaled with the number of posts: a fixed 6k cut Doğa Koruma's 26 posts short
-      const pozTavan = Math.min(16_000, Math.max(6_000, gosterilecek.length * 1_200));
-      const pozMetni = gosterilecek.map((p) => pozisyonBasligi(p, sehirler)).join("\n\n");
-      bolumler.push({ baslik: "## Pozisyonlar", metin: pozMetni, oncelik: 10, tavan: pozTavan, enAz: pozTavan });
+      // Every post's fields, whole (was 6k-16k, which cut the last posts of a long ad)
+      const pozMetni = gosterilecek.map((p) => pozisyonBasligi(p, sehirler, ilDisi.has(p))).join("\n\n");
+      bolumler.push({ baslik: "## Pozisyonlar", metin: pozMetni, oncelik: 10, tavan: ILAN_MODEL_SINIRI });
     }
-    // Doğa Koruma has 26 positions: each text gets a short share (they run 0.5-1.7k).
-    // With few positions one of them may be the whole announcement (Sağlık: 11.8k,
-    // the preview a copy of it), so it may take the window.
-    const cokPozisyon = gosterilecek.length > 5;
+    // Each position's own text is its own section (ayriTut): merged into a nitelik PDF as
+    // a "90 % duplicate" it was cut with the PDF (Tarım ve Orman 128, 12.12.2026), and
+    // sibling texts differ only in the decisive line ("Önlisans, KPSS P93 en az 60").
+    // Kept whole: no shrink floor, only the safety ceiling.
     gosterilecek.forEach((p, n) => {
       if (!pozisyonGovdeleri[n]) return;
+      const disarida = ilDisi.has(p);
       bolumler.push({
-        baslik: `## ${pozisyonAdi(p)}: pozisyon metni`,
+        baslik: `## ${pozisyonAdi(p)}${disarida ? IL_DISI : ""}: pozisyon metni`,
         metin: pozisyonGovdeleri[n],
-        oncelik: 50,
-        tavan: cokPozisyon ? 2_000 : 24_000,
-        enAz: cokPozisyon ? 1_000 : 2_000,
+        oncelik: disarida ? 58 : 50,
+        tavan: ILAN_MODEL_SINIRI,
+        ayriTut: true,
       });
     });
     const genel = genelKisim(govde, pozisyonGovdeleri);
     if (genel) {
-      bolumler.push({ baslik: gosterilecek.length ? "## Genel şartlar" : "## İlan metni", metin: genel, oncelik: 55, tavan: 30_000, enAz: 4_000 });
+      // Kept apart too: absorbed into a long attachment it could fall past that file's cap
+      bolumler.push({
+        baslik: gosterilecek.length ? "## Genel şartlar" : "## İlan metni",
+        metin: genel,
+        oncelik: 55,
+        tavan: ILAN_MODEL_SINIRI,
+        ayriTut: true,
+      });
     }
 
     let ozetSatiri = "";
@@ -297,8 +333,10 @@ export async function kariyerKapisiTara(secenekler: KariyerKapisiSecenekleri) {
         etiket: `Kariyer Kapısı ${i.guid.slice(0, 8)}`,
         log,
         taban: SITE,
-        enCokGorsel: 1,
-        tavan: { ilan: 8_000 },
+        // Every candidate already passed ekMi (official host, /Ups/ or a document extension);
+        // /Ups/ links often carry no extension, the real type comes from the bytes
+        uzantisizKabul: true,
+        // File, scan and time limits: ekleriOku's defaults (safety ceilings, not content rules)
       });
       bolumler.push(...sonuc.bolumler);
       ozetSatiri = sonuc.ozetSatiri;
@@ -321,7 +359,7 @@ export async function kariyerKapisiTara(secenekler: KariyerKapisiSecenekleri) {
         pozisyonSayisi: pozisyonlar.length,
         ekler: ekKaydi,
         ...(takip && ekAdaylari.size ? { okunmayanEkSayisi: ekAdaylari.size } : {}),
-        ekSurumu: 2,
+        ekSurumu: 4,
       },
     });
   }

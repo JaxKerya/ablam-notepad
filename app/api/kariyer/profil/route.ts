@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { chatJsonOlculu } from "@/lib/ai";
 import { hataCevabi, kapiKontrol } from "@/lib/ders-server";
-import { onerileriDogrula, profilDogrula, profilBosMu, sehirleriDogrula } from "@/lib/kariyer";
+import { kisiselDogrula, onerileriDogrula, profilDogrula, profilBosMu, sehirleriDogrula, type KariyerProfili } from "@/lib/kariyer";
 import { PROFIL_PROMPT } from "@/lib/kariyer-prompts";
 import { createServerSupabaseClient } from "@/lib/supabase-server";
 
@@ -100,6 +100,13 @@ export async function PATCH(request: Request) {
     }
 
     const supabase = createServerSupabaseClient();
+    // The personal facts live inside profil but are not the model's output: a save that does
+    // not carry them (profile reset, an older open tab) must not wipe what she typed in
+    if (guncelleme.profil && !(govde.profil as Record<string, unknown> | null)?.kisisel) {
+      const { data: eski } = await supabase.from("kariyer_profil").select("profil").eq("id", 1).maybeSingle();
+      const kisisel = (eski?.profil as Record<string, unknown> | null)?.kisisel;
+      if (kisisel) (guncelleme.profil as KariyerProfili).kisisel = kisiselDogrula(kisisel);
+    }
     const { error } = await supabase.from("kariyer_profil").upsert({ id: 1, ...guncelleme }, { onConflict: "id" });
     if (error) throw new Error(`Kaydedilemedi: ${error.message}`);
 

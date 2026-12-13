@@ -17,6 +17,7 @@
 
 import { chromium, type Browser, type Page } from "playwright-core";
 import { ISKUR_KAMU_ISARETI, type HamIlan } from "../../lib/kariyer";
+import { ILAN_MODEL_SINIRI } from "../../lib/kariyer-prompts";
 
 const ARAMA_SAYFASI = "https://esube.iskur.gov.tr/Istihdam/AcikIsIlanAra.aspx";
 const DETAY_SAYFASI = "https://esube.iskur.gov.tr/Istihdam/AcikIsIlanDetay.aspx";
@@ -34,8 +35,14 @@ const SAYFA_SINIRI = 5; // terim başına en fazla kaç sonuç sayfası (3'tü; 
 type IsyeriTuru = "Özel" | "Kamu";
 const KAMU_RADYOSU = 'input[name="ctl04$IsyeriTuruRadios"][value="kamuRadio"]';
 const KAMU_SAYFA_SINIRI = 20;
-/** Scorer-visible marker; also the whole description when the detail page could not be read. */
+/** Scorer-visible marker; always the first line of a Kamu ad's description. */
 const KAMU_ISARETI = ISKUR_KAMU_ISARETI;
+/**
+ * Description when the detail page could not be read. "metni okunamadı" is what
+ * worker/yenidenoku.ts (OKUNAMADI_NOTU) and lib/kariyer.ts (EKSIK_NOTU) look for.
+ */
+const DETAY_OKUNAMADI_NOTU =
+  "[İlanın metni okunamadı (detay sayfası açılamadı); yalnız başlık biliniyor. Koşullar ilanın aslından doğrulanmalı.]";
 
 export interface IskurSecenekleri {
   /** İŞKUR'un il listesindeki adlar (büyük harf, ör. "İSTANBUL"). Boşsa tüm iller. Her il ayrı arama. */
@@ -79,6 +86,8 @@ export async function iskurTara(secenekler: IskurSecenekleri): Promise<IskurSonu
   const toplanan = new Map<string, HamIlan>();
   let gorulen = 0;
   let detayAcilan = 0;
+  /** Ads left for the next run; a Set, as the same ad shows up in every province search */
+  const ertelenen = new Set<string>();
 
   /** Tek terimi (bir ilde) baştan sona tarar. goto geçici ağ hatasında bir kez yeniden denenir. */
   async function terimTara(terim: string, il: string | null, isyeriTuru: IsyeriTuru = "Özel") {
@@ -137,22 +146,31 @@ export async function iskurTara(secenekler: IskurSecenekleri): Promise<IskurSonu
           sehir: s.sehir,
           url: `${DETAY_SAYFASI}?uiID=${s.kimlik}`,
           sonBasvuru: tarihCevir(s.sonBasvuru),
-          ham: s,
+          // ekSurumu 4 = collected with no content cut (worker/yenidenoku.ts eskiKuralliMi)
+          ham: { ...s, ekSurumu: 4 },
         };
         // The radio we searched with is authoritative; the row text is only a
         // fallback for the Özel searches.
         const kamuIlani = kamu || s.tur.startsWith("Kamu");
-        if (detayAcilan < detaySiniri) {
-          const aciklama = await detayOku(sayfa, s.kimlik, kamuIlani ? "Kamu" : "Özel").catch((e) => {
-            log(`İŞKUR: ${s.kimlik} detayı okunamadı: ${(e as Error).message}`);
-            return null;
-          });
-          detayAcilan++;
-          if (aciklama) ilan.aciklama = aciklama;
+        // Over the per-run detail limit the ad is left out, not stored as a bare title:
+        // once stored its id is known and the detail would never be opened (before
+        // 12.12.2026 such ads kept only the Kamu marker for good). Unknown, it is read
+        // on the next run, like the other sources do.
+        if (detayAcilan >= detaySiniri) {
+          ertelenen.add(s.kimlik);
+          continue;
         }
+        const aciklama = await detayOku(sayfa, s.kimlik, kamuIlani ? "Kamu" : "Özel", log).catch((e) => {
+          log(`İŞKUR: ${s.kimlik} detayı okunamadı: ${(e as Error).message}`);
+          return null;
+        });
+        detayAcilan++;
+        // A failed read (timeout, empty page) is stored with a visible note; the daily
+        // re-read (worker/yenidenoku.ts, "iskur" is in its sources) opens the detail again
+        ilan.aciklama = aciklama || DETAY_OKUNAMADI_NOTU;
         // Marker goes first so it survives any downstream truncation, and is
         // set even without a detail text so the scorer always sees it.
-        if (kamuIlani) ilan.aciklama = ilan.aciklama ? `${KAMU_ISARETI}\n${ilan.aciklama}` : KAMU_ISARETI;
+        if (kamuIlani) ilan.aciklama = `${KAMU_ISARETI}\n${ilan.aciklama}`;
         toplanan.set(s.kimlik, ilan);
       }
 
@@ -191,6 +209,7 @@ export async function iskurTara(secenekler: IskurSecenekleri): Promise<IskurSonu
     await tarayici.close();
   }
 
+  if (ertelenen.size) log(`İŞKUR: detay sınırı (${detaySiniri}) doldu, ${ertelenen.size} ilan sonraki taramaya bırakıldı`);
   return { ilanlar: [...toplanan.values()], gorulen };
 }
 
@@ -234,7 +253,7 @@ async function listeyiOku(sayfa: Page): Promise<ListeSatiri[]> {
  * (doğrulandı); yalnızca işyeri adı gizli. Giriş formu ve altbilgi metinden
  * atılıyor, gerisi olduğu gibi modele gidiyor.
  */
-async function detayOku(sayfa: Page, kimlik: string, isyeriTuru: string): Promise<string | null> {
+async function detayOku(sayfa: Page, kimlik: string, isyeriTuru: string, log: (mesaj: string) => void): Promise<string | null> {
   const detay = await sayfa.context().newPage();
   try {
     await detay.goto(
@@ -243,7 +262,7 @@ async function detayOku(sayfa: Page, kimlik: string, isyeriTuru: string): Promis
     );
     await detay.waitForTimeout(600);
     const metin = await detay.evaluate(() => document.body.innerText);
-    return temizle(metin);
+    return guvenlikTavani(temizle(metin), kimlik, log);
   } finally {
     await detay.close().catch(() => {});
   }
@@ -301,27 +320,31 @@ function temizle(metin: string): string {
   if (tanim !== -1 && nitelik > tanim + 1 && satirlar[tanim + 1] === satirlar[nitelik + 1]) {
     satirlar.splice(nitelik, 2);
   }
-  return ortadanKirp(satirlar.join("\n"));
+  return satirlar.join("\n");
 }
 
-// Kamu detail pages open with 4,000-12,000 characters of "Genel Hususlar"
-// boilerplate; the ad-specific part (ÖZEL ŞARTLAR, Meslek Bilgileri, Öğrenim
-// ve Kişisel Bilgiler) is at the very END. The old slice(0, 8000) cut exactly
-// that: two 13.9k pages lost their "Lisans" education table (measured
-// 12.11.2026), so neither the hard filter nor the scorer saw the requirement.
-// Over-long texts therefore lose their MIDDLE (exam procedure, document
-// lists), never their tail. The total stays under the 12,000 the scoring
-// prompt keeps (lib/kariyer-prompts.ts), with room for the Kamu marker line.
-const ACIKLAMA_SINIRI = 11_900;
-const KUYRUK_PAYI = 5_000;
-const KESINTI_ISARETI = "\n[…]\n";
+// The whole detail text is kept (12.12.2026: no content cut). Kamu detail pages
+// open with 4,000-12,000 characters of "Genel Hususlar" boilerplate and carry
+// the ad-specific part (ÖZEL ŞARTLAR, Meslek Bilgileri, Öğrenim ve Kişisel
+// Bilgiler) at the very END; a former 8k head cut lost exactly that, and a
+// later 59.8k middle cut lost the exam procedure and document lists.
+// The only limit left is the technical safety ceiling near the model's
+// capacity (ILAN_MODEL_SINIRI), which no real İŞKUR page comes near. Should a
+// page ever pass it, the MIDDLE goes, never the tail, with a visible
+// "kısaltıldı" marker and a GUVENLIK_TAVANI log line; room is left for the Kamu
+// marker line.
+const ACIKLAMA_SINIRI = ILAN_MODEL_SINIRI - 200;
+const kesintiIsareti = (n: number) => `\n[… ${n} karakter kısaltıldı]\n`;
 
-function ortadanKirp(metin: string): string {
+function guvenlikTavani(metin: string, kimlik: string, log: (mesaj: string) => void): string {
   if (metin.length <= ACIKLAMA_SINIRI) return metin;
   // Start the tail on a line boundary so a table row is not split in half.
-  const kuyruk = metin.slice(-KUYRUK_PAYI).replace(/^[^\n]*\n/, "");
-  const bas = metin.slice(0, ACIKLAMA_SINIRI - KESINTI_ISARETI.length - kuyruk.length);
-  return bas + KESINTI_ISARETI + kuyruk;
+  const kuyruk = metin.slice(-Math.floor(ACIKLAMA_SINIRI / 3)).replace(/^[^\n]*\n/, "");
+  // The marker's length depends on the count; 40 characters cover it
+  const bas = metin.slice(0, ACIKLAMA_SINIRI - 40 - kuyruk.length);
+  const atilan = metin.length - bas.length - kuyruk.length;
+  log(`GUVENLIK_TAVANI İŞKUR ${kimlik}: detay metni ${metin.length} karakter, ${ACIKLAMA_SINIRI} tavanını aştı; ortadan ${atilan} karakter kısaltıldı`);
+  return bas + kesintiIsareti(atilan) + kuyruk;
 }
 
 /** "16.10.2026" -> "2026-10-16" */

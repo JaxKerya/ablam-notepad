@@ -8,18 +8,25 @@
 //
 // 1. normalise and dedupe the links (the same link appears up to 7 times);
 // 2. classify each by its name: personal-data lists (results, candidate lists) are
-//    never downloaded and their address is not stored; blank forms and regulations
-//    are only listed; requirements and tables are read first;
-// 3. download in order with the polite pause and per-ad caps, read with belgeOku
-//    (scans go to Claude, at most enCokGorsel per ad);
-// 4. aciklamaKur puts the sections in priority order inside the model's window
-//    (lib/kariyer-prompts.ts ilanMetni sends the first 24,000 characters) and drops
-//    near-duplicates (the same announcement as page text, DOCX and PDF).
+//    never downloaded and their address is not stored; everything else is read:
+//    requirements and tables first, forms and regulations last (a "Personel Alım
+//    Esasları" or "Başvuru Formu ve Şartlar" file can hold real requirements);
+// 3. download in order with the polite pause, read with belgeOku (scans of any read
+//    class go to Claude). The per-ad file, scan and time limits are generous safety
+//    ceilings no real ad reaches, not content rules; hitting one logs GUVENLIK_TAVANI;
+// 4. aciklamaKur joins the sections in priority order, whole, and drops
+//    near-duplicates (the same announcement as page text, DOCX and PDF) while keeping
+//    every line the dropped copy has and the kept one lacks. Nothing is cut below the
+//    technical safety ceiling (lib/kariyer-prompts.ts ILAN_MODEL_SINIRI, 1,000,000
+//    characters, near the scoring model's 1M-token context). Only an ad over that
+//    ceiling is shrunk; that cut leaves a visible "[… N karakter kısaltıldı]", is
+//    listed in a note line and logs GUVENLIK_TAVANI.
 //
 // Measured for the design (10.12.2026, research run over the six sources):
 // attachments are 40 KB-2 MB text PDFs or DOCX, 0 of ~60 scanned outside Kamu İlan /
 // İŞKUR Kamu, 1-6 per ad; position tables run 171 to 121,000 characters.
 
+import { guvenlikTavaninaKes, ILAN_MODEL_SINIRI } from "../../lib/kariyer-prompts";
 import { belgeOku, katla, metniToparla, type BelgeDurumu, type BelgeRolu, type BelgeTuru } from "./belge";
 import { getir, nazikBekle, varliklariCoz } from "./http";
 
@@ -44,9 +51,12 @@ export interface Bolum {
   metin: string;
   /** Lower comes first */
   oncelik: number;
-  /** Most characters this block may take */
+  /**
+   * Most characters this block may take. The attachment classes use the safety ceiling
+   * (EK_TAVANI); a smaller value cuts the block, with a marker and a GUVENLIK_TAVANI log
+   */
   tavan: number;
-  /** When the model window is short, lower-priority blocks shrink down to this */
+  /** Only when the whole ad is over the safety ceiling: lower-priority blocks shrink down to this */
   enAz?: number;
   /**
    * Never merged with another section as a near-duplicate: sibling position texts that
@@ -67,17 +77,53 @@ export interface EkKaydi {
   neden?: string;
 }
 
-/** Order in the ad text and default size of each class (characters) */
-export const EK_ONCELIGI: Record<EkSinifi, number> = { ilan: 20, sart: 30, tablo: 40, kilavuz: 60, diger: 70, form: 90, mevzuat: 90, kisisel: 99 };
-export const EK_TAVANI: Record<EkSinifi, number> = { ilan: 24_000, sart: 10_000, tablo: 8_000, kilavuz: 4_000, diger: 3_000, form: 0, mevzuat: 0, kisisel: 0 };
-const OKUNMAYAN = new Set<EkSinifi>(["kisisel", "form", "mevzuat"]);
-/** Classes worth a Claude transcription when scanned */
-const GORSEL_DEGER = new Set<EkSinifi>(["ilan", "sart", "tablo"]);
+/**
+ * Technical safety ceiling for the whole ad text: what the scorer may be sent
+ * (lib/kariyer-prompts.ts ilanMetni). 1,000,000 characters, near the model's capacity;
+ * no real ad reaches it.
+ */
+export const MODEL_GORUNUR = ILAN_MODEL_SINIRI;
+/**
+ * What is stored (kariyer_ilanlar.aciklama): the same ceiling. aciklamaKur already keeps
+ * the text within it; this is the backstop for a source that hands over more. The scorer
+ * applies the same ceiling, so a stored text is never cut a second time.
+ */
+export const SAKLAMA_SINIRI = MODEL_GORUNUR;
 
-/** What the model reads of an ad (lib/kariyer-prompts.ts ilanMetni, prompt v2) */
-export const MODEL_GORUNUR = 24_000;
-/** What is stored (kariyer_ilanlar.aciklama) */
-export const SAKLAMA_SINIRI = 30_000;
+/**
+ * Order in the ad text and largest size of each class (characters). Since 12.12.2026 every
+ * read class may take the whole safety ceiling: no class cap cuts a real attachment (at
+ * 10,000 / 8,000 a 17.8k requirements PDF lost the row of the post being judged, Adalet's
+ * 56k Ek-1 lost İstanbul and İzmir; later 40k/12k/8k caps still cut tables and guides).
+ * Forms and regulations are read too, last: "Personel Alım Esasları" and "Beyan / Başvuru
+ * şartları" files can carry real requirements. Personal-data lists are never downloaded.
+ */
+export const EK_ONCELIGI: Record<EkSinifi, number> = { ilan: 20, sart: 30, tablo: 40, kilavuz: 60, diger: 70, form: 90, mevzuat: 90, kisisel: 99 };
+export const EK_TAVANI: Record<EkSinifi, number> = {
+  ilan: MODEL_GORUNUR,
+  sart: MODEL_GORUNUR,
+  tablo: MODEL_GORUNUR,
+  kilavuz: MODEL_GORUNUR,
+  diger: MODEL_GORUNUR,
+  form: MODEL_GORUNUR,
+  mevzuat: MODEL_GORUNUR,
+  kisisel: 0,
+};
+/** Privacy: lists that name other people are never downloaded and their address is not kept */
+const OKUNMAYAN = new Set<EkSinifi>(["kisisel"]);
+/** Classes sent to Claude for a transcription when scanned: every class that is read */
+const GORSEL_DEGER = new Set<EkSinifi>(["ilan", "sart", "tablo", "kilavuz", "diger", "form", "mevzuat"]);
+
+/**
+ * Safety ceilings of ekleriOku, far above any measured ad (1-8 files, 0-1 scans): they guard
+ * a runaway page, not the content. Hitting one logs GUVENLIK_TAVANI.
+ */
+const EN_COK_DOSYA = 40;
+const EN_COK_GORSEL = 20;
+const EK_SURESI_MS = 30 * 60_000;
+const INDIRME_SURESI_MS = 180_000;
+/** Attachment records returned (and stored in ham.ekler) */
+const EN_COK_KAYIT = 100;
 
 /** Folded text with separators as spaces: "Sözlü_Sınav-Sonuç.pdf" -> "sozlu sinav sonuc pdf" */
 const sadeAd = (metin: string) => katla(metin).replace(/[^a-z0-9]+/g, " ").trim();
@@ -154,10 +200,30 @@ function dosyaAdi(url: URL): string {
   }
 }
 
+/** Extensions belgeOku reads */
+const OKUNAN_UZANTI = /\.(pdf|docx?|rtf|xlsx?|odt|ods)$/i;
+/**
+ * Files no reader handles (an ad posted as a picture, an archive, a slide deck). They are
+ * accepted so the ad text lists them as unread ("okunamadı: …", a gap for lib/kariyer.ts
+ * EKSIK_NOTU) instead of losing them without a trace; they are not downloaded.
+ */
+const RESIM_UZANTI = /\.(jpe?g|png|tiff?)$/i;
+const KAYIT_UZANTI = /\.(jpe?g|png|tiff?|zip|rar|7z|pptx?)$/i;
+
+/** Why a recorded-only file is not read, from its extension; undefined for a readable one */
+function okunmayanBicim(url: URL): string | undefined {
+  const uzanti = KAYIT_UZANTI.exec(url.pathname)?.[1]?.toLowerCase();
+  if (!uzanti) return undefined;
+  if (RESIM_UZANTI.test(url.pathname)) return `.${uzanti} resim dosyası, görüntü okunmuyor`;
+  if (/^(zip|rar|7z)$/.test(uzanti)) return `.${uzanti} arşiv dosyası açılmıyor`;
+  return `.${uzanti} sunum dosyası okunmuyor`;
+}
+
 /**
  * Link -> URL, or null when it is not a file worth fetching. Cleans what the
  * sources write: entities, NBSP, "http://https://…", spaces and Turkish letters
- * in paths (new URL encodes them), mailto and page links.
+ * in paths (new URL encodes them), mailto and page links. Readable files and the
+ * recorded-only ones (KAYIT_UZANTI) pass.
  */
 export function ekAdresi(ham: string, taban?: string, uzantisizKabul = false): URL | null {
   const temiz = varliklariCoz(ham)
@@ -173,26 +239,26 @@ export function ekAdresi(ham: string, taban?: string, uzantisizKabul = false): U
   }
   if (url.protocol !== "https:" && url.protocol !== "http:") return null;
   if (url.username) return null; // "http://bilgi@tanoba.bel.tr" is an e-mail address
-  if (!uzantisizKabul && !/\.(pdf|docx?|rtf|xlsx?|odt)$/i.test(url.pathname)) return null;
+  if (!uzantisizKabul && !OKUNAN_UZANTI.test(url.pathname) && !KAYIT_UZANTI.test(url.pathname)) return null;
   return url;
 }
 
 export interface EkOkumaAyari {
   etiket: string;
   log: (m: string) => void;
-  /** Download; default getir with a 60 s timeout */
+  /** Download; default getir with a 180 s timeout */
   indir?: (url: string) => Promise<ArrayBuffer>;
   /** Base for relative links */
   taban?: string;
   /** Accept links without a file extension (a source that knows its links are files) */
   uzantisizKabul?: boolean;
-  /** Downloads per ad (default 6) */
+  /** Downloads per ad, a safety ceiling (default 40) */
   enCokDosya?: number;
-  /** Claude transcriptions per ad (default 2) */
+  /** Claude transcriptions per ad, a safety ceiling (default 20) */
   enCokGorsel?: number;
-  /** Stop starting downloads after this long (default 180 s) */
+  /** Stop starting downloads after this long, a safety ceiling (default 30 min) */
   sureMs?: number;
-  /** Per-class overrides */
+  /** Per-class overrides; a tavan below the safety ceiling cuts that class (with a marker and log) */
   tavan?: Partial<Record<EkSinifi, number>>;
   oncelik?: Partial<Record<EkSinifi, number>>;
 }
@@ -212,10 +278,10 @@ const SINIF_ADI: Record<EkSinifi, string> = {
 
 /** Downloads and reads a source's attachments; see the module comment */
 export async function ekleriOku(adaylar: EkAdayi[], ayar: EkOkumaAyari): Promise<EkOkumaSonucu> {
-  const enCokDosya = ayar.enCokDosya ?? 6;
-  let gorselKalan = ayar.enCokGorsel ?? 2;
-  const sureMs = ayar.sureMs ?? 180_000;
-  const indir = ayar.indir ?? (async (u: string) => (await getir(u, {}, 60_000)).arrayBuffer());
+  const enCokDosya = ayar.enCokDosya ?? EN_COK_DOSYA;
+  let gorselKalan = ayar.enCokGorsel ?? EN_COK_GORSEL;
+  const sureMs = ayar.sureMs ?? EK_SURESI_MS;
+  const indir = ayar.indir ?? (async (u: string) => (await getir(u, {}, INDIRME_SURESI_MS)).arrayBuffer());
 
   // 1. Normalise, dedupe, name, classify
   const gorulen = new Set<string>();
@@ -236,17 +302,22 @@ export async function ekleriOku(adaylar: EkAdayi[], ayar: EkOkumaAyari): Promise
       // "sonuçlar ilan edilecektir", which must not hide a table.
       if (kisiselListeMi(a.baglam)) sinif = "kisisel";
       else {
-        // Otherwise the context may only promote a file to a read class: a sentence
-        // before the link often cites "… Esaslar" or a form
+        // Otherwise the context may only move a file up the reading order: a sentence
+        // before the link often cites "… Esaslar" or a form, which must not push a
+        // table to the end
         const b = ekSinifi(a.baglam);
         if (b === "sart" || b === "tablo" || b === "ilan" || b === "kilavuz") sinif = b;
       }
     }
+    // A picture link whose name and context say nothing about the ad is decoration (a
+    // gallery photo, a logo), not an attachment
+    if (!a.sinif && sinif === "diger" && RESIM_UZANTI.test(url.pathname)) continue;
     ogeler.push({ url, ad: gorunen || "Ek", sinif, rol: a.rol ?? "ek", sira: ogeler.length });
   }
 
-  // 2. Reading order: the announcement itself, requirements, tables, guides, rest
-  // (a source's priority override counts, so the caps hit the least useful files)
+  // 2. Reading order: the announcement itself, requirements, tables, guides, rest, then
+  // forms and regulations (a source's priority override counts, so a safety ceiling would
+  // hit the least useful files)
   const sira = (s: EkSinifi) => ayar.oncelik?.[s] ?? EK_ONCELIGI[s];
   const sirali = [...ogeler].sort((a, b) => sira(a.sinif) - sira(b.sinif) || a.sira - b.sira);
   const bolumler: Bolum[] = [];
@@ -258,6 +329,13 @@ export async function ekleriOku(adaylar: EkAdayi[], ayar: EkOkumaAyari): Promise
     const temel = { ad: o.ad, sinif: o.sinif, ...(o.sinif === "kisisel" ? {} : { url: o.url.href }) };
     if (OKUNMAYAN.has(o.sinif)) {
       kayit.push({ ...temel, durum: "atlandi" });
+      continue;
+    }
+    const okunmayan = okunmayanBicim(o.url);
+    if (okunmayan) {
+      eksikVar = true;
+      ayar.log(`${ayar.etiket}: ek okunamadı (${o.ad.slice(0, 60)}): ${okunmayan}`);
+      kayit.push({ ...temel, durum: "desteklenmiyor", neden: okunmayan });
       continue;
     }
     if (indirilen >= enCokDosya || Date.now() - bas > sureMs) {
@@ -278,9 +356,10 @@ export async function ekleriOku(adaylar: EkAdayi[], ayar: EkOkumaAyari): Promise
     const gorselIzinli = gorselKalan > 0 && GORSEL_DEGER.has(o.sinif);
     const sonuc = await belgeOku(veri, { rol: o.rol, etiket: `${ayar.etiket} (${o.ad.slice(0, 40)})`, log: ayar.log, gorselIzinli });
     if (sonuc.durum === "gorselOkundu") gorselKalan--;
-    // A scan this ad may not send to Claude (its class, or the per-ad limit) stays unread on
-    // every run: that is the limit, not a failed read worth another try (worker/yenidenoku.ts)
-    const sinirli = !gorselIzinli && (sonuc.durum === "taranmis" || sonuc.durum === "buyuk");
+    // A scan left unread only because this ad used up its Claude transcriptions (the per-ad
+    // safety ceiling) is recorded as "sinir". A "buyuk" file keeps its size reason: it is
+    // over a byte ceiling whatever the scan count, and worker/yenidenoku.ts has its own rule
+    const sinirli = !gorselIzinli && sonuc.durum === "taranmis";
     kayit.push({ ...temel, tur: sonuc.tur, durum: sinirli ? "sinir" : sonuc.durum, karakter: sonuc.metin.length, ...(sonuc.neden ? { neden: sonuc.neden } : {}) });
     if (!sonuc.metin) {
       eksikVar = true;
@@ -295,25 +374,38 @@ export async function ekleriOku(adaylar: EkAdayi[], ayar: EkOkumaAyari): Promise
       enAz: 1_500,
     });
   }
-  const sinirda = kayit.filter((k) => k.durum === "sinir").length;
-  if (sinirda) ayar.log(`${ayar.etiket}: ${sinirda} ek sınır nedeniyle okunmadı`);
-  return { bolumler, kayit: kayit.slice(0, 20), ozetSatiri: ekOzeti(kayit), eksikVar };
+  const sinirda = kayit.filter((k) => k.durum === "sinir");
+  if (sinirda.length) {
+    ayar.log(
+      `GUVENLIK_TAVANI: ${ayar.etiket}: ${sinirda.length} ek güvenlik tavanı nedeniyle okunmadı ` +
+        `(en çok ${enCokDosya} dosya, ${ayar.enCokGorsel ?? EN_COK_GORSEL} tarama, ${Math.round(sureMs / 60_000)} dk): ` +
+        sinirda.map((k) => k.ad.slice(0, 40)).join("; ")
+    );
+  }
+  if (kayit.length > EN_COK_KAYIT) ayar.log(`${ayar.etiket}: ${kayit.length} ek kaydından ilk ${EN_COK_KAYIT} saklanıyor (özet satırı hepsini sayar)`);
+  return { bolumler, kayit: kayit.slice(0, EN_COK_KAYIT), ozetSatiri: ekOzeti(kayit), eksikVar };
 }
 
-/** "Ekler: Ek-1 Kadro tablosu (okundu); Sağlık Beyan Formu (form, okunmadı); 2 sonuç/aday listesi okunmadı" */
+/**
+ * "Ekler: Ek-1 Kadro tablosu (okundu); Sağlık Beyan Formu (form, okunmadı: sınır); 2 sonuç/aday
+ * listesi okunmadı". A form that was not read keeps the "(form, okunmadı…)" wording for any
+ * reason: lib/kariyer.ts KASITLI_ATLAMA does not count it as a gap in the ad text, as before
+ * forms were read. An unread regulation or any other class still counts as one.
+ */
 export function ekOzeti(kayit: EkKaydi[]): string {
   if (!kayit.length) return "";
   const parcalar = kayit
     .filter((k) => k.sinif !== "kisisel")
     .map((k) => {
-      const durum =
-        k.durum === "okundu" || k.durum === "gorselOkundu"
-          ? "okundu"
-          : k.durum === "atlandi"
-            ? `${SINIF_ADI[k.sinif]}, okunmadı`
-            : k.durum === "sinir"
-              ? "sınır nedeniyle okunmadı"
-              : `okunamadı${k.neden ? `: ${k.neden}` : ""}`;
+      const okundu = k.durum === "okundu" || k.durum === "gorselOkundu";
+      const neden = k.durum === "sinir" ? "sınır" : k.neden;
+      const durum = okundu
+        ? "okundu"
+        : k.durum === "atlandi" || k.sinif === "form"
+          ? `${SINIF_ADI[k.sinif]}, okunmadı${k.durum !== "atlandi" && neden ? `: ${neden}` : ""}`
+          : k.durum === "sinir"
+            ? "sınır nedeniyle okunmadı"
+            : `okunamadı${k.neden ? `: ${k.neden}` : ""}`;
       return `${k.ad} (${durum})`;
     });
   const kisisel = kayit.filter((k) => k.sinif === "kisisel").length;
@@ -349,11 +441,14 @@ function icerme(a: Set<string>, b: Set<string>): number {
   return ortak / a.size;
 }
 
+/** A cut looks back at most this far (or 30 % of a short limit) for a line end */
+const SATIR_SONU_ARAMA = 2_000;
+
 /** Cuts at a line end near n and says how much was left out */
 export function kes(metin: string, n: number): string {
   if (metin.length <= n) return metin;
   let i = metin.lastIndexOf("\n", n);
-  if (i < n * 0.7) i = n;
+  if (i < Math.max(n * 0.7, n - SATIR_SONU_ARAMA)) i = n;
   return `${metin.slice(0, i).trimEnd()}\n[… ${metin.length - i} karakter kısaltıldı]`;
 }
 
@@ -367,16 +462,17 @@ function devral(kapsayan: Bolum, kopya: Bolum) {
   kapsayan.enAz = Math.max(korunan(kapsayan), korunan(kopya));
   kapsayan.oncelik = Math.min(kapsayan.oncelik, kopya.oncelik);
   kapsayan.tavan = Math.max(kapsayan.tavan, kopya.tavan);
-  // "≥ 90 % the same" can still hide the one line that matters (a sibling copy that
-  // differs only in "Önlisans, KPSS P93 en az 60"): the dropped copy's own lines stay
+  // "≥ 90 % the same" can still hide the one line that matters: the 8-gram signature
+  // ignores 1-2 digit numbers, so sibling copies that differ only in "P3: 70" or
+  // "Kontenjan: 5" count as the same. Every line of the dropped copy that the kept one
+  // lacks stays, however short and however many (only blank lines are skipped)
   const var_ = new Set(kapsayan.metin.split("\n").map(satirAnahtari));
   const farkli = kopya.metin.split("\n").filter((l) => {
     const a = satirAnahtari(l);
-    return a.length >= 20 && !var_.has(a);
+    return a !== "" && !var_.has(a);
   });
   if (farkli.length) {
-    const ek = kes(farkli.join("\n"), 3_000);
-    kapsayan.metin += `\n[Aynı metnin öbür kopyasında farklı satırlar${kopya.baslik ? ` (${kopya.baslik.replace(/^#+\s*/, "")})` : ""}:]\n${ek}`;
+    kapsayan.metin += `\n[Aynı metnin öbür kopyasında farklı satırlar${kopya.baslik ? ` (${kopya.baslik.replace(/^#+\s*/, "")})` : ""}:]\n${farkli.join("\n")}`;
   }
 }
 
@@ -389,15 +485,61 @@ function satirAnahtari(satir: string): string {
 
 const yaz = (b: Bolum, n: number) => (b.baslik ? `${b.baslik}\n${kes(b.metin, n)}` : kes(b.metin, n));
 
+/** Room kept under the ceiling for the note that lists the shortened sections */
+const NOT_PAYI = 400;
+/** In the last resort every section keeps at least this much before the rest is shared out */
+const KORUNAN_BAS = 600;
+
 /**
- * Joins an ad's sections in priority order so the decisive parts sit inside the
- * model's window (MODEL_GORUNUR) and the stored text stays within SAKLAMA_SINIRI.
- * A section ≥ 90 % contained in another is dropped; the container takes the
- * higher priority (ilan.gov.tr: the files[] DOCX holds the whole page text plus
- * the position tables). Then lower-priority sections shrink toward their enAz
- * until the visible budget fits; never silently, each cut says how much it left out.
+ * Over-ceiling fallback only. The floors themselves do not fit (Kariyer Kapısı's position
+ * list asks for all of itself, a page for 20,000, each attachment for 1,500): every section gives way in proportion
+ * to its floor, after a small head each keeps, so no section disappears and none takes the
+ * whole window. A section left with almost nothing still shows its heading and the marker.
  */
-export function aciklamaKur(bolumler: Bolum[], sonSatir = ""): string {
+function oranlaKucult(taban: number[], butce: number): number[] {
+  const bas = taban.map((t) => Math.min(t, KORUNAN_BAS));
+  const basToplam = bas.reduce((t, n) => t + n, 0);
+  if (basToplam >= butce) return bas.map((n) => Math.floor((n * Math.max(0, butce)) / Math.max(1, basToplam)));
+  const artan = taban.map((t, i) => t - bas[i]);
+  const artanToplam = artan.reduce((t, n) => t + n, 0);
+  const oran = artanToplam ? (butce - basToplam) / artanToplam : 0;
+  return bas.map((n, i) => n + Math.floor(artan[i] * oran));
+}
+
+const sayi = (n: number) => n.toLocaleString("tr-TR");
+
+/** "[Kısaltılan bölümler: Ek: Nitelik (17.812 → 9.950 karakter); ilan metni (…)]" within NOT_PAYI */
+function kisaltmaNotu(sirali: Bolum[], boy: number[]): string {
+  const parcalar = sirali.flatMap((b, i) =>
+    b.metin.length > boy[i] ? [`${(b.baslik ?? "").replace(/^#+\s*/, "").slice(0, 60) || "ilan metni"} (${sayi(b.metin.length)} → ${sayi(boy[i])} karakter)`] : []
+  );
+  if (!parcalar.length) return "";
+  const bas = "[Kısaltılan bölümler: ";
+  let not = "";
+  for (let i = 0; i < parcalar.length; i++) {
+    const kalan = parcalar.length - i - 1;
+    const aday = `${not}${not ? "; " : ""}${parcalar[i]}`;
+    if (bas.length + aday.length + (kalan ? 30 : 1) > NOT_PAYI) {
+      not += `${not ? "; " : ""}ve ${parcalar.length - i} bölüm daha`;
+      break;
+    }
+    not = aday;
+  }
+  return `${bas}${not}]`;
+}
+
+/**
+ * Joins an ad's sections in priority order, whole. A section ≥ 90 % contained in another
+ * is dropped; the container takes the higher priority and every line only the dropped
+ * copy has (ilan.gov.tr: the files[] DOCX holds the whole page text plus the position
+ * tables). Nothing is shortened while the ad fits the technical safety ceiling
+ * (MODEL_GORUNUR = SAKLAMA_SINIRI, 1,000,000 characters), which no real ad reaches.
+ * Over it, as a fallback, lower-priority sections shrink toward their enAz, and when the
+ * floors alone are too many all of them shrink in proportion. Never silently: each cut
+ * says how much it left out, every section keeps its heading, a note line names the
+ * shortened sections and a GUVENLIK_TAVANI line is logged.
+ */
+export function aciklamaKur(bolumler: Bolum[], sonSatir = "", log: (m: string) => void = console.warn): string {
   const adaylar = bolumler
     .filter((b) => b.metin.trim())
     .map((b) => ({ ...b, imza: imza(b.metin) }));
@@ -405,19 +547,27 @@ export function aciklamaKur(bolumler: Bolum[], sonSatir = ""): string {
   // Sections too short to judge (a two-line page, a 170-character table) and those the
   // source keeps apart (ayriTut) are neither dropped nor absorb another section
   const karsilastirilir = (b: (typeof adaylar)[number]) => !b.ayriTut && b.imza.size >= 20;
+  // The copy must sit in the part of the container its cap keeps: a position's own text
+  // found deep in a 17.8k requirements PDF was dropped, then the PDF was cut at 10k and
+  // the position's conditions were gone from both (Kariyer Kapısı, 12.12.2026)
+  const kapsar = (kap: (typeof adaylar)[number], kopya: (typeof adaylar)[number]) => {
+    if (icerme(kopya.imza, kap.imza) < 0.9) return false;
+    const sinir = Math.max(kap.tavan, kopya.tavan);
+    return kap.metin.length <= sinir || icerme(kopya.imza, imza(kap.metin.slice(0, sinir))) >= 0.9;
+  };
   for (const b of adaylar) {
     if (!karsilastirilir(b)) {
       kalan.push(b);
       continue;
     }
-    const kapsayan = kalan.find((k) => karsilastirilir(k) && icerme(b.imza, k.imza) >= 0.9);
+    const kapsayan = kalan.find((k) => karsilastirilir(k) && kapsar(k, b));
     if (kapsayan) {
       devral(kapsayan, b);
       continue;
     }
     for (let i = kalan.length - 1; i >= 0; i--) {
       const k = kalan[i];
-      if (karsilastirilir(k) && b.metin.length > k.metin.length && icerme(k.imza, b.imza) >= 0.9) {
+      if (karsilastirilir(k) && b.metin.length > k.metin.length && kapsar(b, k)) {
         devral(b, k);
         kalan.splice(i, 1);
       }
@@ -425,16 +575,27 @@ export function aciklamaKur(bolumler: Bolum[], sonSatir = ""): string {
     kalan.push(b);
   }
   const sirali = kalan.map((b, i) => ({ b, i })).sort((x, y) => x.b.oncelik - y.b.oncelik || x.i - y.i).map((x) => x.b);
-  const boy = sirali.map((b) => Math.min(b.metin.length, b.tavan));
-  // Heading, blank line and a possible "[… N karakter kısaltıldı]" line count too
-  const ek = sirali.map((b) => (b.baslik?.length ?? 0) + 40);
-  const toplamBoy = () => boy.reduce((t, n, i) => t + n + ek[i], sonSatir.length + 2);
-  // Shrink from the lowest priority up (the first section too, down to its enAz) until
-  // the visible window holds everything; a section without enAz keeps its size
-  for (let i = sirali.length - 1; i >= 0 && toplamBoy() > MODEL_GORUNUR; i--) {
-    const enAz = Math.min(boy[i], sirali[i].enAz ?? boy[i]);
-    boy[i] = Math.max(enAz, boy[i] - (toplamBoy() - MODEL_GORUNUR));
+  let boy = sirali.map((b) => Math.min(b.metin.length, b.tavan));
+  // Heading, blank line and a possible "[… N karakter kısaltıldı]" line count too, and so
+  // do the closing line and the note naming the shortened sections
+  const ek = sirali.reduce((t, b) => t + (b.baslik?.length ?? 0) + 40, 0);
+  const butce = MODEL_GORUNUR - ek - sonSatir.length - 2 - NOT_PAYI;
+  const toplamBoy = () => boy.reduce((t, n) => t + n, 0);
+  // Over the ceiling only: shrink from the lowest priority up (the first section too, down
+  // to its enAz) until it holds everything; a section without enAz keeps its size here
+  const taban = sirali.map((b, i) => Math.min(boy[i], b.enAz ?? boy[i]));
+  for (let i = sirali.length - 1; i >= 0 && toplamBoy() > butce; i--) {
+    boy[i] = Math.max(taban[i], boy[i] - (toplamBoy() - butce));
   }
-  const metin = [...sirali.map((b, i) => yaz(b, boy[i])), sonSatir].filter(Boolean).join("\n\n");
-  return kes(metin, SAKLAMA_SINIRI);
+  // The floors alone are over the window: before 12.12.2026 the excess went on to the
+  // stored-text cut, which silently took the last sections (Kariyer Kapısı's "Genel
+  // şartlar", the "Ekler:" line)
+  if (toplamBoy() > butce) boy = oranlaKucult(taban, butce);
+  const not = kisaltmaNotu(sirali, boy);
+  if (not) {
+    const toplam = sirali.reduce((t, b) => t + b.metin.length, 0);
+    log(`GUVENLIK_TAVANI: ilan metni kısaltıldı (bölümler ${sayi(toplam)} karakter, tavan ${sayi(MODEL_GORUNUR)}): ${not}`);
+  }
+  const metin = [...sirali.map((b, i) => yaz(b, boy[i])), not, sonSatir].filter(Boolean).join("\n\n");
+  return guvenlikTavaninaKes(metin, SAKLAMA_SINIRI, "saklanan ilan metni", log);
 }

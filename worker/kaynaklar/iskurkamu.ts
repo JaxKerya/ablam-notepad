@@ -24,14 +24,14 @@
 // and the source should stay unregistered until the owner decides what to do.
 //
 // Attachments (measured 10.12.2026, 34 live rows): every row has one PDF and no
-// embedded files; .docx/.rtf rows are read too in case they appear. Links inside
+// embedded files; .docx/.rtf and spreadsheet rows are read too in case they appear. Links inside
 // the PDFs (portals, regulations, forms) are not followed.
 
 import { createHash } from "node:crypto";
 import type { HamIlan } from "../../lib/kariyer";
 import { sadelestir } from "../../lib/kariyer";
 import { belgeOku, belgeTuru } from "./belge";
-import { aciklamaKur, type EkKaydi } from "./ekler";
+import { EK_TAVANI, aciklamaKur, type EkKaydi } from "./ekler";
 import type { Page } from "playwright-core";
 import { metneCevir, nazikBekle, varliklariCoz } from "./http";
 import { tarayiciAc } from "./iskur";
@@ -40,8 +40,8 @@ import { sonucDuyurusuMu } from "./kamuilan";
 const KOK = "https://www.iskur.gov.tr";
 const SAYFA = `${KOK}/ilanlar/kamu-memur-alim-ilanlari/`;
 
-/** Province pages requested per run; 19 had announcements on 12.11.2026 */
-const EN_COK_IL = 30;
+/** Province pages requested per run: every province (19 had announcements on 12.11.2026) */
+const EN_COK_IL = 81;
 
 /**
  * Institution names end in one of these words; the title carries institution
@@ -84,10 +84,20 @@ const TARANMIS_PDF_NOTU = "[İlanın PDF'i taranmış görüntü; metni okunamad
 const INDIRILEMEDI_NOTU = "[İlanın PDF'i indirilemedi; yalnız başlık biliniyor. Koşullar ilanın aslından doğrulanmalı.]";
 const DOSYA_YOK_NOTU = "[İlanın dosyası yok; yalnız başlık biliniyor.]";
 const okunamadiNotu = (neden: string) => `[İlanın dosyası okunamadı (${neden}); yalnız başlık biliniyor. Koşullar ilanın aslından doğrulanmalı.]`;
-/** File types read here; the real type is still told from the bytes */
-const OKUNAN_DOSYA = /\.(pdf|docx?|rtf)$/i;
-/** Same as belge.ts GORSEL_EN_BUYUK_BAYT: larger files are not brought over */
-const EN_BUYUK_BAYT = 20_000_000;
+/**
+ * A file over the EN_BUYUK_BAYT safety ceiling. Worded so that it does not match
+ * worker/yenidenoku.ts OKUNAMADI_NOTU (the ceiling is deterministic, a daily retry would
+ * bring the same ~133 MB base64 string over for nothing) but does match lib/kariyer.ts
+ * EKSIK_NOTU ("okunmadı"), so the ad still counts as partial.
+ */
+const TAVAN_NOTU = "[İlanın dosyası güvenlik tavanının (100 MB) üstünde, okunmadı; yalnız başlık biliniyor. Koşullar ilanın aslından doğrulanmalı.]";
+/** File types read here, spreadsheets included; the real type is still told from the bytes */
+const OKUNAN_DOSYA = /\.(pdf|docx?|rtf|xlsx?|odt|ods)$/i;
+/**
+ * Larger files are not brought over: a memory guard (the file crosses from the page as
+ * base64), not a content rule. The reader takes the text layer of big PDFs itself.
+ */
+const EN_BUYUK_BAYT = 100 * 1024 * 1024;
 
 const reddedildiMi = (html: string) => html.length < 2000 && /Request Rejected/i.test(html);
 
@@ -108,8 +118,8 @@ export async function dosyaIndir(
   adres: string
 ): Promise<{ durum: "tamam"; bayt: Uint8Array } | { durum: "reddedildi" | "dosyaDegil" | "buyuk"; bayt?: undefined }> {
   // Fetched by the page itself (same origin, the browser's own request), then handed
-  // over as base64. Up to 20 MB comes over: the text path skips PDFs over 8 MB, and
-  // such a file is almost always a scan, which Claude reads from its page images.
+  // over as base64. Up to EN_BUYUK_BAYT comes over; belgeOku reads a big PDF's text
+  // layer and sends a scan to Claude.
   const cevap = await sayfa.evaluate(
     async ({ url, sinir }) => {
       const r = await fetch(url);
@@ -282,20 +292,23 @@ async function tara(
           not = INDIRILEMEDI_NOTU;
           log(`İŞKUR Kamu: dosya yerine başka içerik geldi (${kisaBaslik})`);
         } else if (indirilen.durum === "buyuk") {
-          // Over Claude's PDF limit too; such a file has always been a scan
-          taranmisSayisi++;
-          not = TARANMIS_PDF_NOTU;
-          kayit = { ...kayit, durum: "buyuk", neden: "20 MB üstü" };
+          // Over the memory guard: said so, not passed off as a scan
+          pdfHatasi++;
+          not = TAVAN_NOTU;
+          log(`GUVENLIK_TAVANI İŞKUR Kamu: ${kisaBaslik} dosyası ${EN_BUYUK_BAYT} bayt tavanını aştı, okunmadı`);
+          kayit = { ...kayit, durum: "buyuk", neden: "100 MB üstü" };
         } else if (indirilen.durum === "tamam") {
           // A scan (no text, or only a header line) is read from its page images by
-          // Claude inside belgeOku; its fragment is never passed on as the announcement
+          // Claude inside belgeOku; a partly read scan comes back as "taranmis" with what
+          // was read and a visible "okunamadı" marker, and the record brings a retry
           const sonuc = await belgeOku(indirilen.bayt, { rol: "ana", etiket: `İŞKUR Kamu (${s.baslik.slice(0, 50)})`, log, gorselIzinli: true });
           metin = sonuc.metin;
           kayit = { ...kayit, tur: sonuc.tur, durum: sonuc.durum, karakter: metin.length, ...(sonuc.neden ? { neden: sonuc.neden } : {}) };
+          const taranmis = sonuc.durum === "taranmis" || sonuc.durum === "buyuk";
+          if (taranmis) taranmisSayisi++;
           if (!metin) {
             log(`İŞKUR Kamu: ilan dosyası okunamadı (${kisaBaslik}): ${sonuc.neden ?? sonuc.durum}`);
-            if (sonuc.durum === "taranmis" || sonuc.durum === "buyuk") {
-              taranmisSayisi++;
+            if (taranmis) {
               not = TARANMIS_PDF_NOTU;
             } else {
               not = okunamadiNotu(sonuc.neden ?? sonuc.durum);
@@ -321,8 +334,9 @@ async function tara(
       // nationwide, so the province is not a reliable work location; left empty
       // ("unknown") like Kamu İlan and kept in ham
       sehir: undefined,
-      // A long text is cut with an explicit "[… N karakter kısaltıldı]" note
-      aciklama: aciklamaKur([{ metin: metin || not, oncelik: 20, tavan: 24_000 }]),
+      // The announcement file is kept whole (was 24k, then 60k); the class cap is the
+      // technical safety ceiling, past which a cut says "[… N karakter kısaltıldı]"
+      aciklama: aciklamaKur([{ metin: metin || not, oncelik: 20, tavan: EK_TAVANI.ilan }]),
       url: dosyaAdresi ?? s.sayfaAdresi,
       sonBasvuru: s.bit?.toISOString(),
       ham: {
@@ -330,9 +344,9 @@ async function tara(
         baslik: s.baslik,
         dosya: s.dosya,
         pdf: Boolean(metin),
-        taranmis: !metin && not === TARANMIS_PDF_NOTU,
+        taranmis: kayit?.durum === "taranmis",
         ekler: kayit ? [kayit] : [],
-        ekSurumu: 2,
+        ekSurumu: 4,
       },
     });
   }

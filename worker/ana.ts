@@ -32,12 +32,42 @@ import { yerelYonetimTara } from "./kaynaklar/yerelyonetim";
 import { adaletTara } from "./kaynaklar/adalet";
 import { osymTara } from "./kaynaklar/osym";
 import { iskurKamuTara } from "./kaynaklar/iskurkamu";
-import { bosOzet, ilanlariDegerlendir, yarimKalanlariTamamla, type DegerlendirmeOzeti } from "./degerlendir";
-import { bildirimleriGonder, kirilmaUyarisi, sessizSifirUyarisi } from "./bildir";
+import { bosOzet, cikarimSayaciniSifirla, ilanlariDegerlendir, yarimKalanlariTamamla, type DegerlendirmeOzeti } from "./degerlendir";
+import { bildirimleriGonder, gelistiriciyeUyar, kirilmaUyarisi, sessizSifirUyarisi } from "./bildir";
 import { kpssDuyurulariniIsle, kpssSonuclariniIsle } from "./kpss/yukle";
 import { tekrarOkunacaklar, tekrarOkunanlariYaz } from "./yenidenoku";
 
-const log = (m: string) => console.log(`[${new Date().toISOString().slice(11, 19)}] ${m}`);
+/**
+ * Lines of this run that say a safety ceiling left ad content out ("GUVENLIK_TAVANI": 1M
+ * characters of ad text, 40 files / 20 scans / 30 min per ad, 100 MiB per file). No real ad
+ * should reach one, so each run's lines are mailed to the developer (tavanUyarisi).
+ */
+const tavanSatirlari = new Set<string>();
+const tavanSatiriMi = (m: unknown) => typeof m === "string" && m.includes("GUVENLIK_TAVANI");
+const log = (m: string) => {
+  console.log(`[${new Date().toISOString().slice(11, 19)}] ${m}`);
+  if (tavanSatiriMi(m)) tavanSatirlari.add(m);
+};
+// guvenlikTavaninaKes and aciklamaKur log through console.warn when no log is passed
+const ilkUyari = console.warn.bind(console);
+console.warn = (...args: unknown[]) => {
+  if (tavanSatiriMi(args[0])) tavanSatirlari.add(args[0] as string);
+  ilkUyari(...args);
+};
+
+async function tavanUyarisi() {
+  if (!tavanSatirlari.size) return;
+  const satirlar = [...tavanSatirlari];
+  tavanSatirlari.clear();
+  const metin =
+    `Bu koşuda ${satirlar.length} kez bir güvenlik tavanı ilan içeriğini dışarıda bıraktı. ` +
+    `Tavanlar gerçek ilanların ulaşmaması gereken teknik sınırlar; metinde "kısaltıldı/okunamadı" işareti var, ` +
+    `puanlayıcı eksik olduğunu biliyor.\n\n${satirlar.slice(0, 40).join("\n")}` +
+    (satirlar.length > 40 ? `\n… ve ${satirlar.length - 40} satır daha` : "");
+  if (!(await gelistiriciyeUyar("Ablam Kariyer: güvenlik tavanına takılan ilan içeriği", metin))) {
+    console.log("[kariyer] UYARI_EPOSTA tanımlı değil; güvenlik tavanı uyarısı gönderilmedi");
+  }
+}
 
 type Db = SupabaseClient;
 
@@ -171,6 +201,7 @@ function ozetBirlestir(a: DegerlendirmeOzeti, b: DegerlendirmeOzeti): Degerlendi
     filtreElenen: a.filtreElenen + b.filtreElenen,
     kapiElenen: a.kapiElenen + b.kapiElenen,
     tavanBekleyen: a.tavanBekleyen + b.tavanBekleyen,
+    cikarimBekleyen: a.cikarimBekleyen + b.cikarimBekleyen,
     degerlendirilen: a.degerlendirilen + b.degerlendirilen,
     bildir: a.bildir + b.bildir,
     ozet: a.ozet + b.ozet,
@@ -316,6 +347,8 @@ async function kaynagiKos(db: Db, k: KaynakTanimi, profil: KariyerProfili, filtr
 
 export async function tekKosu(): Promise<void> {
   const db = createServerSupabaseClient();
+  // Each run gets its own share of fresh extractions for re-scores (worker/degerlendir.ts)
+  cikarimSayaciniSifirla();
   const { profil, filtre, bildirimEposta } = await profiliOku(db);
 
   // No source searches by term any more (public sites are read whole), so an empty
@@ -350,11 +383,13 @@ export async function tekKosu(): Promise<void> {
       (toplam.kapiElenen ? `${toplam.kapiElenen} ön elemede elendi, ` : "") +
       `${toplam.degerlendirilen} puanlandı (${toplam.bildir} güçlü, ${toplam.ozet} özet)` +
       (toplam.tavanBekleyen ? `, ${toplam.tavanBekleyen} tavanda bekliyor` : "") +
+      (toplam.cikarimBekleyen ? `, ${toplam.cikarimBekleyen} yeniden puanlama sonraki koşuya kaldı` : "") +
       `, ` +
       `$${toplam.maliyetUsd.toFixed(4)}` +
       (toplam.hatalar.length ? `, ${toplam.hatalar.length} hata` : "")
   );
   for (const h of toplam.hatalar.slice(0, 5)) log(`  ! ${h}`);
+  await tavanUyarisi().catch((h) => log(`tavan uyarısı gönderilemedi: ${(h as Error).message}`));
 }
 
 async function main() {

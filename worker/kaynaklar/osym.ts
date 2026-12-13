@@ -16,11 +16,13 @@
 //
 // Attachments (10.12.2026): general rounds' PDFs are not read here, worker/kpss/yukle.ts
 // parses them into the Tercih Rehberi. An institution's own round gets its kılavuz and
-// nitelik PDFs read (about 40k and 15k characters); its TABLO-1/2/3 files are
+// nitelik PDFs read whole (about 40k and 15k characters); its TABLO-1/2/3 files are
 // 100-250 pages each (up to 995k characters, sorted by province) and are never fetched.
+// That is a known gap, left as it is for now (12.12.2026): one table alone nears the
+// model's whole capacity, so TABLO-2's önlisans rows need a filtering path of their own.
 
 import type { HamIlan } from "../../lib/kariyer";
-import { aciklamaKur, ekleriOku, type Bolum, type EkAdayi, type EkKaydi } from "./ekler";
+import { EK_TAVANI, aciklamaKur, ekleriOku, type Bolum, type EkAdayi, type EkKaydi } from "./ekler";
 import { getir, metneCevir, nazikBekle, varliklariCoz } from "./http";
 
 const SITE = "https://www.osym.gov.tr";
@@ -129,10 +131,14 @@ interface Detay {
 function detayOku(html: string): Detay {
   const bas = html.indexOf('class="row content"');
   if (bas < 0) return { metin: "", belgeler: [] };
-  // The side menu column follows the text column; cut at its opening tag
+  // The side menu column follows the text column; cut at its opening tag. Without the
+  // marker (a layout change) the body runs to the page footer, or the end of the page:
+  // a fixed 60k of HTML could lose a long notice's end, where the PDF links usually are
   const menu = html.indexOf("sinavGrubuYanMenu", bas);
   const son = menu > 0 ? html.lastIndexOf('class="col-sm-3"', menu) : -1;
-  const govde = html.slice(html.indexOf(">", bas) + 1, son > 0 ? html.lastIndexOf("<", son) : bas + 60_000);
+  const altbilgi = html.slice(bas).search(/<footer\b/i);
+  const bitis = son > 0 ? html.lastIndexOf("<", son) : altbilgi > 0 ? bas + altbilgi : html.length;
+  const govde = html.slice(html.indexOf(">", bas) + 1, bitis);
   const metin = varliklar(metneCevir(govde))
     .replace(/\n\s*\n+/g, "\n")
     .trim();
@@ -189,9 +195,10 @@ async function kurumaOzelEkler(
       if (Buffer.from(bayt.slice(0, 5)).toString("latin1") !== "%PDF-") throw new Error("PDF yerine başka bir yanıt geldi");
       return bayt;
     },
-    // The guide holds the round's rules (which KPSS year, P93 for önlisans, dates)
+    // The guide holds the round's rules (which KPSS year, P93 for önlisans, dates): read
+    // early and whole (about 40k characters; was cut at 10k, then 30k). The class cap is
+    // the safety ceiling
     oncelik: { kilavuz: 30 },
-    tavan: { kilavuz: 10_000 },
   });
   return { ...sonuc, tablolar };
 }
@@ -239,12 +246,62 @@ export async function osymIlani(d: OsymDuyurusu, html: string, log: (m: string) 
     sirket: "ÖSYM",
     // Nationwide placement; empty means "unknown", so the city filter does not drop it
     sehir: undefined,
-    aciklama: aciklamaKur([{ metin: satirlar.join("\n"), oncelik: 10, tavan: 12_000 }, ...ekler.bolumler], ekler.ozetSatiri),
+    aciklama: aciklamaKur([{ metin: satirlar.join("\n"), oncelik: 10, tavan: EK_TAVANI.ilan }, ...ekler.bolumler], ekler.ozetSatiri),
     url,
     yayinTarihi: d.tarih?.toISOString(),
     sonBasvuru: son?.toISOString(),
-    ham: { tur: turEslesme?.slice(1, 3).join("/"), detay: Boolean(metin), ekler: ekler.kayit, ekSurumu: 2 },
+    ham: { tur: turEslesme?.slice(1, 3).join("/"), detay: Boolean(metin), ekler: ekler.kayit, ekSurumu: 4 },
   };
+}
+
+/** "KPSS-2026/2 … Tercih Kılavuzu" -> "2026/2", the key osymIlani stores as ham.tur */
+const turAnahtari = (baslik: string) => baslik.toLocaleLowerCase("tr").match(YERLESTIRME_TURU)?.slice(1, 3).join("/");
+/** The round's own preference notice ("… Adaylardan Tercih Alınması") states the window */
+const tercihAlinmasiMi = (baslik: string) => /tercih\s+al[ıi]n/.test(baslik.toLocaleLowerCase("tr"));
+const hamTuru = (i: HamIlan) => (i.ham as { tur?: string } | undefined)?.tur;
+
+/**
+ * A round's "Tercih Kılavuzu ve Tablolar" record often states no window of its own; it
+ * gets the deadline of its sibling "Tercih Alınması" record of the same round (ham.tur).
+ * The sibling may be new in this run, or stored by an earlier one: then its page is read
+ * once more (one request) for the date. Without a sibling date the record stays without one.
+ */
+async function kardesTarihiVer(
+  ilanlar: HamIlan[],
+  uygun: OsymDuyurusu[],
+  bilinenKimlikler: Set<string>,
+  log: (m: string) => void
+): Promise<void> {
+  const okunan = new Map<string, string | null>();
+  for (const i of ilanlar) {
+    const tur = hamTuru(i);
+    if (i.sonBasvuru || !tur) continue;
+    const kardesler = ilanlar.filter((k) => k !== i && hamTuru(k) === tur && k.sonBasvuru);
+    const kardes = kardesler.find((k) => tercihAlinmasiMi(k.baslik)) ?? kardesler[0];
+    let tarih = kardes?.sonBasvuru ?? null;
+    let kaynak = kardes?.kaynakId;
+    if (!tarih) {
+      const eski = uygun.find((d) => d.slug !== i.kaynakId && bilinenKimlikler.has(d.slug) && turAnahtari(d.baslik) === tur && tercihAlinmasiMi(d.baslik));
+      if (eski) {
+        if (!okunan.has(eski.slug)) {
+          try {
+            await nazikBekle();
+            const html = await (await getir(`${SITE}/${eski.slug}`)).text();
+            okunan.set(eski.slug, sonTercihGunu(detayOku(html).metin)?.toISOString() ?? null);
+          } catch (e) {
+            log(`ÖSYM: kardeş duyuru okunamadı (${eski.baslik.slice(0, 60)}): ${(e as Error).message}`);
+            okunan.set(eski.slug, null);
+          }
+        }
+        tarih = okunan.get(eski.slug) ?? null;
+        kaynak = eski.slug;
+      }
+    }
+    if (!tarih) continue;
+    i.sonBasvuru = tarih;
+    i.ham = { ...(i.ham as Record<string, unknown>), sonBasvuruKaynagi: `kardes:${kaynak}` };
+    log(`ÖSYM: ${i.baslik.slice(0, 60)} — son tercih günü kardeş duyurudan alındı (${tarih.slice(0, 10)})`);
+  }
 }
 
 /** A general round's results announcement: its page links the "en küçük ve en büyük puanlar" PDFs */
@@ -297,6 +354,7 @@ export async function osymTara(
     }
     ilanlar.push(await osymIlani(d, html, log));
   }
+  await kardesTarihiVer(ilanlar, uygun, bilinenKimlikler, log);
   log(`ÖSYM: ${liste.length} duyuru, ${uygun.length} KPSS tercih duyurusu (son ${gunSiniri} gün), ${ilanlar.length} yeni${atlanan ? `, ${atlanan} okunamadı` : ""}`);
   // Results announcements are not stored as ads: worker/kpss/yukle.ts reads their score
   // PDF into Tercih Rehberi (kpssSonuclariniIsle), and checks itself what is already loaded

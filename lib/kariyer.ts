@@ -21,7 +21,99 @@ export interface KariyerProfili {
   guclu: string[];
   /** Kaynaklarda arama yapmak için kısa terimler (İŞKUR arama kutusuna gidecek) */
   aramaTerimleri: string[];
+  /** Facts she types in herself (birth date, height, licence, certificates…); never produced by the model */
+  kisisel?: KisiselBilgiler;
 }
+
+/** "var" / "yok"; empty = she has not said, so the ad's condition stays something to check */
+export type VarYok = "var" | "yok" | "";
+
+export interface KpssPuani {
+  yil: number;
+  /** "P93", "P94", "P3" … */
+  tur: string;
+  puan: number;
+}
+
+/**
+ * Personal facts public ads ask for (12.12.2026 research: boy-kilo was 39% of the
+ * "kontrol et" items, then certificates, typing speed and P94). Every field is optional:
+ * an empty field means unknown, never "no". Stored inside kariyer_profil.profil, so no
+ * schema change; profile regeneration keeps it (it is not the model's output).
+ */
+export interface KisiselBilgiler {
+  /** YYYY-AA-GG */
+  dogumTarihi: string;
+  boyCm: number | null;
+  kiloKg: number | null;
+  /** Licence classes she already holds ("B") */
+  ehliyetSiniflari: string[];
+  /** Class she is preparing for */
+  ehliyetHazirlik: string;
+  /** When she expects to get it, YYYY-AA */
+  ehliyetTahmini: string;
+  /** Scores besides the Tercih Rehberi P93 (P94, older years) */
+  kpssPuanlari: KpssPuani[];
+  /** She has no KPSS score other than the ones listed */
+  baskaKpssYok: boolean;
+  liseTuru: string;
+  liseAlani: string;
+  sertifikalar: {
+    bilgisayar: VarYok;
+    transkriptBilgisayar: VarYok;
+    daktilo: VarYok;
+    ozelGuvenlik: VarYok;
+    ilkYardim: VarYok;
+  };
+  digerSertifikalar: string[];
+  /** Words typed in 3 minutes */
+  klavyeKelime: number | null;
+  klavyeDuzen: "F" | "Q" | "";
+  kamuDurumu: "" | "yok" | "4B" | "4C" | "kadrolu" | "isci";
+  son1YildaFesih: VarYok;
+  ikametIl: string;
+  ikametIlce: string;
+  /** Since when, YYYY-AA */
+  ikametBaslangic: string;
+  /** YYYY-AA */
+  mezuniyetTarihi: string;
+  /** Out of 100 */
+  diplomaNotu: number | null;
+  vardiya: "" | "evet" | "hayir";
+}
+
+export const SERTIFIKA_ETIKETI: Record<keyof KisiselBilgiler["sertifikalar"], string> = {
+  bilgisayar: "Bilgisayar işletmenliği sertifikası (MEB ya da kamu onaylı)",
+  transkriptBilgisayar: "Transkriptte bilgisayar dersi",
+  daktilo: "Daktilo ya da klavye sertifikası",
+  ozelGuvenlik: "Özel güvenlik kimlik kartı",
+  ilkYardim: "İlk yardım sertifikası",
+};
+
+export const BOS_KISISEL: KisiselBilgiler = {
+  dogumTarihi: "",
+  boyCm: null,
+  kiloKg: null,
+  ehliyetSiniflari: [],
+  ehliyetHazirlik: "",
+  ehliyetTahmini: "",
+  kpssPuanlari: [],
+  baskaKpssYok: false,
+  liseTuru: "",
+  liseAlani: "",
+  sertifikalar: { bilgisayar: "", transkriptBilgisayar: "", daktilo: "", ozelGuvenlik: "", ilkYardim: "" },
+  digerSertifikalar: [],
+  klavyeKelime: null,
+  klavyeDuzen: "",
+  kamuDurumu: "",
+  son1YildaFesih: "",
+  ikametIl: "",
+  ikametIlce: "",
+  ikametBaslangic: "",
+  mezuniyetTarihi: "",
+  diplomaNotu: null,
+  vardiya: "",
+};
 
 /**
  * Bölüm ablama açık mı? Vercel'de NEXT_PUBLIC_KARIYER_ACIK=false iken ana
@@ -575,14 +667,68 @@ const YALNIZ_LISANS =
  * scored 40+, highest dropped score 15 (already rejected by the model for the
  * same reason).
  */
-export function egitimEngeli(ilan: Pick<HamIlan, "baslik" | "aciklama">): string | null {
+export function egitimEngeli(ilan: Pick<HamIlan, "baslik" | "aciklama"> & Partial<Pick<HamIlan, "kaynak" | "ham">>): string | null {
   // Whitespace collapsed: PDF text breaks lines mid-phrase ("Lisans düzeyinde\neğitim veren"
   // slipped past the patterns, 09.12.2026)
   const metin = `${ilan.baslik}\n${ilan.aciklama ?? ""}`.toLocaleLowerCase("tr").replace(/\s+/g, " ");
   if (!YALNIZ_LISANS.test(metin) || ONLISANS_KABUL.test(metin)) return null;
-  // A shortened text (worker/kaynaklar/ekler.ts kes) may have lost its önlisans posts; the model decides
-  if (/karakter kısaltıldı\]/.test(metin)) return null;
+  // A text known to be partial may have lost exactly the önlisans post; the model decides
+  if (metinEksikMi(ilan)) return null;
   return "ilan yalnızca lisans (dört yıllık) mezunu istiyor, önlisans geçmiyor";
+}
+
+/**
+ * Lengths at which older collectors cut a text without saying so: ilan.gov.tr's page
+ * text (24,000), the model-window copy (12,000), the old store cap (30,000). Measured
+ * 12.12.2026: 10 open ilan.gov.tr ads ended at exactly 12,000 characters, no marker.
+ */
+const ESKI_KESIM_BOYLARI = new Set([12_000, 24_000, 30_000]);
+/**
+ * Notes the collectors leave when part of an ad was not read (worker/kaynaklar/ekler.ts
+ * ekOzeti and kes, kamuilan.ts, iskurkamu.ts, kariyerkapisi.ts, adalet.ts, osym.ts).
+ * Folded to lower case like egitimEngeli's text.
+ */
+// Whole word: ad prose says "okunamadığı takdirde", which is no gap
+const EKSIK_NOTU = /(?:kısaltıldı|okunamadı|okunmadı)(?![a-zçğıöşü])/;
+/**
+ * Skips that never hold the posts' education rules: forms and the candidate/result
+ * lists (personal data, never downloaded). Removed before EKSIK_NOTU is tried, or
+ * nearly every ad with a "Başvuru Formu" would count as partial. Since 12.12.2026 forms
+ * are read; one that still was not ("(form, okunmadı: sınır)", "(form, okunmadı: HTTP
+ * 404)") is no gap, as before. A regulation that was not read stays a gap: an
+ * "… Esaslar" file can carry the conditions.
+ */
+const KASITLI_ATLAMA = /\((?:form|liste), okunmadı(?::[^)]*)?\)|sonuç\/aday listesi okunmadı/g;
+/** Attachment states (worker/kaynaklar/ekler.ts EkKaydi.durum) that leave nothing out */
+const TAM_OKUNAN_EK = new Set(["okundu", "gorselOkundu"]);
+/** Sources whose collector stores ham.ekSurumu once it reads attachments */
+const EK_OKUYAN_KAYNAKLAR = new Set<string>(["ilangov", "adalet", "yerelyonetim", "kariyerkapisi", "kamuilan", "iskurkamu", "osym"]);
+
+/**
+ * True when the stored ad text is known not to be the whole announcement: a cut marker,
+ * an unread/unreadable note, a length an old collector cut at, or an attachment that
+ * ham records as not (fully) read. Mechanical eliminations must not trust such a text:
+ * the missing part may be the one post she can apply to (Tarım ve Orman, 12.12.2026:
+ * the Büro Personeli row was past a 10,000-character cut).
+ */
+export function metinEksikMi(ilan: Pick<HamIlan, "aciklama"> & Partial<Pick<HamIlan, "kaynak" | "ham">>): boolean {
+  const metin = ilan.aciklama ?? "";
+  if (ESKI_KESIM_BOYLARI.has(metin.length) || ESKI_KESIM_BOYLARI.has(metin.trimEnd().length)) return true;
+  if (EKSIK_NOTU.test(metin.toLocaleLowerCase("tr").replace(/\s+/g, " ").replace(KASITLI_ATLAMA, " "))) return true;
+  if (!ilan.ham || typeof ilan.ham !== "object") return false;
+  const h = ilan.ham as { ekler?: unknown; okunmayanEkSayisi?: unknown; ekSurumu?: unknown };
+  // Kariyer Kapısı follow-ups list their files without reading them
+  if (Number(h.okunmayanEkSayisi) > 0) return true;
+  // Stored before the attachment reader existed: the files were never opened
+  if (ilan.kaynak && EK_OKUYAN_KAYNAKLAR.has(ilan.kaynak) && h.ekSurumu === undefined) return true;
+  if (!Array.isArray(h.ekler)) return false;
+  return h.ekler.some((e) => {
+    const k = (e ?? {}) as { durum?: unknown; sinif?: unknown };
+    if (typeof k.durum !== "string" || TAM_OKUNAN_EK.has(k.durum)) return false;
+    // Candidate lists are skipped on purpose; forms hold no education rules, so a form
+    // that could not be read is no gap either (forms are read since 12.12.2026)
+    return !(k.sinif === "form" || k.sinif === "kisisel");
+  });
 }
 
 // Title-only checks for announcements that are not an opening she can apply to. Measured
@@ -608,8 +754,18 @@ const AKADEMIK_DOLGU =
   /\b(ve|ile|alim|alimi|alimina|ilan|ilani|ilanlari|duyuru|duyurusu|kadro|kadrolari|kadrosu|kadrolarina|icin|universitesi|universitesinden|rektorlugu|rektorlugunden|sayili|yili|yeni|ek|norm|alacak|alinacak|\d+)\b/g;
 
 /** Why the announcement is not an opening for her, from its title alone; null = read it */
-export function duyuruEngeli(ilan: Pick<HamIlan, "kaynak" | "baslik">, profil?: Pick<FiltreProfili, "onlisans">): string | null {
+export function duyuruEngeli(
+  ilan: Pick<HamIlan, "kaynak" | "baslik"> & Partial<Pick<HamIlan, "ham">>,
+  profil?: Pick<FiltreProfili, "onlisans">
+): string | null {
   if (ilan.kaynak === "osym") return null;
+  // The collector already knows it is a follow-up (worker/kaynaklar/adalet.ts duyuruTuru, checked
+  // against all 350 cte titles): its title usually names the intake too ("… Alımı Sınav
+  // Sonuçları"), which the fail-open title check below lets through, and the ad then
+  // waited for a model call and looked open for good
+  if ((ilan.ham as { tur?: unknown } | null | undefined)?.tur === "takip") {
+    return "başvuru ilanı değil, önceki bir alımın takip duyurusu (sınav, sonuç, belge)";
+  }
   const b = sadelestir(ilan.baslik.replace(/[âÂ]/g, "a").replace(/[îÎ]/g, "i").replace(/[ûÛ]/g, "u"));
   if (GOREVDE_YUKSELME.test(b)) return "görevde yükselme ilanı, yalnızca kurumun kendi personeline açık";
   if (TAKIP_DUYURUSU.test(b) && (!ALIM_ILANI.test(b) || KESIN_TAKIP.test(b))) {
@@ -703,7 +859,80 @@ export function profilDogrula(ham: unknown): KariyerProfili {
     istemez: dizi(o.istemez),
     guclu: dizi(o.guclu),
     aramaTerimleri: dizi(o.aramaTerimleri).slice(0, 12),
+    ...(o.kisisel !== undefined ? { kisisel: kisiselDogrula(o.kisisel) } : {}),
   };
+}
+
+/** Cleans what the form (or an old row) sent; anything out of range becomes "unknown" */
+export function kisiselDogrula(ham: unknown): KisiselBilgiler {
+  const o = (ham && typeof ham === "object" ? ham : {}) as Record<string, unknown>;
+  const yazi = (v: unknown, enFazla = 60) => (typeof v === "string" ? v.trim().slice(0, enFazla) : "");
+  const sayi = (v: unknown, alt: number, ust: number) => {
+    const n = typeof v === "number" ? v : typeof v === "string" && v.trim() ? Number(v.replace(",", ".")) : NaN;
+    return Number.isFinite(n) && n >= alt && n <= ust ? Math.round(n * 100) / 100 : null;
+  };
+  const tarih = (v: unknown, gunlu: boolean) => {
+    const s = yazi(v, 10);
+    return (gunlu ? /^\d{4}-\d{2}-\d{2}$/ : /^\d{4}-\d{2}$/).test(s) ? s : "";
+  };
+  const varYok = (v: unknown): VarYok => (v === "var" || v === "yok" ? v : "");
+  const secim = <T extends string>(v: unknown, izinli: readonly T[]): T | "" => (izinli.includes(v as T) ? (v as T) : "");
+  const s = (o.sertifikalar && typeof o.sertifikalar === "object" ? o.sertifikalar : {}) as Record<string, unknown>;
+  const liste = (v: unknown, n: number) =>
+    Array.isArray(v) ? [...new Set(v.map((x) => yazi(x, 40)).filter(Boolean))].slice(0, n) : [];
+  const puanlar = Array.isArray(o.kpssPuanlari)
+    ? o.kpssPuanlari
+        .map((p) => {
+          const x = (p && typeof p === "object" ? p : {}) as Record<string, unknown>;
+          const tur = yazi(x.tur, 8).toLocaleUpperCase("tr-TR").replace(/\s+/g, "");
+          const yil = sayi(x.yil, 2000, 2100);
+          const puan = sayi(x.puan, 0, 120);
+          return tur && yil !== null && puan !== null ? { yil, tur, puan } : null;
+        })
+        .filter((p): p is KpssPuani => p !== null)
+        .slice(0, 8)
+    : [];
+  return {
+    dogumTarihi: tarih(o.dogumTarihi, true),
+    boyCm: sayi(o.boyCm, 120, 220),
+    kiloKg: sayi(o.kiloKg, 30, 200),
+    ehliyetSiniflari: liste(o.ehliyetSiniflari, 8).map((x) => x.toLocaleUpperCase("tr-TR")),
+    ehliyetHazirlik: yazi(o.ehliyetHazirlik, 6).toLocaleUpperCase("tr-TR"),
+    ehliyetTahmini: tarih(o.ehliyetTahmini, false),
+    kpssPuanlari: puanlar,
+    baskaKpssYok: o.baskaKpssYok === true,
+    liseTuru: yazi(o.liseTuru),
+    liseAlani: yazi(o.liseAlani),
+    sertifikalar: {
+      bilgisayar: varYok(s.bilgisayar),
+      transkriptBilgisayar: varYok(s.transkriptBilgisayar),
+      daktilo: varYok(s.daktilo),
+      ozelGuvenlik: varYok(s.ozelGuvenlik),
+      ilkYardim: varYok(s.ilkYardim),
+    },
+    digerSertifikalar: liste(o.digerSertifikalar, 10),
+    klavyeKelime: sayi(o.klavyeKelime, 1, 400),
+    klavyeDuzen: secim(o.klavyeDuzen, ["F", "Q"] as const),
+    kamuDurumu: secim(o.kamuDurumu, ["yok", "4B", "4C", "kadrolu", "isci"] as const),
+    son1YildaFesih: varYok(o.son1YildaFesih),
+    ikametIl: yazi(o.ikametIl, 40),
+    ikametIlce: yazi(o.ikametIlce, 40),
+    ikametBaslangic: tarih(o.ikametBaslangic, false),
+    mezuniyetTarihi: tarih(o.mezuniyetTarihi, false),
+    diplomaNotu: sayi(o.diplomaNotu, 0, 100),
+    vardiya: secim(o.vardiya, ["evet", "hayir"] as const),
+  };
+}
+
+/** Age in full years on a date (YYYY-AA-GG strings); null when the birth date is unknown */
+export function yasHesapla(dogumTarihi: string, gun: Date = new Date()): number | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dogumTarihi);
+  if (!m) return null;
+  const [y, a, g] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const bugun = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Istanbul" }).format(gun).split("-").map(Number);
+  let yas = bugun[0] - y;
+  if (bugun[1] < a || (bugun[1] === a && bugun[2] < g)) yas--;
+  return yas >= 0 && yas < 120 ? yas : null;
 }
 
 /** Modelden gelen öneri listesini güvenli hâle getirir */

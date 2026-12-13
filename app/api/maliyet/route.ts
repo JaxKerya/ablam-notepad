@@ -77,8 +77,10 @@ async function kariyerHarcamalari(db: ReturnType<typeof createServerSupabaseClie
       .range(sayfa * SAYFA, sayfa * SAYFA + SAYFA - 1);
     if (error) throw new Error(error.message);
     for (const r of data ?? []) {
-      const o = (r.olcum ?? {}) as { maliyetUsd?: number; oncekiMaliyetUsd?: number; kapi?: boolean };
-      const tutar = (Number(o.maliyetUsd) || 0) + (Number(o.oncekiMaliyetUsd) || 0);
+      const o = (r.olcum ?? {}) as { maliyetUsd?: number; oncekiMaliyetUsd?: number; gecmisMaliyetUsd?: number; kapi?: boolean };
+      // gecmisMaliyetUsd: a copy re-scored together with another ad keeps its own earlier
+      // cost there (worker/degerlendir.ts gecmiseYaz); the call itself sits on that other ad
+      const tutar = (Number(o.maliyetUsd) || 0) + (Number(o.oncekiMaliyetUsd) || 0) + (Number(o.gecmisMaliyetUsd) || 0);
       if (!tutar || !r.degerlendirildi) continue;
       const gun = (r.degerlendirildi as string).slice(0, 10);
       const kalem = o.kapi ? "oneleme" : "puanlama";

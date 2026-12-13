@@ -18,27 +18,49 @@
 // bir daha görülmüyor. Tam parmak izi tekilleştirmesi (lib/kariyer.ts) duruyor.
 // Since 09.12.2026 copies of one announcement are recognised at READ time instead
 // (lib/kariyer.ts duyuruGruplari): one card on the site, one e-mail; every copy is
-// still stored and scored here, nothing is hidden at write time.
+// still stored, nothing is hidden at write time. Since 12.12.2026 they are also SCORED
+// together (kopyalariBul): the copies' texts go to the model in one message and the one
+// result is written to every copy, so no copy is judged on the part its own site carried.
 
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { chatJsonOlculu } from "../lib/ai";
+import { anthropicAcikMi, anthropicSemaliJson, AnthropicYoluHatasi } from "../lib/ai-anthropic";
 import {
+  CIKARIM_MODELI,
+  CIKARIM_SEMASI,
+  CIKARIM_SISTEMI,
+  CIKARIM_SURUMU,
+  cikarimMetni,
+  cikarimMi,
+  cikarimOzeti,
+  kodDenetimi,
+  type IlanCikarimi,
+  type KesinBilgiler,
+} from "../lib/kariyer-cikarim";
+import {
+  ayniKurumGunu,
+  duyuruEngeli,
+  duyuruGruplari,
   ekDogrula,
   ILAN_GUVENILIRLIGI,
+  ISKUR_KAMU_ISARETI,
   ISKUR_KAMU_KOSULU,
+  kamuIlaniMi,
   kararVer,
+  onlisansProfiliMi,
   OZEL_KAYNAK_LISTESI,
   parmakIzi,
   profilBosMu,
   riskDogrula,
   riskliPuan,
   sertFiltre,
+  yasHesapla,
   type FiltreProfili,
   type HamIlan,
   type KariyerProfili,
   type Kaynak,
 } from "../lib/kariyer";
-import { degerlendirmePrompt, ilanMetni, onElemeMetni, onElemePrompt, PROMPT_V2, type SabitBilgiler } from "../lib/kariyer-prompts";
+import { degerlendirmePrompt, grupMetni, ilanMetni, onElemeMetni, onElemePrompt, PROMPT_V2, type SabitBilgiler } from "../lib/kariyer-prompts";
 import { donemSirasi, durumDogrula } from "../lib/kpss-tercih";
 
 export interface DegerlendirmeOzeti {
@@ -48,6 +70,8 @@ export interface DegerlendirmeOzeti {
   kapiElenen: number;
   /** Günlük tavan yüzünden puanlanmadan bekleyen */
   tavanBekleyen: number;
+  /** Re-scores left for next run: the run's extraction share is used up or the route is down */
+  cikarimBekleyen: number;
   degerlendirilen: number;
   bildir: number;
   ozet: number;
@@ -56,11 +80,16 @@ export interface DegerlendirmeOzeti {
 }
 
 export const bosOzet = (): DegerlendirmeOzeti => ({
-  yeni: 0, filtreElenen: 0, kapiElenen: 0, tavanBekleyen: 0, degerlendirilen: 0, bildir: 0, ozet: 0, maliyetUsd: 0, hatalar: [],
+  yeni: 0, filtreElenen: 0, kapiElenen: 0, tavanBekleyen: 0, cikarimBekleyen: 0, degerlendirilen: 0, bildir: 0, ozet: 0, maliyetUsd: 0, hatalar: [],
 });
 
-/** Sources that list public-sector hiring only; see the gate note in puanlaVeKaydet */
-const KAPISIZ_KAYNAKLAR = new Set<string>(["ilangov", "kamuilan", "yerelyonetim", "kariyerkapisi", "iskurkamu", "adalet", "osym"]);
+/**
+ * Sources that list public-sector hiring only; see the gate note in puanlaVeKaydet.
+ * "iskur" counts for its Kamu-filter ads only (kamuIlaniMi): since 08.12.2026 nothing
+ * else is collected there, and the title gate had dropped 65 of 67 open ones although
+ * their text was downloaded (12.12.2026).
+ */
+const KAPISIZ_KAYNAKLAR = new Set<string>(["ilangov", "kamuilan", "yerelyonetim", "kariyerkapisi", "iskurkamu", "adalet", "osym", "iskur"]);
 /** Below this many characters the ad text is a stub (title echo, search snippet, "metni okunamadı" note) */
 const KISA_ACIKLAMA = 300;
 const ACIKLAMASIZ_TAVAN = 70;
@@ -93,33 +122,79 @@ async function bugunkuHarcama(db: SupabaseClient): Promise<number> {
 async function yenidenPuanlanacaklar(db: SupabaseClient, sinir: number) {
   const { data } = await db
     .from("kariyer_eslesmeler")
-    .select("ilan_id, olcum, karar, bildirildi, kariyer_ilanlar!inner(id, kaynak, kaynak_id, baslik, sirket, sehir, aciklama, url, son_basvuru)")
+    .select("ilan_id, olcum, karar, bildirildi, geri_bildirim, basvuru_durumu, degerlendirildi, kariyer_ilanlar!inner(id, kaynak, kaynak_id, baslik, sirket, sehir, aciklama, url, son_basvuru, ham)")
     // Public-sector ads only: a flagged private-board ad is not worth a model call
     .not("kariyer_ilanlar.kaynak", "in", OZEL_KAYNAK_LISTESI)
     .or(ISKUR_KAMU_KOSULU, { referencedTable: "kariyer_ilanlar" })
     .eq("olcum->>yeniden", "true")
     .limit(sinir);
+  return yenidenSatirlari(data);
+}
+
+/**
+ * Ads of a gate-free source still holding an old "Ön eleme" row: they were dropped on
+ * their title before the source joined KAPISIZ_KAYNAKLAR (İŞKUR Kamu, 12.12.2026). They
+ * are scored like a re-score; the row's new gerekce takes them out of this query, so it
+ * drains by itself and is empty once every such ad was read. Ads past their deadline stay.
+ * Only "iskur": the other gate-free sources joined long ago, and adalet / most ilan.gov.tr
+ * ads carry no deadline, so their old gate rows would bring back closed ads. The deadline
+ * is filtered in the query, not after .limit(): expired rows never leave this set and
+ * would otherwise fill the limit for good.
+ */
+async function kapidaKalanlar(db: SupabaseClient, sinir: number) {
+  const bugun = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Istanbul" }).format(new Date());
+  const { data } = await db
+    .from("kariyer_eslesmeler")
+    .select("ilan_id, olcum, karar, bildirildi, geri_bildirim, basvuru_durumu, degerlendirildi, kariyer_ilanlar!inner(id, kaynak, kaynak_id, baslik, sirket, sehir, aciklama, url, son_basvuru, ham)")
+    .like("gerekce", "Ön eleme:%")
+    .eq("kariyer_ilanlar.kaynak", "iskur")
+    .like("kariyer_ilanlar.aciklama", `${ISKUR_KAMU_ISARETI}%`)
+    .is("kariyer_ilanlar.kaldirildi", null)
+    .or(`son_basvuru.is.null,son_basvuru.gte.${bugun}`, { referencedTable: "kariyer_ilanlar" })
+    .limit(sinir);
+  return yenidenSatirlari(data);
+}
+
+/** kariyer_eslesmeler rows with their ad embedded -> what puanlaVeKaydet needs for a re-score */
+function yenidenSatirlari(
+  data: { olcum: unknown; karar: unknown; bildirildi: unknown; geri_bildirim?: unknown; basvuru_durumu?: unknown; degerlendirildi?: unknown; kariyer_ilanlar: unknown }[] | null
+) {
   return (data ?? []).flatMap((r) => {
     const i = (Array.isArray(r.kariyer_ilanlar) ? r.kariyer_ilanlar[0] : r.kariyer_ilanlar) as {
       id: string; kaynak: string; kaynak_id: string | null; baslik: string; sirket: string | null;
-      sehir: string | null; aciklama: string | null; url: string | null; son_basvuru: string | null;
+      sehir: string | null; aciklama: string | null; url: string | null; son_basvuru: string | null; ham: unknown;
     } | null;
     if (!i) return [];
-    const o = (r.olcum ?? {}) as { maliyetUsd?: number; oncekiMaliyetUsd?: number };
-    return [
-      {
-        ilan: i,
-        oncekiMaliyetUsd: (Number(o.maliyetUsd) || 0) + (Number(o.oncekiMaliyetUsd) || 0),
-        onceki: { karar: r.karar as string, bildirildi: r.bildirildi as string | null } as OncekiSonuc,
-      },
-    ];
+    const onceki = oncekiSonuc(r);
+    return [{ ilan: i, oncekiMaliyetUsd: maliyetToplami(onceki.olcum), onceki }];
   });
 }
 
-/** The verdict a re-scored row had before; see `yukseldi` in puanlaVeKaydet */
+/** The verdict a re-scored row had before; see damgaKarari */
 interface OncekiSonuc {
   karar: string;
   bildirildi: string | null;
+  /** The row's olcum: yukseldiDamga, gucluGitti and gecmisMaliyetUsd live on in it */
+  olcum: Record<string, unknown> | null;
+  geriBildirim: string | null;
+  /** She marked it applied (basvuru_durumu) */
+  basvurdu: boolean;
+  /** When the row was scored last; a copy's earlier cost counts in today's cap only if today */
+  degerlendirildi: string | null;
+}
+
+/** A kariyer_eslesmeler row (karar, bildirildi, olcum, geri_bildirim, basvuru_durumu) -> OncekiSonuc */
+function oncekiSonuc(e: {
+  karar?: unknown; bildirildi?: unknown; olcum?: unknown; geri_bildirim?: unknown; basvuru_durumu?: unknown; degerlendirildi?: unknown;
+}): OncekiSonuc {
+  return {
+    karar: typeof e.karar === "string" ? e.karar : "",
+    bildirildi: typeof e.bildirildi === "string" ? e.bildirildi : null,
+    olcum: e.olcum && typeof e.olcum === "object" ? (e.olcum as Record<string, unknown>) : null,
+    geriBildirim: typeof e.geri_bildirim === "string" ? e.geri_bildirim : null,
+    basvurdu: !!e.basvuru_durumu,
+    degerlendirildi: typeof e.degerlendirildi === "string" ? e.degerlendirildi : null,
+  };
 }
 
 interface ModelCevabi {
@@ -129,6 +204,8 @@ interface ModelCevabi {
   uyusmayan?: unknown;
   /** Modelin ilan metninden okuduğu son başvuru tarihi, YYYY-AA-GG; yoksa null */
   sonBasvuru?: unknown;
+  /** Copies sent together turned out to be different calls (prompt rule "AYNI DUYURU") */
+  farkliDuyuru?: unknown;
   /** İlan güvenilirliği: kritik | orta | null ve kısa etiketler (bkz. lib/kariyer.ts RISK_TAVANI) */
   risk?: unknown;
   uyarilar?: unknown;
@@ -215,11 +292,239 @@ export async function sabitBilgileriOku(db: SupabaseClient): Promise<SabitBilgil
 /** Sistem prompt'u bir koşuda bir kez kuruluyor; her ilan için yeniden değil. */
 export async function degerlendiriciKur(db: SupabaseClient, profil: KariyerProfili, filtre?: FiltreProfili) {
   const sabit = PROMPT_V2 ? await sabitBilgileriOku(db).catch(() => null) : null;
-  // Age is only in her own words ("26 yaşında"), so it is read from the profile summary
-  const yas = Number(/(\d{2})\s*yaşında/i.exec(profil.ozet)?.[1]);
+  // Birth date from the profile form first; otherwise her own words in the summary ("26 yaşında")
+  const yas = (profil.kisisel?.dogumTarihi && yasHesapla(profil.kisisel.dogumTarihi)) || Number(/(\d{2})\s*yaşında/i.exec(profil.ozet)?.[1]);
   if (sabit && yas >= 15 && yas <= 70) sabit.yas = yas;
+  if (sabit && profil.kisisel) sabit.kisisel = profil.kisisel;
+  // The facts the extraction's post-by-post code check compares (kodDenetimi); a run that
+  // found the extraction table missing tries it again next run (db/kariyer-cikarim.sql)
+  kesinBilgiler = {
+    onlisans: filtre?.onlisans ?? onlisansProfiliMi(profil),
+    ...(sabit?.cinsiyet ? { cinsiyet: sabit.cinsiyet } : {}),
+    ...(typeof sabit?.p93 === "number" ? { p93: sabit.p93 } : {}),
+    ...(profil.kisisel ? { kisisel: profil.kisisel } : {}),
+  };
+  cikarimTablosuYok = false;
   return degerlendirmePrompt(profil, await olumsuzOrnekler(db), filtre, sabit);
 }
+
+/** Profile facts for kodDenetimi, set by degerlendiriciKur at the start of each scoring pass */
+let kesinBilgiler: KesinBilgiler = { onlisans: false };
+
+/**
+ * Extractions this process made, by text hash. The worker runs as one long process
+ * (--dongu), so this keeps a paid extraction whose scoring failed from being paid again
+ * every hour (above all while the table is missing), and keeps its cost waiting
+ * (odenmemisUsd) until a row that records it is written (cikarimOdendi).
+ */
+const cikarimBellegi = new Map<string, { veri: IlanCikarimi | null; odenmemisUsd: number; zaman: number; model: string }>();
+/** A failed extraction is tried again after this long (a timeout may pass, a refusal stays) */
+const CIKARIM_YENIDEN_MS = 24 * 3600_000;
+/**
+ * Fresh extractions for RE-scores per worker run: a mass re-score (profile edit, a new
+ * prompt) would otherwise run for hours before any source is scanned or any mail sent.
+ * The rest keep their "yeniden" flag and go on next run. New ads are never held back.
+ */
+const CIKARIM_YENIDEN_SINIRI = Number(process.env.CIKARIM_YENIDEN_SINIRI) || 25;
+let cikarimYenidenSayaci = 0;
+/** Called once per worker run (worker/ana.ts tekKosu) */
+export function cikarimSayaciniSifirla() {
+  cikarimYenidenSayaci = 0;
+  ertelenenYeniden = 0;
+  // "Two in a row" means within one run, not one blip tonight and one tomorrow
+  cikarimArdisikHata = 0;
+}
+/**
+ * Route failures (the call never ran: 5xx, network, key or credit errors) pause the
+ * extraction instead of shutting it off for the run: two in a row, or one lasting error,
+ * pause it for a while. During a pause new ads are scored on their text (they must not
+ * wait) and re-scores keep their flag for a later run. A failure of the call itself
+ * (billed: a refusal, a cut or malformed answer) pauses nothing.
+ */
+let cikarimArdisikHata = 0;
+let cikarimAraSonu = 0;
+const CIKARIM_ARA_MS = 10 * 60_000;
+const CIKARIM_KALICI_ARA_MS = 30 * 60_000;
+/** Re-scores held back this run because the extraction route was down (their flag stays) */
+let ertelenenYeniden = 0;
+/** Timeouts after 10+ min by text hash: the same text timing out twice is the text, not the route */
+const cikarimUzunHatalar = new Map<string, { n: number; zaman: number }>();
+/**
+ * Statuses the same request gets again (bad request, too large, unprocessable): the text,
+ * not the route. A lasting error (kalici: no credit, a rejected key) is the route and wins
+ */
+const KALICI_DURUM = /^Anthropic (400|413|422)\b/;
+/** The ANTHROPIC_API_KEY-missing line is written once per process */
+let anahtarYokYazildi = false;
+
+/** The extraction's cost is now on a written row: a later reuse of it is free */
+function cikarimOdendi(ozet: string) {
+  const b = cikarimBellegi.get(ozet);
+  if (b) b.odenmemisUsd = 0;
+}
+/** kariyer_cikarimlar is missing (db/kariyer-cikarim.sql not run yet): extract, do not store */
+let cikarimTablosuYok = false;
+
+interface CikarimSonucu {
+  veri: IlanCikarimi | null;
+  /** Also the cost of a failed attempt (a refusal or a cut answer is billed) */
+  maliyetUsd: number;
+  model: string;
+  sn: number;
+  onbellek: boolean;
+  ozet: string;
+  /**
+   * No extraction because the route is down for now (a pause, an outage), not because of
+   * the text: a re-score scored without it keeps its flag and is done again later
+   */
+  gecici?: boolean;
+}
+
+const tabloYokMu = (e: { code?: string; message: string }) =>
+  e.code === "PGRST205" || e.code === "42P01" || /does not exist|schema cache/i.test(e.message);
+
+/**
+ * The announcement's extraction (lib/kariyer-cikarim.ts): the stored one for this exact
+ * text, else one Opus call (stored when the table exists). A failure returns veri null:
+ * the ad is then scored on its text alone, as before.
+ */
+async function cikarimAl(
+  db: SupabaseClient,
+  metin: string,
+  ilanIdler: string[],
+  log: (m: string) => void,
+  /**
+   * A re-score: counts against CIKARIM_YENIDEN_SINIRI. null comes back when the run's share
+   * is used up or the extraction route is down; the caller then leaves the flag for next run
+   */
+  yeniden: boolean
+): Promise<CikarimSonucu | null> {
+  const ozet = cikarimOzeti(metin);
+  const bellek = cikarimBellegi.get(ozet);
+  if (bellek && (bellek.veri || Date.now() - bellek.zaman < CIKARIM_YENIDEN_MS)) {
+    return { veri: bellek.veri, maliyetUsd: bellek.odenmemisUsd, model: bellek.model, sn: 0, onbellek: true, ozet };
+  }
+  if (!cikarimTablosuYok) {
+    const { data, error } = await db.from("kariyer_cikarimlar").select("cikarim, model, ilan_idler").eq("metin_ozeti", ozet).maybeSingle();
+    if (error) {
+      if (tabloYokMu(error)) {
+        cikarimTablosuYok = true;
+        log("çıkarım tablosu yok (db/kariyer-cikarim.sql çalıştırılmadı): çıkarımlar yapılıyor ama saklanmıyor");
+      } else log(`  kayıtlı çıkarım okunamadı: ${error.message}`);
+    } else if (data && cikarimMi(data.cikarim)) {
+      // Same text, maybe one more ad id (an identical copy is sent once): keep the list whole
+      const eski = (data.ilan_idler ?? []) as string[];
+      const eksik = ilanIdler.filter((id) => !eski.includes(id));
+      if (eksik.length) await db.from("kariyer_cikarimlar").update({ ilan_idler: [...eski, ...eksik] }).eq("metin_ozeti", ozet);
+      return { veri: data.cikarim, maliyetUsd: 0, model: String(data.model ?? ""), sn: 0, onbellek: true, ozet };
+    }
+  }
+  if (!anthropicAcikMi()) {
+    if (!anahtarYokYazildi) log("ANTHROPIC_API_KEY yok: çıkarım kapalı, ilanlar yalnız metniyle puanlanıyor");
+    anahtarYokYazildi = true;
+    return { veri: null, maliyetUsd: 0, model: "", sn: 0, onbellek: false, ozet };
+  }
+  if (Date.now() < cikarimAraSonu) {
+    if (yeniden) {
+      ertelenenYeniden++;
+      return null;
+    }
+    return { veri: null, maliyetUsd: 0, model: "", sn: 0, onbellek: false, ozet, gecici: true };
+  }
+  if (yeniden) {
+    if (cikarimYenidenSayaci >= CIKARIM_YENIDEN_SINIRI) return null;
+    cikarimYenidenSayaci++;
+  }
+  const t0 = Date.now();
+  try {
+    const r = await anthropicSemaliJson<IlanCikarimi>({
+      model: CIKARIM_MODELI,
+      sistem: CIKARIM_SISTEMI,
+      kullanici: metin,
+      sema: CIKARIM_SEMASI as unknown as Record<string, unknown>,
+      // The 71k-character trial took 31k output tokens and 244 s; the 406-post DKMP call
+      // ran out at 100k (13.12.2026), so the model maximum
+      maxTokens: 128_000,
+      timeoutMs: 1_800_000,
+      effort: "high",
+    });
+    const sn = Math.round((Date.now() - t0) / 1000);
+    if (!cikarimMi(r.veri)) throw new AnthropicYoluHatasi("çıkarım şemaya uymuyor", false, r.maliyetUsd);
+    if (!cikarimTablosuYok) {
+      const { error } = await db.from("kariyer_cikarimlar").upsert(
+        { metin_ozeti: ozet, ilan_idler: ilanIdler, cikarim: r.veri, surum: CIKARIM_SURUMU, model: r.model, maliyet_usd: r.maliyetUsd, sure_sn: sn },
+        { onConflict: "metin_ozeti" }
+      );
+      if (error) {
+        if (tabloYokMu(error)) cikarimTablosuYok = true;
+        log(`  çıkarım saklanamadı: ${error.message}`);
+      }
+    }
+    log(`  çıkarım: ${r.veri.kadrolar.length} kadro, ${sn} sn, $${r.maliyetUsd.toFixed(3)}`);
+    cikarimArdisikHata = 0;
+    cikarimUzunHatalar.delete(ozet);
+    cikarimBellegi.set(ozet, { veri: r.veri, odenmemisUsd: r.maliyetUsd, zaman: Date.now(), model: r.model });
+    return { veri: r.veri, maliyetUsd: r.maliyetUsd, model: r.model, sn, onbellek: false, ozet };
+  } catch (e) {
+    const maliyetUsd = e instanceof AnthropicYoluHatasi ? e.maliyetUsd : 0;
+    const sn = Math.round((Date.now() - t0) / 1000);
+    const mesaj = (e as Error).message;
+    // Billed = the call ran and its answer was unusable: the same text would fail again,
+    // so the ad goes on with its text and the failure is remembered for a day. The same
+    // holds for a request refused as such (400/413/422) and for a text whose call
+    // timed out after 10+ min twice (the 30-min limit on a huge ad); outages never count
+    const zamanAsimi = maliyetUsd === 0 && sn >= 600 && /timed out|timeout|abort/i.test(mesaj);
+    const kalici = e instanceof AnthropicYoluHatasi && e.kalici;
+    // Two timeouts count together only within a day: two slow nights a week apart do not
+    const onceki = cikarimUzunHatalar.get(ozet);
+    const uzunHata = zamanAsimi ? (onceki && Date.now() - onceki.zaman < CIKARIM_YENIDEN_MS ? onceki.n : 0) + 1 : 0;
+    if (uzunHata) cikarimUzunHatalar.set(ozet, { n: uzunHata, zaman: Date.now() });
+    if (maliyetUsd > 0 || uzunHata >= 2 || (!kalici && KALICI_DURUM.test(mesaj))) {
+      cikarimArdisikHata = 0;
+      log(`  çıkarım yapılamadı, ilan yalnız metniyle puanlanıyor: ${mesaj}`);
+      cikarimBellegi.set(ozet, { veri: null, odenmemisUsd: maliyetUsd, zaman: Date.now(), model: "" });
+      return { veri: null, maliyetUsd, model: "", sn, onbellek: false, ozet };
+    }
+    // Not billed: the route failed (outage, network, key); nothing is remembered for this text
+    cikarimArdisikHata++;
+    if (kalici || cikarimArdisikHata >= 2) {
+      cikarimAraSonu = Date.now() + (kalici ? CIKARIM_KALICI_ARA_MS : CIKARIM_ARA_MS);
+      cikarimArdisikHata = 0;
+      log(`  çıkarım ${kalici ? 30 : 10} dk duraklatıldı: yeni ilanlar metniyle puanlanır, yeniden puanlamalar bekler`);
+    }
+    if (yeniden) {
+      cikarimYenidenSayaci--;
+      ertelenenYeniden++;
+      log(`  çıkarım yapılamadı, yeniden puanlama sonraki koşuya kaldı: ${mesaj}`);
+      return null;
+    }
+    log(`  çıkarım yapılamadı, ilan yalnız metniyle puanlanıyor: ${mesaj}`);
+    return { veri: null, maliyetUsd: 0, model: "", sn, onbellek: false, ozet, gecici: true };
+  }
+}
+
+/** The scorer's message: the extraction and the code check first, the text after them */
+function puanlamaMesaji(ilanMesaji: string, c: IlanCikarimi | null, log: (m: string) => void): string {
+  if (!c) return ilanMesaji;
+  // A malformed extraction must never stop the scoring: then the text goes alone
+  try {
+    return [
+      "YAPILANDIRILMIŞ ÖZET (ilan metninden önceden çıkarıldı; metinle çelişirse metin esastır):",
+      cikarimMetni(c),
+      "",
+      "KOD DENETİMİ (profildeki kesin bilgilerle, kadro kadro; bölüm listesi ve öbür şartlar sende):",
+      ...kodDenetimi(c, kesinBilgiler),
+      "",
+      "=== İLAN METNİ ===",
+      ilanMesaji,
+    ].join(SATIR);
+  } catch (e) {
+    log(`  çıkarım mesaja çevrilemedi, yalnız metin gidiyor: ${(e as Error).message}`);
+    return ilanMesaji;
+  }
+}
+
+const SATIR = String.fromCharCode(10);
 
 /**
  * Ön eleme kapısı: asıl değerlendirmeden önce, yalnızca başlık+şirket+şehirle
@@ -252,6 +557,157 @@ async function kapidanGecerMi(
   }
 }
 
+/** One copy of an announcement to score: the ad, and its earlier cost and verdict when it was scored before */
+interface GrupUyesi {
+  id: string;
+  ham: HamIlan;
+  /** Earlier model cost of this row, carried as oncekiMaliyetUsd when this row pays for the call */
+  oncekiMaliyetUsd: number;
+  onceki?: OncekiSonuc;
+}
+
+/** Options of puanlaVeKaydet beyond the ad itself */
+interface PuanlamaSecenegi {
+  /** Ads scored in this pass, copies included; the caller skips them (one model call per announcement) */
+  islenen?: Set<string>;
+  /** Copies already found by the caller: the second call made once the model read the deadline. Never a third */
+  bulunan?: GrupUyesi[];
+  /** Score the ad alone: the model said its "copies" (these ids) are another call */
+  grupsuz?: boolean;
+  farkli?: string[];
+  /** A call for this ad was already paid in this pass: the daily cap does not stop it half way */
+  odendi?: boolean;
+  /**
+   * Extractions of the earlier pass(es) whose cost rides in oncekiMaliyetUsd: marked paid
+   * only once the payer's row is written (a failed second pass leaves them to be counted)
+   */
+  odenecekCikarimlar?: string[];
+}
+
+/**
+ * The OTHER stored copies of this ad's announcement, by the rule and the candidate set the
+ * e-mail uses (worker/bildir.ts kopyaAdaylari, lib/kariyer.ts duyuruGruplari: same
+ * institution and deadline day, every member matches every other, two sites never one,
+ * ads that left their source included, oldest first). Empty when the ad has no deadline
+ * yet, is an İŞKUR job ad or a private-board ad, or when its institution has more than one
+ * call that day: two calls scored as one would lend one call's open post to the other.
+ * A notice the title rules reject (duyuruEngeli: follow-up, görevde yükselme) is never a
+ * copy: it keeps its own "ele" row and its text stays out of the intake's message.
+ */
+async function kopyalariBul(db: SupabaseClient, ilanId: string, ham: HamIlan, filtre: FiltreProfili): Promise<GrupUyesi[]> {
+  const gun = ham.sonBasvuru?.slice(0, 10);
+  if (!gun || ham.kaynak === "iskur" || !kamuIlaniMi(ham) || duyuruEngeli(ham, filtre)) return [];
+  const { data, error } = await db
+    .from("kariyer_ilanlar")
+    .select(
+      "id, kaynak, kaynak_id, baslik, sirket, sehir, aciklama, url, son_basvuru, ham, kariyer_eslesmeler(karar, bildirildi, olcum, geri_bildirim, basvuru_durumu, degerlendirildi)"
+    )
+    .eq("son_basvuru", gun)
+    .not("kaynak", "in", OZEL_KAYNAK_LISTESI)
+    .neq("kaynak", "iskur")
+    .order("gorulme", { ascending: true })
+    .limit(1000);
+  if (error) throw new Error(`kopyalar okunamadı: ${error.message}`);
+  type Satir = {
+    id: string; kaynak: string; kaynak_id: string | null; baslik: string; sirket: string | null; sehir: string | null;
+    aciklama: string | null; url: string | null; son_basvuru: string | null; ham: unknown; kariyer_eslesmeler: unknown;
+  };
+  const satirlar = (data ?? []) as Satir[];
+  // The ad itself as the caller has it (its deadline may be the model's, not yet stored),
+  // in its own place of the order: duyuruGruplari depends on it, as at mail time
+  const ben: Satir = {
+    id: ilanId, kaynak: ham.kaynak, kaynak_id: ham.kaynakId ?? null, baslik: ham.baslik, sirket: ham.sirket ?? null, sehir: ham.sehir ?? null,
+    aciklama: ham.aciklama ?? null, url: ham.url ?? null, son_basvuru: gun, ham: ham.ham ?? null, kariyer_eslesmeler: null,
+  };
+  const kayitli = satirlar.find((r) => r.id === ilanId);
+  const adaylar = kayitli ? satirlar.map((r) => (r === kayitli ? ben : r)) : [...satirlar, ben];
+  const bilgi = (r: Satir) => ({ kaynak: r.kaynak, baslik: r.baslik, sirket: r.sirket, son_basvuru: r.son_basvuru });
+  const gruplar = duyuruGruplari(adaylar, bilgi);
+  const grup = gruplar.find((g) => g.includes(ben));
+  if (!grup || grup.length < 2) return [];
+  // Another group of the same institution and day = several calls that day: hands off
+  if (gruplar.some((g) => g !== grup && ayniKurumGunu(bilgi(g[0]), bilgi(grup[0])))) return [];
+  // The model already found two of them to be different calls (olcum.farkliKopyalar): alone
+  const eslesmesi = (r: Satir) =>
+    (Array.isArray(r.kariyer_eslesmeler) ? r.kariyer_eslesmeler[0] : r.kariyer_eslesmeler) as Record<string, unknown> | null | undefined;
+  const idler = new Set(grup.map((r) => r.id));
+  const farkli = [...grup.filter((r) => r !== ben), ...(kayitli ? [kayitli] : [])].some((r) => {
+    const f = (eslesmesi(r)?.olcum as { farkliKopyalar?: unknown } | null | undefined)?.farkliKopyalar;
+    return Array.isArray(f) && f.some((id) => idler.has(id) && id !== r.id);
+  });
+  if (farkli) return [];
+  return grup.flatMap((r) => {
+    if (r === ben) return [];
+    const e = eslesmesi(r);
+    const kopya: HamIlan = {
+      kaynak: r.kaynak as Kaynak,
+      kaynakId: r.kaynak_id ?? undefined,
+      baslik: r.baslik,
+      sirket: r.sirket ?? undefined,
+      sehir: r.sehir ?? undefined,
+      aciklama: r.aciklama ?? undefined,
+      url: r.url ?? undefined,
+      sonBasvuru: r.son_basvuru ?? undefined,
+      ham: r.ham ?? undefined,
+    };
+    if (duyuruEngeli(kopya, filtre)) return [];
+    const onceki = e ? oncekiSonuc(e) : undefined;
+    return [{ id: r.id, ham: kopya, oncekiMaliyetUsd: maliyetToplami(onceki?.olcum), onceki }];
+  });
+}
+
+/** maliyetUsd + oncekiMaliyetUsd of an olcum: what a re-score of that row carries forward */
+function maliyetToplami(o: Record<string, unknown> | null | undefined): number {
+  return (Number(o?.maliyetUsd) || 0) + (Number(o?.oncekiMaliyetUsd) || 0);
+}
+
+/**
+ * What a new verdict does to a row's e-mail stamp, and the olcum keys that keep the stamp's
+ * history across re-scores (each re-score replaces olcum).
+ *
+ * A re-score that lifts an ad she was sent as "bakmaya değer" to a strong match is news: her
+ * mail called it weak (Zeytinburnu, 09.12.2026: 58 -> 80 once the women's posts without the
+ * licence rule were read). The stamp is cleared ONCE so it goes out again with a note, and
+ * kept in olcum.yukseldiDamga: if a later re-score drops the ad before that mail went out
+ * (copies now re-score each other, a second pass, two copies arriving in one run), the
+ * stamp comes back and the ad is not mailed twice. Never a lift when the announcement
+ * already went out as a strong match (olcum.gucluGitti, sticky, on any copy), nor when she
+ * applied to or turned down any copy: the site marks only the card's copy, and
+ * worker/yenidenoku.ts skips such ads for the same reason.
+ */
+function damgaKarari(u: GrupUyesi, karar: string, duyuru: { gucluGitti: boolean; reddedildi: boolean }) {
+  const onceki = u.onceki;
+  const o = onceki?.olcum ?? {};
+  const bekleyenDamga = typeof o.yukseldiDamga === "string" ? o.yukseldiDamga : null;
+  const damga = onceki?.bildirildi ?? bekleyenDamga;
+  const gecmis = Number(o.gecmisMaliyetUsd) || 0;
+  const kalici = {
+    ...(gucluGittiMi(u) ? { gucluGitti: true } : {}),
+    ...(gecmis ? { gecmisMaliyetUsd: gecmis } : {}),
+    ...(Array.isArray(o.farkliKopyalar) ? { farkliKopyalar: o.farkliKopyalar } : {}),
+  };
+  if (damga && !duyuru.gucluGitti && !duyuru.reddedildi && karar === "bildir") {
+    return { bildirildi: null, olcum: { ...kalici, yukseldi: true, yukseldiDamga: damga } };
+  }
+  // A stamp cleared for a lift whose mail has not gone out comes back once the lift is gone
+  if (!onceki?.bildirildi && bekleyenDamga) return { bildirildi: bekleyenDamga, olcum: kalici };
+  return { olcum: kalici };
+}
+
+/** Trial sources: stamped without a mail (worker/bildir.ts sessizleriAyikla), so no stamp of theirs counts */
+const SESSIZ = new Set((process.env.SESSIZ_KAYNAKLAR ?? "").split(",").map((k) => k.trim()).filter(Boolean));
+
+/** The row went out (or was marked as gone out) as a strong match; sticky across re-scores */
+function gucluGittiMi(u: GrupUyesi): boolean {
+  if (SESSIZ.has(u.ham.kaynak)) return false;
+  return u.onceki?.olcum?.gucluGitti === true || (u.onceki?.karar === "bildir" && !!u.onceki.bildirildi);
+}
+
+/** Earlier cost of a copy that did not pay for this call: today's stays in today's cap */
+function bugunMu(zaman: string | null | undefined): boolean {
+  return !!zaman && zaman.slice(0, 10) === new Date().toISOString().slice(0, 10);
+}
+
 /** 2. ve 3. adım: filtre + model + eşleşme kaydı. Kayıtlı bir ilan için çalışır. */
 async function puanlaVeKaydet(
   db: SupabaseClient,
@@ -266,28 +722,79 @@ async function puanlaVeKaydet(
   /** Yeniden puanlamada önceki ölçümün ücreti — günlük tavan hesabı bunu da sayar */
   oncekiMaliyetUsd = 0,
   /** Yeniden puanlamada önceki karar ve bildirim damgası */
-  onceki?: OncekiSonuc
+  onceki?: OncekiSonuc,
+  secenek: PuanlamaSecenegi = {}
 ) {
-  const elenme = sertFiltre(ham, filtre);
-  if (elenme) {
+  const islenen = secenek.islenen ?? new Set<string>();
+  islenen.add(ilanId);
+  let kopyalar: GrupUyesi[] = secenek.bulunan ?? [];
+  if (!secenek.bulunan && !secenek.grupsuz) {
+    try {
+      kopyalar = await kopyalariBul(db, ilanId, ham, filtre);
+    } catch (e) {
+      // Scored alone as before: the read-time grouping still shows one card
+      log(`  ${(e as Error).message}; tek başına puanlanıyor: ${ham.baslik.slice(0, 60)}`);
+    }
+  }
+  const uyeler: GrupUyesi[] = [{ id: ilanId, ham, oncekiMaliyetUsd, onceki }, ...kopyalar];
+  // A copy she applied to, turned down or liked keeps its row as she left it (the trigger
+  // is always written: a re-score flag must clear). Its text still helps the others.
+  const yazilacak = uyeler.filter((u) => u.id === ilanId || !(u.onceki?.geriBildirim || u.onceki?.basvurdu));
+  // Copies count as done only once their rows are written (a discarded call leaves them to their own turn)
+  const yazildi = () => yazilacak.forEach((u) => islenen.add(u.id));
+  if (kopyalar.length) log(`  ${uyeler.length} kopya birlikte puanlanıyor (${uyeler.map((u) => u.ham.kaynak).join(", ")}): ${ham.baslik.slice(0, 70)}`);
+  const duyuru = {
+    // An announcement that went out as a strong match through any copy is not news again
+    gucluGitti: uyeler.some(gucluGittiMi),
+    reddedildi: uyeler.some((u) => u.onceki?.geriBildirim === "ilgilenmedim" || u.onceki?.basvurdu),
+  };
+  const simdi = new Date().toISOString();
+
+  // A copy is dropped by the mechanical filter only when every copy is: one site's partial
+  // text can lack exactly the önlisans post another copy shows. Each keeps its own reason.
+  const elenmeler = uyeler.map((u) => sertFiltre(u.ham, filtre));
+  if (elenmeler.every(Boolean)) {
     ozet.filtreElenen++;
-    await db.from("kariyer_eslesmeler").upsert(
-      {
-        ilan_id: ilanId,
-        puan: 0,
-        karar: "ele",
-        gerekce: `Filtre: ${elenme}`,
-        // A re-score must replace olcum, or its "yeniden" flag survives and the ad is
-        // filtered again every run (10.12.2026: 34 ads re-filtered hourly). The earlier
-        // cost is kept like the other branches do.
-        ...(onceki ? { olcum: { filtre: true, ...(oncekiMaliyetUsd ? { oncekiMaliyetUsd } : {}) } } : {}),
-      },
-      { onConflict: "ilan_id" }
-    );
+    yazildi();
+    // Copies that already hold a verdict keep it: a "Filtre:" row is deleted by the profile
+    // PATCH on a city change, and with it the copy's mail stamp (it would be mailed again)
+    for (const u of yazilacak.filter((x) => x.id === ilanId || !x.onceki)) {
+      const damga = damgaKarari(u, "ele", duyuru);
+      const odeyen = u.id === ilanId;
+      // A call paid in this pass (second pass, "different call" answer) is recorded here
+      const odenen = odeyen && !!secenek.odendi && u.oncekiMaliyetUsd > 0;
+      const { error } = await db.from("kariyer_eslesmeler").upsert(
+        {
+          ilan_id: u.id,
+          puan: 0,
+          karar: "ele",
+          gerekce: `Filtre: ${elenmeler[uyeler.indexOf(u)]}`,
+          // A re-score must replace olcum, or its "yeniden" flag survives and the ad is
+          // filtered again every run (10.12.2026: 34 ads re-filtered hourly). The earlier
+          // cost is kept like the other branches do.
+          ...(u.onceki || odenen
+            ? {
+                olcum: {
+                  filtre: true,
+                  ...damga.olcum,
+                  ...(odeyen && u.oncekiMaliyetUsd ? { oncekiMaliyetUsd: u.oncekiMaliyetUsd } : {}),
+                  ...(odeyen && secenek.farkli ? { farkliKopyalar: secenek.farkli } : {}),
+                },
+              }
+            : {}),
+          ...(odenen ? { degerlendirildi: simdi } : {}),
+          ...("bildirildi" in damga ? { bildirildi: damga.bildirildi } : {}),
+        },
+        { onConflict: "ilan_id" }
+      );
+      if (error) ozet.hatalar.push(`eşleşme: ${u.ham.baslik} — ${error.message}`);
+      // The earlier passes' extraction cost is on this row now
+      else if (odenen) secenek.odenecekCikarimlar?.forEach(cikarimOdendi);
+    }
     return;
   }
 
-  if (baglam.kalanUsd <= 0) {
+  if (baglam.kalanUsd <= 0 && !secenek.odendi) {
     // Eşleşme yazılmıyor: ilan "yarım kalan" olarak durur, tavan sıfırlanınca puanlanır
     ozet.tavanBekleyen++;
     return;
@@ -296,8 +803,10 @@ async function puanlaVeKaydet(
   // Public-sector sources skip the title gate: their titles carry little ("… Belediye
   // Başkanlığı: 4 memur alacak") and the gate dropped eligible zabıta/memur intakes that
   // the scorer rated 64-74 from another source (measured 12.11.2026). Volume is small and
-  // the education filter above already removed lisans-only ads.
-  const kapi = KAPISIZ_KAYNAKLAR.has(ham.kaynak) ? { gecti: true, maliyetUsd: 0, model: "" } : await kapidanGecerMi(kapiSistem, ham);
+  // the education filter above already removed lisans-only ads. Copies are found among
+  // public non-İŞKUR sources only, all of them gate-free.
+  const kapisiz = kopyalar.length > 0 || (KAPISIZ_KAYNAKLAR.has(ham.kaynak) && kamuIlaniMi(ham));
+  const kapi = kapisiz ? { gecti: true, maliyetUsd: 0, model: "" } : await kapidanGecerMi(kapiSistem, ham);
   ozet.maliyetUsd += kapi.maliyetUsd;
   baglam.kalanUsd -= kapi.maliyetUsd;
   if (!kapi.gecti) {
@@ -319,13 +828,62 @@ async function puanlaVeKaydet(
     return;
   }
 
+  // The announcement's extraction: posts, conditions and dates with quotes (stored by text).
+  // Copies in a fixed order (by id), so the same copies give the same text, the same hash
+  // and the stored extraction, whichever of them starts the scoring
+  const sirali = [...uyeler].sort((a, b) => a.id.localeCompare(b.id));
+  const ilanMesaji = kopyalar.length ? grupMetni(sirali.map((u) => u.ham)) : ilanMetni(ham);
+  const cikarimHam = await cikarimAl(db, ilanMesaji, sirali.map((u) => u.id), log, !!onceki && !secenek.odendi);
+  if (!cikarimHam) {
+    // This run's share of re-score extractions is used up, or the extraction route is
+    // down: the flag stays, next run goes on
+    ozet.cikarimBekleyen++;
+    return;
+  }
+  const cikarim = cikarimHam;
+  ozet.maliyetUsd += cikarim.maliyetUsd;
+  baglam.kalanUsd -= cikarim.maliyetUsd;
+  // It reads the deadline ilan.gov.tr leaves out: with that day the ad may be a copy of
+  // stored ones, found now instead of after a scoring call that would be thrown away
+  if (cikarim.veri && !ham.sonBasvuru && !secenek.bulunan && !secenek.grupsuz) {
+    const gun = makulTarih(cikarim.veri.sonBasvuru.tarih);
+    const tarihli = gun ? { ...ham, sonBasvuru: gun } : null;
+    const bulunan = tarihli ? await kopyalariBul(db, ilanId, tarihli, filtre).catch(() => []) : [];
+    if (tarihli && bulunan.length) {
+      await db.from("kariyer_ilanlar").update({ son_basvuru: gun }).eq("id", ilanId);
+      log(`  son başvuru ${gun} okundu, ilan başka sitelerdeki kopyalarıyla puanlanıyor: ${ham.baslik.slice(0, 70)}`);
+      // The cost travels with the next call from here
+      await puanlaVeKaydet(db, ilanId, tarihli, sistem, kapiSistem, filtre, ozet, log, baglam, oncekiMaliyetUsd + cikarim.maliyetUsd, onceki, {
+        islenen,
+        bulunan,
+        odendi: true,
+        odenecekCikarimlar: [...(secenek.odenecekCikarimlar ?? []), cikarim.ozet],
+      });
+      return;
+    }
+  }
+  // What the extraction cost rides on the row that pays for this call (daily cap, cost page)
+  const cikarimOlcumu = {
+    ozet: cikarim.ozet.slice(0, 16),
+    model: cikarim.model,
+    maliyetUsd: cikarim.maliyetUsd,
+    sn: cikarim.sn,
+    onbellek: cikarim.onbellek,
+    ...(cikarim.veri ? { kadro: cikarim.veri.kadrolar.length } : { hata: true }),
+  };
+
   try {
-    const { veri, olcum } = await chatJsonOlculu<ModelCevabi>({
+    const { veri, olcum: modelOlcumu } = await chatJsonOlculu<ModelCevabi>({
       mesajlar: [
         { role: "system", content: sistem },
-        { role: "user", content: ilanMetni(ham) },
+        { role: "user", content: puanlamaMesaji(ilanMesaji, cikarim.veri, log) },
       ],
-      maxTokens: 2000,
+      // The ad goes whole (up to the 1,000,000-character safety ceiling, ~690k tokens), so
+      // room for v2's long JSON after thinking, and time to read it: lib/ai.ts defaults
+      // (8000 / 240 s) serve other features and stay; the largest output measured was 1,607
+      // tokens, the largest input 41,948 tokens before the cut was lifted (12.12.2026)
+      maxTokens: 8000,
+      timeoutMs: 900_000,
       rol: "degerlendirme",
     });
     // Puan yoksa/sayı değilse bu bir cevap değil, hata: "ele" diye kalıcılaşmasın,
@@ -333,53 +891,106 @@ async function puanlaVeKaydet(
     if (typeof veri.puan !== "number" || !Number.isFinite(veri.puan)) {
       throw new Error(`model puan vermedi (${JSON.stringify(veri).slice(0, 80)})`);
     }
+    ozet.maliyetUsd += modelOlcumu.maliyetUsd ?? 0;
+    baglam.kalanUsd -= modelOlcumu.maliyetUsd ?? 0;
+    const olcum = { ...modelOlcumu, maliyetUsd: (modelOlcumu.maliyetUsd ?? 0) + cikarim.maliyetUsd, cikarim: cikarimOlcumu };
+    const buCagri = olcum.maliyetUsd;
+
+    // The model found the "copies" to be another call of the institution (different posts,
+    // counts or ilan numbers): nothing is written from this message, the ad is scored alone
+    if (kopyalar.length && veri.farkliDuyuru === true) {
+      log(`  kopyalar farklı alım çıktı, tek başına puanlanıyor: ${ham.baslik.slice(0, 70)}`);
+      await puanlaVeKaydet(db, ilanId, ham, sistem, kapiSistem, filtre, ozet, log, baglam, oncekiMaliyetUsd + buCagri, onceki, {
+        islenen,
+        grupsuz: true,
+        farkli: kopyalar.map((k) => k.id),
+        odendi: true,
+        odenecekCikarimlar: [...(secenek.odenecekCikarimlar ?? []), cikarim.ozet],
+      });
+      return;
+    }
+
+    // ilan.gov.tr gives no deadline; the model reads it from the text. With that day the ad
+    // may turn out to be a copy of stored ones: then this lone verdict is not written, and
+    // the copies are scored together now, once (a failure there leaves the ad to the next
+    // run, which finds the copies by the stored day)
+    const sonBasvuru = !ham.sonBasvuru ? makulTarih(veri.sonBasvuru) : null;
+    if (sonBasvuru) {
+      await db.from("kariyer_ilanlar").update({ son_basvuru: sonBasvuru }).eq("id", ilanId);
+    }
+    if (sonBasvuru && !secenek.bulunan && !secenek.grupsuz) {
+      const tarihli = { ...ham, sonBasvuru };
+      const bulunan = await kopyalariBul(db, ilanId, tarihli, filtre).catch(() => []);
+      if (bulunan.length) {
+        log(`  son başvuru ${sonBasvuru} okundu, ilan başka sitelerdeki kopyalarıyla yeniden puanlanıyor: ${ham.baslik.slice(0, 70)}`);
+        await puanlaVeKaydet(db, ilanId, tarihli, sistem, kapiSistem, filtre, ozet, log, baglam, oncekiMaliyetUsd + buCagri, onceki, {
+          islenen,
+          bulunan,
+          odendi: true,
+          odenecekCikarimlar: [...(secenek.odenecekCikarimlar ?? []), cikarim.ozet],
+        });
+        return;
+      }
+    }
+
     let puan = Math.max(0, Math.min(100, Math.round(veri.puan)));
     // No (or almost no) ad text: cap below the notify threshold. A title-only "6 memur
     // alacak" scored 74 while its full text asked for a bachelor's (12.11.2026); the cap
     // was 80, which could have paged the user for such an ad. Also in the prompt.
-    if ((ham.aciklama?.length ?? 0) < KISA_ACIKLAMA && puan > ACIKLAMASIZ_TAVAN) puan = ACIKLAMASIZ_TAVAN;
+    // Copies: the longest text counts (a stub copy beside a full one is not "no text")
+    const enUzun = Math.max(...uyeler.map((u) => u.ham.aciklama?.length ?? 0));
+    if (enUzun < KISA_ACIKLAMA && puan > ACIKLAMASIZ_TAVAN) puan = ACIKLAMASIZ_TAVAN;
     // Kırmızı bayrak puanı içine gizlenmez, tavan koyar: kritik ≤ 40, orta ≤ 74
     const risk = ILAN_GUVENILIRLIGI ? riskDogrula(veri.risk) : null;
     const uyarilar = ILAN_GUVENILIRLIGI ? dizi(veri.uyarilar).slice(0, 3) : [];
     puan = riskliPuan(puan, risk);
     const karar = kararVer(puan);
     const ek = ekDogrula(veri);
-    // A re-score that lifts an ad she was sent as "bakmaya değer" to a strong match is news:
-    // her mail called it weak (Zeytinburnu, 09.12.2026: 58 -> 80 once the women's posts
-    // without the licence rule were read). The stamp is cleared ONCE so it goes out again
-    // with a note; a strong match stays sent, and nothing is cleared on a drop.
-    const yukseldi = !!onceki?.bildirildi && onceki.karar !== "bildir" && karar === "bildir";
     ozet.degerlendirilen++;
-    ozet.maliyetUsd += olcum.maliyetUsd ?? 0;
-    baglam.kalanUsd -= olcum.maliyetUsd ?? 0;
     if (karar === "bildir") ozet.bildir++;
     if (karar === "ozet") ozet.ozet++;
 
-    const { error } = await db.from("kariyer_eslesmeler").upsert(
-      {
-        ilan_id: ilanId,
-        puan,
-        gerekce: metin(veri.gerekce) || null,
-        uyusan: dizi(veri.uyusan),
-        uyusmayan: dizi(veri.uyusmayan),
-        risk,
-        uyarilar,
-        karar,
-        // degerlendirildi açıkça: upsert güncellemede varsayılanı yenilemiyor,
-        // yeniden puanlanan satır "bugün" sayılmazdı (günlük tavan + sıralama)
-        degerlendirildi: new Date().toISOString(),
-        // Prompt v2's practical fields ride in olcum (jsonb): no schema change needed
-        olcum: { ...olcum, ...(oncekiMaliyetUsd ? { oncekiMaliyetUsd } : {}), ...(ek ? { ek } : {}), ...(yukseldi ? { yukseldi: true } : {}) },
-        // bildirildi'ye dokunulmuyor (daha önce e-postalanmışsa yine gönderilmez); tek istisna yukseldi
-        ...(yukseldi ? { bildirildi: null } : {}),
-      },
-      { onConflict: "ilan_id" }
-    );
-    if (error) ozet.hatalar.push(`eşleşme: ${ham.baslik} — ${error.message}`);
-
-    const sonBasvuru = !ham.sonBasvuru ? makulTarih(veri.sonBasvuru) : null;
-    if (sonBasvuru) {
-      await db.from("kariyer_ilanlar").update({ son_basvuru: sonBasvuru }).eq("id", ilanId);
+    const grup = kopyalar.length ? uyeler.map((u) => u.id) : undefined;
+    yazildi();
+    for (const u of yazilacak) {
+      const damga = damgaKarari(u, karar, duyuru);
+      // The call is paid once, by the ad that triggered it; the copies point there and keep
+      // their own earlier cost out of today's cap (gecmisMaliyetUsd, see bugunkuHarcama)
+      const odeyen = u.id === ilanId;
+      const { error } = await db.from("kariyer_eslesmeler").upsert(
+        {
+          ilan_id: u.id,
+          puan,
+          gerekce: metin(veri.gerekce) || null,
+          uyusan: dizi(veri.uyusan),
+          uyusmayan: dizi(veri.uyusmayan),
+          risk,
+          uyarilar,
+          karar,
+          // degerlendirildi açıkça: upsert güncellemede varsayılanı yenilemiyor,
+          // yeniden puanlanan satır "bugün" sayılmazdı (günlük tavan + sıralama)
+          degerlendirildi: simdi,
+          // Prompt v2's practical fields ride in olcum (jsonb): no schema change needed
+          olcum: {
+            ...(odeyen ? olcum : { ...olcum, maliyetUsd: 0, grupBasi: ilanId }),
+            ...damga.olcum,
+            ...(odeyen && u.oncekiMaliyetUsd ? { oncekiMaliyetUsd: u.oncekiMaliyetUsd } : {}),
+            ...(!odeyen ? gecmiseYaz(u) : {}),
+            ...(odeyen && secenek.farkli ? { farkliKopyalar: secenek.farkli } : {}),
+            ...(ek ? { ek } : {}),
+            ...(grup ? { grup } : {}),
+            // A flagged re-score scored without the extraction because the route was down
+            // (a second pass, or a new copy that must not wait): scored now, done again later
+            ...(cikarim.gecici && u.onceki?.olcum?.yeniden === true ? { yeniden: true } : {}),
+          },
+          // bildirildi only changes for a lift or for a lift taken back (damgaKarari)
+          ...("bildirildi" in damga ? { bildirildi: damga.bildirildi } : {}),
+        },
+        { onConflict: "ilan_id" }
+      );
+      if (error) ozet.hatalar.push(`eşleşme: ${u.ham.baslik} — ${error.message}`);
+      // The payer's row now carries the extraction's cost (and the earlier passes')
+      else if (u.id === ilanId) [cikarim.ozet, ...(secenek.odenecekCikarimlar ?? [])].forEach(cikarimOdendi);
     }
     log(`  ${String(puan).padStart(3)}  ${karar.padEnd(7)}  ${ham.baslik} (${ham.sehir ?? "-"})${sonBasvuru ? ` son başvuru ${sonBasvuru}` : ""}${risk ? ` ⚠ ${risk}: ${uyarilar.join(", ")}` : ""}`);
   } catch (e) {
@@ -387,6 +998,21 @@ async function puanlaVeKaydet(
     // yarimKalanlariTamamla ile yeniden dener.
     ozet.hatalar.push(`model: ${ham.baslik} — ${(e as Error).message}`);
   }
+}
+
+/**
+ * A copy re-scored with the ad that paid for the call: its own earlier cost moves to
+ * gecmisMaliyetUsd, which the daily cap leaves out (it was not spent today) and the cost
+ * page still counts (app/api/maliyet). A cost spent earlier today stays oncekiMaliyetUsd,
+ * still counted in today's cap.
+ */
+function gecmiseYaz(u: GrupUyesi): { gecmisMaliyetUsd?: number; oncekiMaliyetUsd?: number } {
+  const eski = Number(u.onceki?.olcum?.gecmisMaliyetUsd) || 0;
+  if (bugunMu(u.onceki?.degerlendirildi)) {
+    return { ...(u.oncekiMaliyetUsd ? { oncekiMaliyetUsd: u.oncekiMaliyetUsd } : {}), ...(eski ? { gecmisMaliyetUsd: eski } : {}) };
+  }
+  const toplam = u.oncekiMaliyetUsd + eski;
+  return toplam ? { gecmisMaliyetUsd: toplam } : {};
 }
 
 /** Yeni toplanan ilanlar: kaydet (tekilleştirerek), sonra puanla. */
@@ -467,7 +1093,7 @@ export async function yarimKalanlariTamamla(
 
   const { data } = await db
     .from("kariyer_ilanlar")
-    .select("id, kaynak, kaynak_id, baslik, sirket, sehir, aciklama, url, son_basvuru, kariyer_eslesmeler(ilan_id)")
+    .select("id, kaynak, kaynak_id, baslik, sirket, sehir, aciklama, url, son_basvuru, ham, kariyer_eslesmeler(ilan_id)")
     .is("kariyer_eslesmeler", null)
     // An ad that already left its source is not worth a model call
     .is("kaldirildi", null)
@@ -483,15 +1109,25 @@ export async function yarimKalanlariTamamla(
   // 25+, while the unscored backlog is mostly gate fodder. On 12.11.2026 a profile edit
   // reset 1,218 gate rows and the shared limit left 301 flagged re-scores waiting ~8 h.
   const yenidenler = await yenidenPuanlanacaklar(db, YARIM_SINIRI);
-  const liste = [...yenidenler, ...eslesmesizler];
+  // After the flagged re-scores: these are already-scored rows too, but never read in full
+  // A gate row flagged "yeniden" (worker/yenidenoku.ts) is in both queries: score it once
+  const yenidenIdler = new Set(yenidenler.map((r) => r.ilan.id));
+  const kapidakiler = (await kapidaKalanlar(db, YARIM_SINIRI)).filter((r) => !yenidenIdler.has(r.ilan.id));
+  const liste = [...yenidenler, ...kapidakiler, ...eslesmesizler];
   if (!liste.length) return ozet;
 
   const butce = await butceyiKur(db, log);
   if (butce.kalanUsd <= 0) return ozet;
-  log(`yarım kalan ${eslesmesizler.length} + yeniden puanlanacak ${yenidenler.length} ilan değerlendiriliyor`);
+  log(
+    `yarım kalan ${eslesmesizler.length} + yeniden puanlanacak ${yenidenler.length}` +
+      `${kapidakiler.length ? ` + ön elemede kalmış ${kapidakiler.length}` : ""} ilan değerlendiriliyor`
+  );
   const sistem = await degerlendiriciKur(db, profil, filtre);
   const kapiSistem = onElemePrompt(profil);
+  // Copies scored together with an earlier ad of this list are not scored again
+  const islenen = new Set<string>();
   for (const { ilan: r, oncekiMaliyetUsd, onceki } of liste) {
+    if (islenen.has(r.id)) continue;
     const ham: HamIlan = {
       kaynak: r.kaynak as Kaynak,
       kaynakId: r.kaynak_id ?? undefined,
@@ -501,8 +1137,11 @@ export async function yarimKalanlariTamamla(
       aciklama: r.aciklama ?? undefined,
       url: r.url ?? undefined,
       sonBasvuru: r.son_basvuru ?? undefined,
+      // sertFiltre reads it: follow-up notices (ham.tur) and attachments that were not read
+      ham: r.ham ?? undefined,
     };
-    await puanlaVeKaydet(db, r.id, ham, sistem, kapiSistem, filtre, ozet, log, butce, oncekiMaliyetUsd, onceki);
+    await puanlaVeKaydet(db, r.id, ham, sistem, kapiSistem, filtre, ozet, log, butce, oncekiMaliyetUsd, onceki, { islenen });
   }
+  if (ertelenenYeniden) log(`çıkarım yolu kapalıyken ${ertelenenYeniden} yeniden puanlama sonraki koşuya bırakıldı`);
   return ozet;
 }

@@ -23,8 +23,9 @@
 import type { HamIlan } from "../../lib/kariyer";
 import { sadelestir } from "../../lib/kariyer";
 import { metniToparla } from "./belge";
-import { aciklamaKur, ekleriOku, ekSinifi, kisiselListeMi, type Bolum, type EkAdayi, type EkKaydi } from "./ekler";
-import { getir, metneCevir, nazikBekle, varliklariCoz } from "./http";
+import { EK_TAVANI, aciklamaKur, ekleriOku, ekSinifi, kisiselListeMi, type Bolum, type EkAdayi, type EkKaydi } from "./ekler";
+import { getir, gomuluBelgeAdresleri, metneCevir, nazikBekle, varliklariCoz } from "./http";
+import { sonBasvuruBul } from "./tarih";
 
 export interface AdaletSitesi {
   /** Origin, e.g. "https://pgm.adalet.gov.tr" */
@@ -204,8 +205,11 @@ export function detayiAyikla(
   const govde = ekVarliklariCoz(icerik.slice(icerik.indexOf(">") + 1, bitis));
 
   const ekler: { ad: string; url: string }[] = [];
-  // pgm puts an empty icon link (href="/") before each file; only links ending in a file extension count
-  for (const m of icerik.matchAll(/<a[^>]*href="([^"]+\.(?:pdf|docx?|rtf|xlsx?))"[^>]*>([\s\S]*?)<\/a>/gi)) {
+  // pgm puts an empty icon link (href="/") before each file; only links ending in a file extension count.
+  // Every document type ekleriOku knows: the ones it cannot read (archives, slides) are
+  // recorded as not read instead of vanishing. Image links are left out: on these news
+  // pages a picture is the news photo, and each would mark the ad as partly unread
+  for (const m of icerik.matchAll(/<a[^>]*href="([^"]+\.(?:pdf|docx?|rtf|xlsx?|odt|ods|zip|rar|7z|pptx?))"[^>]*>([\s\S]*?)<\/a>/gi)) {
     try {
       // File names contain spaces, Turkish letters and entities ("Ek-1 &#220;nvan, sayı….pdf")
       const url = new URL(varliklariCoz(m[1]), site.taban);
@@ -216,7 +220,28 @@ export function detayiAyikla(
       // A malformed link is not worth losing the announcement for
     }
   }
-  return { metin: metniToparla(metneCevir(govde)), ekler, sonucFormu };
+  // A document embedded in the body (<iframe>/<embed>/<object>) is an attachment too; only
+  // one on another host stays out, and then the text keeps metneCevir's "not read" line
+  let gomuluHepsi = true;
+  for (const adres of gomuluBelgeAdresleri(govde, site.taban)) {
+    const url = new URL(adres);
+    if (!site.ekSunuculari.includes(url.hostname)) {
+      gomuluHepsi = false;
+      continue;
+    }
+    if (!ekler.some((e) => e.url === url.href)) ekler.push({ ad: gomuluAdi(url), url: url.href });
+  }
+  return { metin: metniToparla(metneCevir(govde, { gomuluBelgeNotu: !gomuluHepsi })), ekler, sonucFormu };
+}
+
+/** File name of an embedded document's address, for ekSinifi ("Ek-1 Kadro.pdf") */
+function gomuluAdi(url: URL): string {
+  const son = url.pathname.split("/").pop() ?? "";
+  try {
+    return decodeURIComponent(son) || "Sayfaya gömülü belge";
+  } catch {
+    return son || "Sayfaya gömülü belge";
+  }
 }
 
 /** Folded name of an attachment: link text plus the file name without its upload timestamp */
@@ -238,8 +263,10 @@ const ALT_LISTE = /^ek ?1 ?[a-z]\b/;
 const ANA_EK1 = /^ek ?1\b|unvan sayi yer ve kontenjan/;
 
 /**
- * Candidates for ekleriOku with this site's own knowledge: the Excel files are
- * blank forms (Personel Bilgi Formu). When a main Ek-1 exists, the per-title
+ * Candidates for ekleriOku with this site's own knowledge. Excel files are classed by
+ * their NAME like every other file (ekSinifi in ekleriOku): the ones measured were blank
+ * forms (Personel Bilgi Formu), but a position or requirement table may come as Excel
+ * too, and by extension alone it was never read. When a main Ek-1 exists, the per-title
  * sub-lists (pgm 2026 taşra: Ek-1 plus EK-1-A…L, 12 files whose rows all appear
  * in Ek-1) are returned apart and not downloaded: read as "diger" after Ek-1 they
  * took the remaining 5 downloads and, in the 24k window, squeezed the main
@@ -252,7 +279,7 @@ export function ekAdaylari(ekler: { ad: string; url: string }[]): { adaylar: EkA
   const altListeler: { ad: string; url: string }[] = [];
   ekler.forEach((e, i) => {
     if (anaEk1Var && ALT_LISTE.test(adlar[i])) altListeler.push(e);
-    else adaylar.push(/\.xlsx?$/i.test(e.url) ? { ...e, sinif: "form" } : e);
+    else adaylar.push(e);
   });
   return { adaylar, altListeler };
 }
@@ -339,30 +366,43 @@ async function siteyiTara(
     const bolumler: Bolum[] = [
       // The scoring model must not treat a result notice as an open position
       ...(tur === "takip" ? [{ metin: TAKIP_NOTU, oncelik: 0, tavan: 1_000 }] : []),
-      // The page opens with the requirements, KPSS and dates; exam topics and legal text at its end can go
-      { metin: d.metin, oncelik: 10, tavan: 12_000, enAz: 8_000 },
+      // The page is the announcement, kept whole (was 12k, then 60k with a 20k floor): the
+      // class cap is the technical safety ceiling
+      { metin: d.metin, oncelik: 10, tavan: EK_TAVANI.ilan },
     ];
     let ozetSatiri = "";
     let ekKaydi: EkKaydi[] = [];
+    let ekMetinleri: string[] = [];
     if (tur === "takip" || d.sonucFormu) {
       // Follow-ups are never downloaded: they can name candidates, and "Uygulama
       // Metinleri" alone links 31 PDFs. Their names are listed only.
       ozetSatiri = takipEkSatiri(d.ekler);
     } else if (d.ekler.length) {
       // Every intake, whatever its page length: the Ek-1 position tables and cte's
-      // "Özel Şartlar" (KPSS score type, education) are only in the attachments
+      // "Özel Şartlar" (KPSS score type, education) are only in the attachments. They are
+      // read whole (Ek-1 was cut at 8k, then 60k: 56k measured, with İstanbul/İzmir at
+      // its end); file, scan and time limits are ekleriOku's safety-ceiling defaults
       const { adaylar, altListeler } = ekAdaylari(d.ekler);
-      const sonuc = await ekleriOku(adaylar, { etiket: `Adalet (${s.kimlik})`, log, taban: site.taban, enCokDosya: 6 });
+      const sonuc = await ekleriOku(adaylar, { etiket: `Adalet (${s.kimlik})`, log, taban: site.taban });
       bolumler.push(...sonuc.bolumler);
+      ekMetinleri = sonuc.bolumler.map((b) => b.metin);
       ozetSatiri = sonuc.ozetSatiri;
       if (altListeler.length) {
         const not = `${altListeler.length} unvan alt listesi okunmadı (satırları Ek-1'de)`;
         ozetSatiri = ozetSatiri ? `${ozetSatiri}; ${not}` : `Ekler: ${not}`;
       }
       const altKayit = altListeler.map((e): EkKaydi => ({ ad: e.ad, url: e.url, sinif: "diger", durum: "atlandi", neden: "Ek-1 alt listesi" }));
-      ekKaydi = [...sonuc.kayit, ...altKayit].slice(0, 20);
+      ekKaydi = [...sonuc.kayit, ...altKayit];
     }
     const aciklama = aciklamaKur(bolumler, ozetSatiri);
+    // The site gives no deadline field: it is read from the page, else from the files
+    // ("Başvurular … tarihleri arasında"). A follow-up notice has no window of its own;
+    // its ham.tur 'takip' closes it downstream.
+    const yayin = s.tarih?.toISOString();
+    const sonBasvuru =
+      tur === "takip" || d.sonucFormu
+        ? null
+        : (sonBasvuruBul(d.metin, yayin) ?? ekMetinleri.map((m) => sonBasvuruBul(m, yayin)).find(Boolean) ?? null);
 
     ilanlar.push({
       kaynak: "adalet",
@@ -371,8 +411,9 @@ async function siteyiTara(
       sirket: site.sirket,
       aciklama: aciklama || undefined,
       url: s.url,
-      yayinTarihi: s.tarih?.toISOString(),
-      ham: { kimlik: s.kimlik, tur, ekSayisi: d.ekler.length, ekler: ekKaydi, ekSurumu: 2 },
+      yayinTarihi: yayin,
+      ...(sonBasvuru ? { sonBasvuru } : {}),
+      ham: { kimlik: s.kimlik, tur, ekSayisi: d.ekler.length, ekler: ekKaydi, ekSurumu: 4, ...(sonBasvuru ? { sonBasvuruKaynagi: "metin" } : {}) },
     });
   }
 

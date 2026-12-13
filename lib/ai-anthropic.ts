@@ -129,10 +129,18 @@ export async function anthropicPdfOku(secenek: {
   pdf: Uint8Array;
   /** What to do with the document (the instruction text block after it) */
   talimat: string;
+  /** Visible-output budget (thinking headroom is added on top); default 24_000 */
   maxTokens?: number;
   timeoutMs?: number;
   effort?: Effort;
-}): Promise<{ metin: string; maliyetUsd: number; model: string }> {
+}): Promise<{
+  metin: string;
+  maliyetUsd: number;
+  model: string;
+  /** true when the output budget ran out (stop_reason "max_tokens"): the transcript stops mid-document */
+  kesik: boolean;
+  stopReason: string | null;
+}> {
   if (!anthropicAcikMi()) throw new AnthropicYoluHatasi("ANTHROPIC_API_KEY tanımlı değil", true);
   if (secenek.pdf.byteLength > PDF_EN_BUYUK_BAYT) throw new AnthropicYoluHatasi(`PDF çok büyük (${Math.round(secenek.pdf.byteLength / 1048576)} MB)`, false);
   const model = anthropicModelKimligi(secenek.model);
@@ -180,7 +188,7 @@ export async function anthropicPdfOku(secenek: {
     .join("")
     .trim();
   if (!metin) throw new AnthropicYoluHatasi(`PDF okuması boş döndü (stop_reason: ${cevap.stop_reason})`, false, maliyetUsd);
-  return { metin, maliyetUsd, model: `anthropic/${cevap.model}` };
+  return { metin, maliyetUsd, model: `anthropic/${cevap.model}`, kesik: cevap.stop_reason === "max_tokens", stopReason: cevap.stop_reason ?? null };
 }
 
 export async function anthropicChat(secenek: {
@@ -254,5 +262,76 @@ export async function anthropicChat(secenek: {
     onbellekToken: okuma,
     maliyetUsd,
     model: `anthropic/${cevap.model}`,
+  };
+}
+
+/**
+ * One call whose answer must match a JSON schema (structured outputs,
+ * `output_config.format`): Ablam Kariyer's per-announcement extraction. Streams, like
+ * the other calls here, so a long answer stays under HTTP timeouts. Additive: nothing
+ * else uses it, and the defaults of the functions above are untouched.
+ */
+export async function anthropicSemaliJson<T>(secenek: {
+  /** OpenRouter-style slug, e.g. "anthropic/claude-opus-5.5" */
+  model: string;
+  sistem: string;
+  kullanici: string;
+  sema: Record<string, unknown>;
+  maxTokens: number;
+  timeoutMs: number;
+  effort?: Effort;
+}): Promise<{ veri: T; maliyetUsd: number; model: string; girdiToken: number; ciktiToken: number }> {
+  if (!anthropicAcikMi()) throw new AnthropicYoluHatasi("ANTHROPIC_API_KEY tanımlı değil", true);
+  const model = anthropicModelKimligi(secenek.model);
+  const kesici = new AbortController();
+  const sayac = setTimeout(() => kesici.abort(), secenek.timeoutMs);
+  let cevap: Anthropic.Beta.BetaMessage;
+  try {
+    cevap = await istemciyiAl()
+      .beta.messages.stream(
+        {
+          model,
+          max_tokens: secenek.maxTokens,
+          system: [{ type: "text", text: secenek.sistem, cache_control: { type: "ephemeral" } }],
+          messages: [{ role: "user", content: secenek.kullanici }],
+          output_config: { ...(secenek.effort ? { effort: secenek.effort } : {}), format: { type: "json_schema", schema: secenek.sema } },
+          betas: ["server-side-fallback-2026-07-01"],
+          fallbacks: "default",
+        },
+        { timeout: secenek.timeoutMs, signal: kesici.signal },
+      )
+      .finalMessage();
+  } catch (e) {
+    if (e instanceof Anthropic.AuthenticationError || e instanceof Anthropic.PermissionDeniedError) {
+      throw new AnthropicYoluHatasi(`Anthropic anahtarı reddedildi (${e.status})`, true);
+    }
+    if (e instanceof Anthropic.APIError) {
+      const kredi = e.status === 402 || e.type === "billing_error" || /credit balance/i.test(e.message);
+      throw new AnthropicYoluHatasi(`Anthropic ${e.status ?? "bağlantı"}: ${e.message.slice(0, 200)}`, kredi);
+    }
+    throw new AnthropicYoluHatasi(`Anthropic'e ulaşılamadı: ${(e as Error).message}`, false);
+  } finally {
+    clearTimeout(sayac);
+  }
+  const maliyetUsd = maliyetHesapla(cevap.model, model, cevap.usage);
+  if (cevap.stop_reason === "refusal") throw new AnthropicYoluHatasi("Anthropic isteği reddetti (refusal)", false, maliyetUsd);
+  if (cevap.stop_reason === "max_tokens") throw new AnthropicYoluHatasi("Anthropic cevabı çıktı sınırında kesildi", false, maliyetUsd);
+  const icerik = cevap.content
+    .filter((b): b is Anthropic.Beta.BetaTextBlock => b.type === "text")
+    .map((b) => b.text)
+    .join("");
+  let veri: T;
+  try {
+    veri = JSON.parse(icerik) as T;
+  } catch {
+    throw new AnthropicYoluHatasi(`Anthropic şemalı cevabı JSON değil (stop_reason: ${cevap.stop_reason})`, false, maliyetUsd);
+  }
+  const u = cevap.usage;
+  return {
+    veri,
+    maliyetUsd,
+    model: `anthropic/${cevap.model}`,
+    girdiToken: u.input_tokens + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0),
+    ciktiToken: u.output_tokens,
   };
 }

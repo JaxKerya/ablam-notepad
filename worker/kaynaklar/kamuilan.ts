@@ -33,7 +33,7 @@ import { createHash } from "node:crypto";
 import type { HamIlan } from "../../lib/kariyer";
 import { sadelestir } from "../../lib/kariyer";
 import { belgeOku, katla, type BelgeSonucu } from "./belge";
-import { aciklamaKur, kes, kisiselListeMi, type Bolum, type EkKaydi } from "./ekler";
+import { EK_TAVANI, aciklamaKur, kisiselListeMi, type Bolum, type EkKaydi } from "./ekler";
 import { getir, metneCevir, nazikBekle } from "./http";
 
 const SITE = "https://kamuilan.sbb.gov.tr/";
@@ -83,9 +83,10 @@ function ayniTarihler(a: ListeOgesi, b: ListeOgesi): boolean {
   return Boolean(a.bas) && gunu(a.bas) === gunu(b.bas) && gunu(a.bit) === gunu(b.bit);
 }
 
+/** The notice's whole text: a correction can change the position table or the requirements (was cut at 3k) */
 function duyuruNotu(d: ListeOgesi, metin: string): string {
   const govde = metin
-    ? `Duyurunun metni: ${kes(metin, 3_000)}`
+    ? `Duyurunun metni: ${metin}`
     : "Duyurunun metni okunamadı; ilanın aslından doğrulanmalı.";
   return `[Dikkat: aynı kurumun listede ayrı bir "${d.baslik}" duyurusu var. Bu ilanı iptal etmiş ya da koşullarını değiştirmiş olabilir. ${govde}]`;
 }
@@ -245,10 +246,11 @@ export async function kamuIlanTara(secenekler: KamuIlanSecenekleri) {
     if (ilanlar.length >= detaySiniri) break;
 
     // A scan (no text, or only a header line) is read from its page images by Claude
-    // inside belgeOku; its fragment is never passed on as the announcement
+    // inside belgeOku; when that fails in part, belgeOku passes on what it read with a
+    // visible "okunamadı" marker, and the record's "taranmis" status brings a retry
     const dosya = await dosyaOku(o, "ana");
     const metin = dosya?.metin ?? "";
-    const taranmis = !metin && (dosya?.durum === "taranmis" || dosya?.durum === "buyuk");
+    const taranmis = dosya?.durum === "taranmis" || dosya?.durum === "buyuk";
     if (dosya && !metin) log(`Kamu İlan: ilan dosyası okunamadı (${o.kurum}): ${dosya.neden ?? dosya.durum}`);
     if (taranmis) taranmisSayisi++;
     const notlar: string[] = [];
@@ -259,12 +261,13 @@ export async function kamuIlanTara(secenekler: KamuIlanSecenekleri) {
     if (notlar.length) notluSayisi++;
     // A failed download gets the scanned note too: the scorer must know the text exists but was not read
     const govde = metin || (taranmis || !dosya ? TARANMIS_PDF_NOTU : okunamadiNotu(dosya.neden ?? dosya.durum));
-    // Notices first (they may cancel or change the ad), then the announcement; long
-    // texts are cut with an explicit "[… N karakter kısaltıldı]" note
+    // Notices first (they may cancel or change the ad), then the announcement. Both are
+    // kept whole; the class cap is the technical safety ceiling, past which a cut says
+    // "[… N karakter kısaltıldı]"
     const bolumler: Bolum[] = [
       // A notice quotes the announcement; it must not be merged into it as a near-duplicate
-      ...notlar.map((n) => ({ metin: n, oncelik: 10, tavan: 4_000, ayriTut: true })),
-      { metin: govde, oncelik: 20, tavan: 24_000, enAz: 12_000 },
+      ...notlar.map((n) => ({ metin: n, oncelik: 10, tavan: EK_TAVANI.ilan, ayriTut: true })),
+      { metin: govde, oncelik: 20, tavan: EK_TAVANI.ilan },
     ];
     const aciklama = aciklamaKur(bolumler);
     const kayit: EkKaydi = dosya
@@ -284,7 +287,7 @@ export async function kamuIlanTara(secenekler: KamuIlanSecenekleri) {
       yayinTarihi: o.bas?.toISOString(),
       sonBasvuru: o.bit?.toISOString(),
       // The `kod` link is session-bound, so the file record carries no URL
-      ham: { kurum: o.kurum, baslik: o.baslik, pdf: Boolean(metin), taranmis, duyuruNotu: notlar.length, ekler: [kayit], ekSurumu: 2 },
+      ham: { kurum: o.kurum, baslik: o.baslik, pdf: Boolean(metin), taranmis, duyuruNotu: notlar.length, ekler: [kayit], ekSurumu: 4 },
     });
   }
   if (notluSayisi) log(`Kamu İlan: ${notluSayisi} ilanın açıklamasına kurumun iptal/düzeltme duyurusu eklendi`);

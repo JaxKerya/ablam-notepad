@@ -8,21 +8,50 @@
 // No separate scan is made: for the ads picked here the source's own run is told they are
 // not known yet, so it reads them with its usual rules and pacing (kaynagiKos in ana.ts).
 // A better text replaces the stored one and the ad is flagged for re-scoring.
+//
+// Since 12.12.2026 an open ad is also read once more when its text was made under the old,
+// tighter limits (OKUMA_SURUMU): we had cut text we had already downloaded (a 17.8k
+// requirements PDF to 10k, ilan.gov.tr pages to 24k or 12k with no marker). Later the same
+// day every content cut was removed (only a ~1M-character safety ceiling is left), so texts
+// stored under the 60k window are read once more too.
 
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { duyuruEngeli, type FiltreProfili, type HamIlan, type Kaynak } from "../lib/kariyer";
+import { duyuruEngeli, ISKUR_KAMU_ISARETI, type FiltreProfili, type HamIlan, type Kaynak } from "../lib/kariyer";
 import { kaynakTarihi } from "./degerlendir";
 
-/** Sources that read an announcement's own page or file; the others carry their text in the list */
-const KAYNAKLAR = new Set<Kaynak>(["kamuilan", "iskurkamu", "yerelyonetim", "kariyerkapisi", "ilangov", "adalet"]);
+/**
+ * Sources that read an announcement's own page or file; the others carry their text in the
+ * list. Each reads an ad again once its id is left out of bilinenKimlikler: İŞKUR opens the
+ * detail page of any unknown ad its Kamu search lists, ÖSYM the page of any unknown notice
+ * in its 45-day window.
+ */
+const KAYNAKLAR = new Set<Kaynak>(["kamuilan", "iskurkamu", "yerelyonetim", "kariyerkapisi", "ilangov", "adalet", "osym", "iskur"]);
 
 const SAAT = 3_600_000;
 /** "Every day", with slack so that a run a little earlier than yesterday's still counts */
 const ARA_SAAT = 20;
 /** After a week of daily tries the file is not going to become readable */
 const EN_COK_DENEME = 7;
-/** Per source and run: retries share the source's detail limit with new ads */
-const EN_COK_ILAN = 5;
+/**
+ * Per source and run: retries share the source's detail limit with new ads. 15 (was 5) so
+ * the backlog of texts cut under the old limits clears within a day of hourly runs
+ */
+const EN_COK_ILAN = 15;
+/**
+ * Reading rules the stored texts were made under. 2 = 12.12.2026: 60k model window, 150k
+ * stored, per-class caps 60k/40k/40k/12k/8k, table-aware HTML and DOCX text. 3 = 12.12.2026
+ * later: no content cut (one ~1M-character safety ceiling), 40 files and 20 scans per ad,
+ * forms/regulations and XLSX read, spreadsheets taken by the sources. An open ad read under
+ * older rules is read once more (eskiKuralliMi); raise this with the next change that makes
+ * old texts worth reading again.
+ */
+const OKUMA_SURUMU = 3;
+/** Tries for a re-read under new rules: a source whose detail limit is full this run gets the ad another day */
+const EN_COK_SURUM_DENEMESI = 3;
+/** Stored lengths of the old caps (ilanMetni 12k, the 24k page and window cut, the 30k store) */
+const ESKI_SINIRLAR = new Set([12_000, 24_000, 30_000]);
+/** The marker every cut leaves (worker/kaynaklar/ekler.ts kes) */
+const KISALTMA_IZI = /karakter kısaltıldı\]/;
 /** Below this the text is a title echo or a note, not an announcement */
 const KISA_METIN = 400;
 
@@ -34,15 +63,36 @@ const KISA_METIN = 400;
 const OKUNAMADI_NOTU = /\[İlanın [^\]]*(?:metni okunamadı|dosyası okunamadı|indirilemedi; yalnız)/;
 /** No file to read; when one is added İŞKUR Kamu lists the ad under another id */
 const DOSYASIZ = "[İlanın dosyası yok;";
+/**
+ * İŞKUR Kamu's file over its 100 MB safety ceiling (iskurkamu.ts TAVAN_NOTU): the ceiling
+ * is deterministic, a daily retry would bring the same file over for nothing
+ */
+const TAVAN_USTU = "[İlanın dosyası güvenlik tavanının";
 
 /** An attachment that may be readable another day: not a size or format problem */
 function iyilesebilirEk(e: { durum?: string; tur?: string; neden?: string } | null): boolean {
   if (!e) return false;
   if (e.durum === "indirilemedi" || e.durum === "taranmis" || e.durum === "bos") return true;
+  // "sinir" (a per-ad safety ceiling of ekleriOku) and an unsupported XLSX are not retried
+  // here: under ekSurumu 4 both are deterministic and would come out the same every day;
+  // older texts with them are read once more through eskiKuralliMi (yeniKuralOkurMu).
   // A maintenance or refusal page served instead of the file
-  if (e.durum === "desteklenmiyor" && e.tur === "html") return true;
-  // 8-20 MB: goes to Claude only, so this is a failed call (over 20 MB never goes)
-  return e.durum === "buyuk" && /metin yolu/.test(e.neden ?? "");
+  // "buyuk" is not retried: belge.ts gives it only over the 100 MiB text-path ceiling or for a
+  // scan pdf.js cannot split into pages, both deterministic (big PDFs are split, 12.12.2026)
+  return e.durum === "desteklenmiyor" && e.tur === "html";
+}
+
+/**
+ * An attachment of a text stored under ekSurumu 3 (60k window) that the current rules read:
+ * one left out by a limit, in a format not read then, too large then, or a form/regulation,
+ * which were only listed. Personal-data lists ('kisisel') never count: they are not read.
+ */
+function yeniKuralOkurMu(e: { durum?: string; sinif?: string; neden?: string } | null): boolean {
+  if (!e || e.sinif === "kisisel") return false;
+  if (e.durum === "sinir" || e.durum === "desteklenmiyor" || e.durum === "buyuk") return true;
+  if (e.durum !== "atlandi") return false;
+  // İŞKUR Kamu skipped spreadsheet files by extension ("desteklenmeyen uzantı")
+  return e.sinif === "form" || e.sinif === "mevzuat" || /uzant/.test(e.neden ?? "");
 }
 
 interface TekrarSatiri {
@@ -53,12 +103,14 @@ interface TekrarSatiri {
   son_basvuru: string | null;
   gorulme: string;
   ham: Record<string, unknown> | null;
+  /** Picked because it was read under older rules (not because its text is missing) */
+  surumIcin?: boolean;
 }
 
 /** True when the stored (or freshly read) text does not stand for the whole announcement */
 export function metniEksikMi(kaynak: Kaynak, aciklama: string | null | undefined, ham: unknown): boolean {
   const metin = (aciklama ?? "").trim();
-  if (metin.startsWith(DOSYASIZ)) return false;
+  if (metin.startsWith(DOSYASIZ) || metin.startsWith(TAVAN_USTU)) return false;
   if (metin.length < KISA_METIN || OKUNAMADI_NOTU.test(metin)) return true;
   const h = (ham ?? {}) as { ekler?: unknown; ekSayisi?: unknown };
   // Yerel Yönetimler: the page is a one-paragraph summary, the announcement is the attachment
@@ -66,10 +118,50 @@ export function metniEksikMi(kaynak: Kaynak, aciklama: string | null | undefined
   return Array.isArray(h.ekler) && h.ekler.some(iyilesebilirEk);
 }
 
+/**
+ * True when the stored text was made under older reading rules and the source would now
+ * keep more of it: a text cut by a cap (with the marker, or ending exactly at an old cap
+ * without one), an attachment left out by a limit or in a format not read then, or an
+ * ilan.gov.tr ad stored before its attachments were read at all (no ekSurumu).
+ */
+export function eskiKuralliMi(kaynak: Kaynak, aciklama: string | null | undefined, ham: unknown): boolean {
+  const h = (ham ?? {}) as { ekler?: unknown; ekSurumu?: unknown };
+  // ekSurumu 4 = collected with no content cut (12.12.2026): only the safety ceiling, and
+  // that cut is logged as GUVENLIK_TAVANI; reading again would cut the same way
+  const surum = Number(h.ekSurumu);
+  if (surum >= 4) return false;
+  const metin = aciklama ?? "";
+  if (KISALTMA_IZI.test(metin)) return true;
+  if (surum === 3) {
+    // Collected under the 60k window: read again when something was cut or left out
+    // that is read now. Kariyer Kapısı always: its position block, quota lists and
+    // general-conditions text are built differently now. ilan.gov.tr and Yerel Yönetimler
+    // always too: files they take now (ilan.gov.tr's documents on other official hosts,
+    // Yerel Yönetimler's spreadsheets and ODF files) were not even candidates then, so
+    // ham.ekler holds no trace of them
+    if (kaynak === "kariyerkapisi" || kaynak === "ilangov" || kaynak === "yerelyonetim") return true;
+    return Array.isArray(h.ekler) && h.ekler.some(yeniKuralOkurMu);
+  }
+  if (ESKI_SINIRLAR.has(metin.length) || ESKI_SINIRLAR.has(metin.trim().length)) return true;
+  if (kaynak === "ilangov" && h.ekSurumu == null) return true;
+  // Kariyer Kapısı used to merge a position's own text into the qualifications PDF and cut it
+  // there (Tarım ve Orman 128) even when no marker survived
+  if (kaynak === "kariyerkapisi") return true;
+  // Older texts: an attachment the current rules read (the limits and formats changed)
+  return Array.isArray(h.ekler) && h.ekler.some(yeniKuralOkurMu);
+}
+
 /** Kariyer Kapısı's two requests can fail one by one; a text without its positions must not replace one with them */
 const pozisyonSayisi = (ham: unknown) => Number((ham as { pozisyonSayisi?: unknown } | null)?.pozisyonSayisi) || 0;
 
-const denemeler = (ham: TekrarSatiri["ham"]) => (ham?.yenidenOkuma ?? {}) as { sayi?: number; son?: string };
+const denemeler = (ham: TekrarSatiri["ham"]) =>
+  (ham?.yenidenOkuma ?? {}) as { sayi?: number; son?: string; surum?: number; surumSayi?: number };
+
+/** Due for one read under the current rules: not yet read under them, tries left */
+const surumuEski = (kaynak: Kaynak, r: TekrarSatiri) => {
+  const d = denemeler(r.ham);
+  return (d.surum ?? 0) < OKUMA_SURUMU && (d.surumSayi ?? 0) < EN_COK_SURUM_DENEMESI && eskiKuralliMi(kaynak, r.aciklama, r.ham);
+};
 
 /** Last time a source had nothing left to retry: the texts are not downloaded again every hour just to check */
 const sonBakis = new Map<Kaynak, number>();
@@ -86,10 +178,15 @@ export async function tekrarOkunacaklar(db: SupabaseClient, kaynak: Kaynak, filt
   if (!KAYNAKLAR.has(kaynak) || (sonBakis.get(kaynak) ?? 0) > esik) return hedef;
 
   const bugun = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Istanbul" }).format(new Date(simdi));
-  const { data, error } = await db
+  let sorgu = db
     .from("kariyer_ilanlar")
     .select("id, kaynak_id, baslik, aciklama, son_basvuru, gorulme, ham")
-    .eq("kaynak", kaynak)
+    .eq("kaynak", kaynak);
+  // İŞKUR: only Kamu ads (their text always starts with the marker, a failed read too).
+  // Rows left from the old private-sector term searches are never listed by the Kamu
+  // search again and are not scored; they would only take this source's retry places
+  if (kaynak === "iskur") sorgu = sorgu.like("aciklama", `${ISKUR_KAMU_ISARETI}%`);
+  const { data, error } = await sorgu
     .not("kaynak_id", "is", null)
     .is("kaldirildi", null)
     .or(`son_basvuru.is.null,son_basvuru.gte.${bugun}`)
@@ -98,20 +195,31 @@ export async function tekrarOkunacaklar(db: SupabaseClient, kaynak: Kaynak, filt
     .limit(300);
   if (error) throw new Error(`metinsiz ilanlar okunamadı: ${error.message}`);
 
-  const uygun = ((data ?? []) as TekrarSatiri[]).filter((r) => {
-    const d = denemeler(r.ham);
-    return (
-      (d.sayi ?? 0) < EN_COK_DENEME &&
-      new Date(d.son ?? r.gorulme).getTime() < esik &&
-      metniEksikMi(kaynak, r.aciklama, r.ham) &&
-      // Results notices and academic calls are dropped by their title; their text changes nothing
-      !duyuruEngeli({ kaynak, baslik: r.baslik }, filtre)
-    );
-  });
+  const uygun = ((data ?? []) as TekrarSatiri[])
+    .filter((r) => {
+      const d = denemeler(r.ham);
+      return (
+        new Date(d.son ?? r.gorulme).getTime() < esik &&
+        (((d.sayi ?? 0) < EN_COK_DENEME && metniEksikMi(kaynak, r.aciklama, r.ham)) || surumuEski(kaynak, r)) &&
+        // Results notices and academic calls are dropped by their title; their text changes nothing
+        !duyuruEngeli({ kaynak, baslik: r.baslik, ham: r.ham as HamIlan["ham"] }, filtre)
+      );
+    })
+    // A text that is missing outright before one that is only shorter than it could be
+    .map((r, sira) => ({ r, sira, eksik: metniEksikMi(kaynak, r.aciklama, r.ham) }))
+    .sort((a, b) => Number(b.eksik) - Number(a.eksik) || a.sira - b.sira)
+    .map(({ r, eksik }) => ({ ...r, surumIcin: !eksik }));
   if (uygun.length <= EN_COK_ILAN) sonBakis.set(kaynak, simdi);
 
   for (const r of uygun.slice(0, EN_COK_ILAN)) {
-    const ham = { ...(r.ham ?? {}), yenidenOkuma: { sayi: (denemeler(r.ham).sayi ?? 0) + 1, son: new Date(simdi).toISOString() } };
+    const d = denemeler(r.ham);
+    const yenidenOkuma = {
+      ...d,
+      sayi: (d.sayi ?? 0) + 1,
+      son: new Date(simdi).toISOString(),
+      ...(surumuEski(kaynak, r) ? { surumSayi: (d.surumSayi ?? 0) + 1 } : {}),
+    };
+    const ham = { ...(r.ham ?? {}), yenidenOkuma };
     const { error: h } = await db.from("kariyer_ilanlar").update({ ham }).eq("id", r.id);
     // An uncounted try could repeat every run; leave the ad for tomorrow instead
     if (h) continue;
@@ -134,10 +242,27 @@ export async function tekrarOkunanlariYaz(
     const eski = (r.aciklama ?? "").trim();
     const yeni = (i.aciklama ?? "").trim();
     const tamam = !metniEksikMi(i.kaynak, yeni, i.ham);
-    // Better = complete now, or clearly longer; never a much shorter text over a real one
-    const daha = tamam ? eski.length < KISA_METIN || yeni.length >= eski.length * 0.6 : yeni.length >= eski.length + 200;
+    // The source read it under the current rules: whatever came of it, this ad is not
+    // picked again for the rules alone
+    const yenidenOkuma = { ...denemeler(r.ham), surum: OKUMA_SURUMU };
+    // Better = complete now, or clearly longer; never a much shorter text over a real one.
+    // A text that was complete and is only read again under the new rules must not shrink
+    // much either: new limits keep more, so a far shorter text is a failed read
+    const daha = r.surumIcin
+      ? yeni !== eski && yeni.length >= eski.length * 0.8 && (tamam || yeni.length >= eski.length + 200)
+      : tamam
+        ? eski.length < KISA_METIN || yeni.length >= eski.length * 0.6
+        : yeni.length >= eski.length + 200;
     if (!daha || (pozisyonSayisi(r.ham) > 0 && pozisyonSayisi(i.ham) === 0)) {
-      log(`  metin yine okunamadı (${denemeler(r.ham).sayi}/${EN_COK_DENEME}): ${r.baslik.slice(0, 70)}`);
+      if (r.surumIcin) {
+        log(`  yeni kurallarla okunan metin eskisinden iyi değil, eskisi kaldı: ${r.baslik.slice(0, 70)} (${eski.length} -> ${yeni.length} karakter)`);
+      } else {
+        log(`  metin yine okunamadı (${denemeler(r.ham).sayi}/${EN_COK_DENEME}): ${r.baslik.slice(0, 70)}`);
+      }
+      if ((denemeler(r.ham).surum ?? 0) < OKUMA_SURUMU) {
+        const { error: h } = await db.from("kariyer_ilanlar").update({ ham: { ...(r.ham ?? {}), yenidenOkuma } }).eq("id", r.id);
+        if (h) log(`  okuma sürümü yazılamadı (${r.baslik.slice(0, 60)}): ${h.message}`);
+      }
       continue;
     }
     const sonBasvuru = r.son_basvuru ? undefined : kaynakTarihi(i.sonBasvuru);
@@ -145,7 +270,7 @@ export async function tekrarOkunanlariYaz(
       .from("kariyer_ilanlar")
       .update({
         aciklama: yeni,
-        ham: { ...(r.ham ?? {}), ...((i.ham as Record<string, unknown> | undefined) ?? {}), yenidenOkuma: r.ham?.yenidenOkuma },
+        ham: { ...(r.ham ?? {}), ...((i.ham as Record<string, unknown> | undefined) ?? {}), yenidenOkuma },
         ...(sonBasvuru ? { son_basvuru: sonBasvuru } : {}),
         // No text at all = the detail page never opened, so the title may be made from the
         // address (Yerel Yönetimler) and the institution and city missing
