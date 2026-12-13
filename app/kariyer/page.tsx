@@ -12,17 +12,11 @@ import {
   CircleCheckBig,
   ListChecks,
   Loader2,
-  Plus,
-  RefreshCw,
-  RotateCcw,
   Send,
-  Sparkles,
   ThumbsDown,
   ThumbsUp,
-  Trash2,
   TriangleAlert,
   UserRound,
-  X,
 } from "lucide-react";
 import { supabase } from "@/lib/supabase-browser";
 import { useToast } from "@/components/Toast";
@@ -32,7 +26,6 @@ import {
   BOS_KISISEL,
   BOS_PROFIL,
   kisiselDogrula,
-  SERTIFIKA_ETIKETI,
   type KisiselBilgiler,
   kalanGun,
   KARIYER_ACIK,
@@ -54,7 +47,6 @@ import {
   tarihMetni,
   type BasvuruDurumu,
   type GeriBildirim,
-  type ProfilOnerisi,
   type KariyerProfili,
   type Karar,
   type Risk,
@@ -1820,651 +1812,285 @@ function EylemDugmesi({
 
 // ---------------------------------------------------------------- profil
 
+/** Short chip labels for the certificate toggles (SERTIFIKA_ETIKETI is the long form the scorer sees) */
+const BELGE_KISA: Record<keyof KisiselBilgiler["sertifikalar"], string> = {
+  bilgisayar: "Bilgisayar işletmenliği",
+  transkriptBilgisayar: "Transkriptte bilgisayar dersi",
+  daktilo: "Daktilo / klavye",
+  ozelGuvenlik: "Özel güvenlik kartı",
+  ilkYardim: "İlk yardım",
+};
+
+/** "B, A2" -> ["B", "A2"]; used for the comma-separated text fields */
+const virgulleAyir = (s: string) => s.split(",").map((x) => x.trim()).filter(Boolean);
+
+/** "78,5" -> 78.5, "" -> null, "abc" -> NaN (kisiselDogrula turns NaN and out-of-range into null) */
+const sayiOku = (s: string) => {
+  const t = s.trim().replace(",", ".");
+  return t ? Number(t) : null;
+};
+const sayiMetni = (n: number | null) => (n === null ? "" : String(n).replace(".", ","));
+
+/** A failed function (timeout, gateway) answers with HTML: never surface a JSON parse error */
+const jsonOku = (res: Response) => res.json().catch(() => null);
+
+/** fetch rejects with a browser-language TypeError ("Failed to fetch", "Load failed") when offline */
+const hataMetni = (err: unknown) =>
+  err instanceof TypeError ? "Bağlantı kurulamadı. İnternetini kontrol edip yeniden dene." : (err as Error).message;
+
+/** Set when flagging old ads for re-scoring failed; the next save of any kind retries it */
+const YENIDEN_BEKLIYOR = "kariyer-yeniden-bekliyor";
+
 /**
- * Tek kayıt noktası. "Profili çıkar" yalnızca gösterir; "Kaydet" metni, profili
- * ve şartları birlikte yazar. Önceki sürümde çıkarma da kaydediyordu ve ablam
- * "kaydettim mi?" diye ikilemde kalıyordu. Kaydedilmemiş değişiklik varsa
- * düğmenin üstünde yazıyor; yoksa düğme sönük.
+ * One screen, one save button (simplified 13.12.2026). Saving re-reads the "about you" text
+ * with the model only when the text changed or no profile exists yet, so there is no separate
+ * "create profile" step and no list editor. Fields that rarely matter (high school, other KPSS
+ * scores, keyboard, residence, shift work, remote work...) are off the screen, but their stored values
+ * are kept and still reach the scorer. When the profile changes, the last 7 days' scored ads
+ * are flagged for re-scoring automatically (non-destructive: scores and sent-mail flags stay
+ * until the worker re-scores them).
  */
-function ProfilEkrani({ satir, onKaydedildi }: { satir: ProfilSatiri | null; onKaydedildi: () => void }) {
+function ProfilEkrani({ satir, onKaydedildi }: { satir: ProfilSatiri | null; onKaydedildi: () => Promise<void> | void }) {
   const { addToast } = useToast();
+  const kayitliProfil = satir?.profil ?? BOS_PROFIL;
+  const kayitliKisisel = kisiselDogrula(kayitliProfil.kisisel ?? BOS_KISISEL);
+  const kayitliMetin = (satir?.serbest_metin ?? "").trim();
+  const kayitliSehirler = sehirleriDogrula(satir?.sehirler ?? []);
+  const kayitliEposta = (satir?.bildirim_eposta ?? "").trim();
+  const profilYok = profilBosMu(satir?.profil);
+
   const [metin, setMetin] = useState(satir?.serbest_metin ?? "");
-  const [profil, setProfil] = useState<KariyerProfili>(satir?.profil ?? BOS_PROFIL);
-  const [oneriler, setOneriler] = useState<ProfilOnerisi[]>([]);
-  const [sehirler, setSehirler] = useState<string[]>(satir?.sehirler ?? []);
-  const [uzaktan, setUzaktan] = useState(satir?.uzaktan_olur ?? true);
+  const [kisisel, setKisisel] = useState<KisiselBilgiler>(kayitliKisisel);
+  // Free-text fields keep their raw text while typing; parsed on every render for compare and save
+  const [boyMetni, setBoyMetni] = useState(sayiMetni(kayitliKisisel.boyCm));
+  const [kiloMetni, setKiloMetni] = useState(sayiMetni(kayitliKisisel.kiloKg));
+  const [ehliyetMetni, setEhliyetMetni] = useState(kayitliKisisel.ehliyetSiniflari.join(", "));
+  const [belgeMetni, setBelgeMetni] = useState(kayitliKisisel.digerSertifikalar.join(", "));
+  const [sehirMetni, setSehirMetni] = useState(kayitliSehirler.join(", "));
   const [eposta, setEposta] = useState(satir?.bildirim_eposta ?? "");
-  const [cikariliyor, setCikariliyor] = useState(false);
   const [kaydediliyor, setKaydediliyor] = useState(false);
-  const [sifirlaniyor, setSifirlaniyor] = useState(false);
-  const [yenidenSayi, setYenidenSayi] = useState<number | null>(null);
-  const [yenideniliyor, setYenideniliyor] = useState(false);
 
-  // Kaydedilmiş profil varsa: son 7 günün kaç ilanı yeniden puanlanabilir (düğme sayıyı gösterir)
-  useEffect(() => {
-    if (!satir?.profil || profilBosMu(satir.profil)) return;
-    queueMicrotask(async () => {
-      const res = await fetch("/api/kariyer/yeniden-degerlendir").catch(() => null);
-      const data = res?.ok ? await res.json() : null;
-      setYenidenSayi(typeof data?.sayi === "number" ? data.sayi : null);
-    });
-  }, [satir]);
+  const set = <K extends keyof KisiselBilgiler>(alan: K, v: KisiselBilgiler[K]) => setKisisel((d) => ({ ...d, [alan]: v }));
 
-  /**
-   * Paralı, o yüzden onaylı: son 7 günün puanları silinir, tarayıcı yeni profille yeniden puanlar.
-   * No dollar figure in the prompt: this screen is the user's. "Tüm ilanları temizle" was
-   * removed from this tab (09.12.2026): mass deletes go through SQL the developer runs.
-   */
-  const yenidenPuanla = async () => {
-    if (yenideniliyor || !yenidenSayi) return;
-    if (!window.confirm(`Son 7 günün ${yenidenSayi} ilanı yeni profiline göre yeniden puanlanacak; sonuçlar sonraki taramalarda gelir. Geri bildirim verdiklerin korunur. Devam?`)) return;
-    setYenideniliyor(true);
-    try {
-      const res = await fetch("/api/kariyer/yeniden-degerlendir", { method: "POST" });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data?.hata ?? "Başlatılamadı.");
-      addToast(`${data.sifirlanan} ilan sıraya alındı — uyumları sonraki taramalarda yeniden hesaplanacak`, "success");
-      setYenidenSayi(0);
-    } catch (err) {
-      addToast((err as Error).message, "error");
-    } finally {
-      setYenideniliyor(false);
-    }
-  };
-  // Her çıkarmada artıyor; liste alanları key ile sıfırlanıyor
-  const [surum, setSurum] = useState(0);
+  const okunan = kisiselDogrula({
+    ...kisisel,
+    boyCm: sayiOku(boyMetni),
+    kiloKg: sayiOku(kiloMetni),
+    ehliyetSiniflari: virgulleAyir(ehliyetMetni),
+    digerSertifikalar: virgulleAyir(belgeMetni),
+  });
+  // A licence is held or not: the "preparing for" class and its expected date were dropped
+  // (owner, 13.12.2026), so a save clears any stored value instead of keeping it hidden
+  const yeniKisisel: KisiselBilgiler = { ...okunan, ehliyetHazirlik: "", ehliyetTahmini: "" };
+  const boyHatali = boyMetni.trim() !== "" && yeniKisisel.boyCm === null;
+  const kiloHatali = kiloMetni.trim() !== "" && yeniKisisel.kiloKg === null;
+  const yeniSehirler = sehirleriDogrula(virgulleAyir(sehirMetni));
 
-  // Kaydedilmiş hâlin anlık görüntüsü — "değişiklik var mı" bununla kıyaslanıyor
-  const kayitli = useMemo(
-    () =>
-      JSON.stringify({
-        metin: satir?.serbest_metin ?? "",
-        profil: satir?.profil ?? BOS_PROFIL,
-        sehirler: satir?.sehirler ?? [],
-        uzaktan: satir?.uzaktan_olur ?? true,
-        eposta: satir?.bildirim_eposta ?? "",
-      }),
-    [satir]
-  );
-  const simdiki = JSON.stringify({ metin, profil, sehirler, uzaktan, eposta });
-  const degisti = simdiki !== kayitli;
-  const bos = profilBosMu(profil);
-
-  const cikar = async () => {
-    if (cikariliyor) return;
-    setCikariliyor(true);
-    try {
-      const res = await fetch("/api/kariyer/profil", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ serbestMetin: metin }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data?.hata ?? "Profil çıkarılamadı.");
-      // The model never returns the personal facts; keep what she typed in
-      setProfil(profil.kisisel ? { ...data.profil, kisisel: profil.kisisel } : data.profil);
-      setOneriler(data.oneriler ?? []);
-      setSurum((n) => n + 1);
-    } catch (err) {
-      addToast((err as Error).message, "error");
-    } finally {
-      setCikariliyor(false);
-    }
-  };
+  const metinDegisti = metin.trim() !== kayitliMetin;
+  const kisiselDegisti = JSON.stringify(yeniKisisel) !== JSON.stringify(kayitliKisisel);
+  const sehirlerDegisti = JSON.stringify(yeniSehirler) !== JSON.stringify(kayitliSehirler);
+  // "Changed?" compares against what was last saved here too: if the refetch after a save
+  // fails, the old row must not re-enable the button (a second press would extract again)
+  const simdiki = JSON.stringify([metin.trim(), yeniKisisel, yeniSehirler, eposta.trim()]);
+  const [sonKayit, setSonKayit] = useState<string | null>(null);
+  const degisti = simdiki !== (sonKayit ?? JSON.stringify([kayitliMetin, kayitliKisisel, kayitliSehirler, kayitliEposta]));
+  const okumaGerekli = metinDegisti || profilYok;
+  const metinKisa = okumaGerekli && metin.trim().length < 20;
+  const engel = metinKisa
+    ? metin.trim().length === 0
+      ? "Önce kendini birkaç cümleyle anlat."
+      : `Biraz daha anlat: ${20 - metin.trim().length} harf daha.`
+    : boyHatali || kiloHatali
+      ? "Boy ve kiloyu yalnız sayıyla yaz."
+      : null;
 
   const kaydet = async () => {
-    if (kaydediliyor) return;
+    if (kaydediliyor || engel || !degisti) return;
     setKaydediliyor(true);
     try {
+      let profil: KariyerProfili = kayitliProfil;
+      if (okumaGerekli) {
+        const res = await fetch("/api/kariyer/profil", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ serbestMetin: metin }),
+        });
+        const data = await jsonOku(res);
+        if (!res.ok || !data?.profil) throw new Error(data?.hata ?? "Yazdıkların okunamadı. Biraz sonra yeniden dene.");
+        profil = data.profil;
+      }
       const res = await fetch("/api/kariyer/profil", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           serbestMetin: metin,
-          profil,
-          sehirler,
-          uzaktanOlur: uzaktan,
+          profil: { ...profil, kisisel: yeniKisisel },
+          // Sending cities re-opens the city-filter eliminations: only when they changed
+          ...(sehirlerDegisti ? { sehirler: yeniSehirler } : {}),
           bildirimEposta: eposta,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data?.hata ?? "Kaydedilemedi.");
-      addToast(
-        data.sifirlanan
-          ? `Kaydedildi — şehir süzgecine takılan ${data.sifirlanan} ilana yeni şartlarla yeniden bakılacak`
-          : "Kaydedildi — bir sonraki taramada bu profil kullanılacak",
-        "success"
-      );
-      onKaydedildi();
+      const data = await jsonOku(res);
+      if (!res.ok) throw new Error(data?.hata ?? "Kaydedilemedi. Biraz sonra yeniden dene.");
+
+      // The profile itself changed: older scores belong to the old profile. Flagging is free
+      // and keeps every score until the worker replaces it.
+      setSonKayit(simdiki);
+      let yeniden = 0;
+      let yenidenHata = "";
+      const bekleyen = localStorage.getItem(YENIDEN_BEKLIYOR) === "1";
+      if ((!profilYok && (metinDegisti || kisiselDegisti)) || bekleyen) {
+        try {
+          const r = await fetch("/api/kariyer/yeniden-degerlendir", { method: "POST" });
+          const d = await jsonOku(r);
+          if (!r.ok) throw new Error(d?.hata ?? "sunucu yanıt vermedi");
+          yeniden = typeof d?.sifirlanan === "number" ? d.sifirlanan : 0;
+          localStorage.removeItem(YENIDEN_BEKLIYOR);
+        } catch (err) {
+          yenidenHata = hataMetni(err);
+          localStorage.setItem(YENIDEN_BEKLIYOR, "1");
+        }
+      }
+      if (yenidenHata) {
+        addToast(`Kaydedildi, ama eski ilanlar yeniden puanlanmaya alınamadı (${yenidenHata}). Bir dahaki kayıtta yeniden denenecek.`, "error");
+      } else {
+        const ekler = [
+          yeniden ? `son 7 günün ${yeniden} ilanı yeni bilgilerinle yeniden puanlanacak` : "",
+          data?.sifirlanan ? `şehir süzgecine takılan ${data.sifirlanan} ilana yeniden bakılacak` : "",
+        ].filter(Boolean);
+        addToast(ekler.length ? `Kaydedildi: ${ekler.join("; ")}` : "Kaydedildi", "success");
+      }
+      // Wait for the fresh row so the button cannot be pressed again on the old one
+      await onKaydedildi();
     } catch (err) {
-      addToast((err as Error).message, "error");
+      addToast(hataMetni(err), "error");
     } finally {
       setKaydediliyor(false);
     }
   };
 
-  /**
-   * Profili baştan kurmak için: metin, profil ve şehirler silinir.
-   * E-posta ve "uzaktan olur" kalır — kimlik bilgisi, profil değil. İlanlar ve
-   * eşleşmeler de kalır; sıfırlama "beni yeniden anlat" demek, "geçmişi sil" değil.
-   */
-  const sifirla = async () => {
-    if (sifirlaniyor) return;
-    if (!window.confirm("Profil silinecek: anlattığın metin, çıkarılan profil ve şehirler. İlanlar ve eşleşmeler kalır. Devam?")) return;
-    setSifirlaniyor(true);
-    try {
-      const res = await fetch("/api/kariyer/profil", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ serbestMetin: "", profil: BOS_PROFIL, sehirler: [] }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data?.hata ?? "Sıfırlanamadı.");
-      addToast("Profil sıfırlandı — yeni profil kaydedilene kadar ilan aranmaz", "success");
-      onKaydedildi();
-    } catch (err) {
-      addToast((err as Error).message, "error");
-    } finally {
-      setSifirlaniyor(false);
-    }
-  };
-
-  /** Öneriyi "kabul edeceğin işler"e ekler/çıkarır */
-  const oneriyiDegistir = (is: string) => {
-    const varMi = profil.kabulEder.includes(is);
-    setProfil({ ...profil, kabulEder: varMi ? profil.kabulEder.filter((x) => x !== is) : [...profil.kabulEder, is] });
-    setSurum((n) => n + 1);
-  };
-
   const kartSinifi = "rounded-2xl bg-[var(--k-card)] p-4 ring-1 ring-[var(--k-hair)]";
   const baslikSinifi = "text-[15px] font-semibold text-[var(--k-t1)]";
   const aciklamaSinifi = "mt-1 text-[13px] leading-5 text-[var(--k-t2)]";
+  const hataSinifi = "mt-1 block text-[12px] text-rose-300";
+  const aktif = degisti && !engel;
 
   return (
     <div className="animate-fade-in space-y-3 motion-reduce:animate-none">
       <section className={kartSinifi}>
-        <h2 className={baslikSinifi}>1 · Kendini anlat</h2>
-        <p className={aciklamaSinifi}>
-          Eğitimin, yaptığın işler, bildiğin programlar, ne istediğin, ne istemediğin — kendi cümlelerinle.
-          Şehri aşağıda ayrıca soruyoruz.
-        </p>
+        <h2 className={baslikSinifi}>Kendini anlat</h2>
+        <p className={aciklamaSinifi}>Okulun, bölümün, nasıl bir iş istediğin, ne istemediğin. Kendi cümlelerinle.</p>
         <textarea
           value={metin}
           onChange={(e) => setMetin(e.target.value)}
-          rows={6}
+          rows={5}
           aria-label="Kendini anlat"
-          placeholder="Örn: Grafik tasarım mezunuyum, 3 yıl ajansta çalıştım, Photoshop ve Illustrator bilirim. Tasarım ya da sosyal medya işi arıyorum; satış istemem…"
-          className={`mt-3 w-full resize-y rounded-xl border border-white/[0.08] bg-[var(--surface)] p-3.5 text-[13.5px] leading-relaxed text-[var(--k-t1)] placeholder-[var(--k-t3)] ${GIRDI_ODAK}`}
+          placeholder="Örn: Büro yönetimi önlisans mezunuyum. Masa başı memurluk istiyorum; zabıta ya da gece vardiyası istemem."
+          className={`mt-3 w-full resize-y rounded-xl border border-white/[0.08] bg-[var(--surface)] p-3.5 text-base leading-relaxed text-[var(--k-t1)] placeholder-[var(--k-t3)] sm:text-[13.5px] ${GIRDI_ODAK}`}
         />
-        <button
-          onClick={cikar}
-          disabled={cikariliyor || metin.trim().length < 20}
-          aria-describedby={!cikariliyor && metin.trim().length < 20 ? "kariyer-anlat-ipucu" : undefined}
-          className={`mt-3 flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-[var(--accent)] px-5 text-[13px] font-medium text-[var(--background)] transition-colors hover:bg-[var(--accent-light)] disabled:cursor-not-allowed disabled:opacity-40 ${ODAK}`}
-        >
-          {cikariliyor ? <Loader2 size={14} className="motion-safe:animate-spin" aria-hidden /> : <Sparkles size={14} aria-hidden />}
-          {cikariliyor ? "Okuyorum..." : bos ? "Yazdıklarımdan profil oluştur" : "Yazdıklarımdan yeniden oluştur"}
-        </button>
-        {/* Why the button is dim: the 20-character minimum was never said */}
-        {!cikariliyor && metin.trim().length < 20 && (
-          <p id="kariyer-anlat-ipucu" className="mt-1.5 text-center text-[12px] text-[var(--k-t3)]">
-            {metin.trim().length === 0
-              ? "Önce birkaç cümle yaz, sonra bu düğme açılır."
-              : `Biraz daha anlat: ${20 - metin.trim().length} harf daha yazınca düğme açılır.`}
+        {!metinDegisti && kayitliProfil.ozet ? (
+          <p className="mt-2 text-[12.5px] leading-5 text-[var(--k-t2)]">
+            <span className="font-medium text-[var(--k-t1)]">Seni şöyle anladım:</span> {kayitliProfil.ozet}
           </p>
-        )}
+        ) : metinDegisti && !metinKisa ? (
+          <p className="mt-2 text-[12px] text-[var(--k-t3)]">Kaydedince yazdıkların yeniden okunur.</p>
+        ) : null}
       </section>
 
-      {!bos && (
-        <section key={surum} className={kartSinifi}>
-          <h2 className={baslikSinifi}>2 · Seni şöyle anladım</h2>
-          <p className={aciklamaSinifi}>İlanlar buna göre sıralanıyor. Yanlış ya da eksik varsa doğrudan düzelt — her satır bir madde.</p>
-          <div className="mt-4 space-y-4">
-            <Alan etiket="Özet">
-              <textarea value={profil.ozet} onChange={(e) => setProfil({ ...profil, ozet: e.target.value })} rows={2} className={girdiSinifi} />
-            </Alan>
-            <ListeAlani etiket="Yapabildiğin işler" deger={profil.yapabildigi} onChange={(v) => setProfil({ ...profil, yapabildigi: v })} />
-            <ListeAlani etiket="Kabul edeceğin işler" deger={profil.kabulEder} onChange={(v) => setProfil({ ...profil, kabulEder: v })} />
-
-            {oneriler.length > 0 && (
-              <div className="rounded-xl bg-[var(--accent)]/[0.06] p-3.5">
-                <p className="text-[13px] leading-5 text-[var(--k-t2)]">
-                  <span className="font-medium text-[var(--accent-light)]">Bunlar da uyabilir.</span> Tıkladığın &quot;kabul
-                  edeceğin işler&quot;e eklenir; tıklamadığın yok sayılır.
-                </p>
-                <div className="mt-2.5 flex flex-wrap gap-2">
-                  {oneriler.map((o) => {
-                    const secili = profil.kabulEder.includes(o.is);
-                    return (
-                      <button key={o.is} type="button" onClick={() => oneriyiDegistir(o.is)} title={o.neden} aria-pressed={secili} className={cipSinifi(secili)}>
-                        {secili ? <Check size={12} aria-hidden /> : <Plus size={12} aria-hidden />}
-                        {o.is}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            <ListeAlani etiket="İstemediklerin" deger={profil.istemez} onChange={(v) => setProfil({ ...profil, istemez: v })} />
-            <ListeAlani etiket="Güçlü yanların" deger={profil.guclu} onChange={(v) => setProfil({ ...profil, guclu: v })} />
-
-            {/* The search-terms editor was here. Since 08.12.2026 only official public-sector
-                sites are read, and they are read whole: nothing searches by term any more. */}
-          </div>
-        </section>
-      )}
-
       <section className={kartSinifi}>
-        <h2 className={baslikSinifi}>{bos ? "2" : "3"} · Nerede, nasıl çalışırsın</h2>
-        <p className={aciklamaSinifi}>Bunlar kesin süzgeç: uymayan ilana hiç bakılmaz.</p>
+        <h2 className={baslikSinifi}>Bilgilerin</h2>
+        <p className={aciklamaSinifi}>İlanların yaş, boy, ehliyet ve belge şartları bunlarla karşılaştırılır. Bilmediğini boş bırak.</p>
         <div className="mt-4 space-y-4">
-          <Alan etiket="Şehirler" aciklama="Birden fazla olabilir. Boş bırakırsan her yer." sarmalama={false}>
-            <EtiketGirdisi deger={sehirler} onChange={(v) => setSehirler(sehirleriDogrula(v))} placeholder="Şehir yaz, Ekle'ye bas" />
-          </Alan>
-          <label className="flex min-h-12 cursor-pointer items-center gap-3 rounded-xl bg-[var(--surface)] px-3.5 py-2">
+          <div className="grid grid-cols-2 gap-3">
+            <div className="col-span-2 sm:col-span-1">
+              <Alan etiket="Doğum tarihi">
+                <input type="date" value={kisisel.dogumTarihi} onChange={(e) => set("dogumTarihi", e.target.value)} className={girdiSinifi} />
+              </Alan>
+            </div>
+            <div className="col-span-2 sm:col-span-1">
+              <Alan etiket="Ehliyet sınıfın">
+                <input value={ehliyetMetni} onChange={(e) => setEhliyetMetni(e.target.value)} placeholder="Örn. B · yoksa boş bırak" className={girdiSinifi} />
+              </Alan>
+            </div>
+            <Alan etiket="Boy (cm)">
+              <input value={boyMetni} onChange={(e) => setBoyMetni(e.target.value)} inputMode="numeric" placeholder="Örn. 165" aria-invalid={boyHatali} className={girdiSinifi} />
+              {boyHatali && <span className={hataSinifi}>Santimetre yaz: 165 gibi</span>}
+            </Alan>
+            <Alan etiket="Kilo (kg)">
+              <input value={kiloMetni} onChange={(e) => setKiloMetni(e.target.value)} inputMode="decimal" placeholder="Örn. 58" aria-invalid={kiloHatali} className={girdiSinifi} />
+              {kiloHatali && <span className={hataSinifi}>Kilogram yaz: 58 gibi</span>}
+            </Alan>
+          </div>
+          <div role="group" aria-labelledby="profil-belgeler" aria-describedby="profil-belgeler-aciklama">
+            <p id="profil-belgeler" className="mb-0.5 text-[13px] font-medium text-[var(--k-t1)]">Belgelerin</p>
+            <p id="profil-belgeler-aciklama" className="mb-2 text-[12px] text-[var(--k-t3)]">Olanlara dokun. Belge isteyen ilan elenmez, yalnız uyarı çıkar.</p>
+            <div className="flex flex-wrap gap-2">
+              {(Object.keys(BELGE_KISA) as (keyof KisiselBilgiler["sertifikalar"])[]).map((anahtar) => {
+                const var_ = kisisel.sertifikalar[anahtar] === "var";
+                // Turning a chip off goes back to what was stored ("yok" from the old form stays "yok")
+                const kapali = kayitliKisisel.sertifikalar[anahtar] === "yok" ? "yok" : "";
+                return (
+                  <button
+                    key={anahtar}
+                    type="button"
+                    aria-pressed={var_}
+                    onClick={() => set("sertifikalar", { ...kisisel.sertifikalar, [anahtar]: var_ ? kapali : "var" })}
+                    className={cipSinifi(var_)}
+                  >
+                    {var_ && <Check size={12} aria-hidden />}
+                    {BELGE_KISA[anahtar]}
+                  </button>
+                );
+              })}
+            </div>
             <input
-              type="checkbox"
-              checked={uzaktan}
-              onChange={(e) => setUzaktan(e.target.checked)}
-              className={`h-5 w-5 flex-shrink-0 accent-[var(--accent)] ${ODAK}`}
+              value={belgeMetni}
+              onChange={(e) => setBelgeMetni(e.target.value)}
+              aria-label="Başka belgelerin"
+              placeholder="Başka belge varsa yaz (SRC, psikoteknik…)"
+              className={`${girdiSinifi} mt-2`}
             />
-            <span className="min-w-0">
-              <span className="block text-[13px] text-[var(--k-t1)]">Uzaktan (evden) çalışmaya açığım</span>
-              <span className="block text-[12px] text-[var(--k-t3)]">Başka şehirdeki ilan uzaktansa yine gösterilir</span>
-            </span>
-          </label>
-          <Alan etiket="E-posta" aciklama="Sana çok uygun ilanlar ve akşam özeti buraya gelir.">
-            <input value={eposta} onChange={(e) => setEposta(e.target.value)} type="email" placeholder="sen@ornek.com" className={girdiSinifi} />
-          </Alan>
+          </div>
         </div>
       </section>
 
       <section className={kartSinifi}>
-        <h2 className={baslikSinifi}>{bos ? "3" : "4"} · Kesin bilgilerin</h2>
-        <p className={aciklamaSinifi}>
-          İlanların boy, yaş, ehliyet ve sertifika şartlarını bunlarla biz karşılaştırırız. Boş bıraktığın soru ilan kartında
-          &quot;kontrol et&quot; olarak kalır.
-        </p>
-        <KisiselBilgilerFormu deger={profil.kisisel ?? BOS_KISISEL} onChange={(k) => setProfil({ ...profil, kisisel: k })} />
+        <h2 className={baslikSinifi}>Şehir ve e-posta</h2>
+        <div className="mt-3 space-y-4">
+          <Alan etiket="Şehirler" aciklama="Virgülle ayır. Boş bırakırsan her yer.">
+            <input value={sehirMetni} onChange={(e) => setSehirMetni(e.target.value)} placeholder="Örn. İstanbul, Kocaeli" className={girdiSinifi} />
+          </Alan>
+          <Alan etiket="E-posta" aciklama="Sana çok uygun ilanlar buraya gelir.">
+            <input value={eposta} onChange={(e) => setEposta(e.target.value)} type="email" placeholder="Örn. ad@ornek.com" className={girdiSinifi} />
+          </Alan>
+        </div>
       </section>
 
       <div className="glass sticky bottom-4 z-10 rounded-2xl p-2 shadow-lg shadow-black/20 ring-1 ring-[var(--k-hair)]">
-        {degisti && !bos && <p className="mb-1.5 text-center text-[12px] text-amber-200/85">Kaydedilmemiş değişiklik var</p>}
+        {(engel || degisti) && (
+          <p id="profil-kaydet-ipucu" aria-live="polite" className={`mb-1.5 text-center text-[12px] ${engel ? "text-[var(--k-t2)]" : "text-amber-200/85"}`}>
+            {engel ?? "Kaydedilmemiş değişiklik var"}
+          </p>
+        )}
         <button
           onClick={kaydet}
-          disabled={kaydediliyor || bos || !degisti}
+          disabled={kaydediliyor || !aktif}
+          aria-describedby={engel || degisti ? "profil-kaydet-ipucu" : undefined}
           className={`flex h-12 w-full items-center justify-center gap-2 rounded-xl px-5 text-[13.5px] transition-colors disabled:cursor-not-allowed ${ODAK} ${
-            bos
-              ? "bg-white/[0.06] text-[var(--k-t2)]"
-              : degisti
-                ? "bg-[var(--accent)] font-medium text-[var(--background)] hover:bg-[var(--accent-light)] disabled:opacity-70"
-                : "bg-white/[0.06] text-[var(--k-t2)]"
+            aktif
+              ? "bg-[var(--accent)] font-medium text-[var(--background)] hover:bg-[var(--accent-light)] disabled:opacity-70"
+              : "bg-white/[0.06] text-[var(--k-t2)]"
           }`}
         >
-          {kaydediliyor ? <Loader2 size={14} className="motion-safe:animate-spin" aria-hidden /> : !bos && !degisti ? <Check size={14} aria-hidden /> : null}
-          {bos ? "Önce profilini oluştur" : degisti ? "Değişiklikleri kaydet" : "Kaydedildi"}
+          {kaydediliyor ? <Loader2 size={14} className="motion-safe:animate-spin" aria-hidden /> : !degisti && !profilYok ? <Check size={14} aria-hidden /> : null}
+          {kaydediliyor ? (okumaGerekli ? "Okuyorum ve kaydediyorum…" : "Kaydediliyor…") : degisti || (profilYok && !sonKayit) ? "Kaydet" : "Kaydedildi"}
         </button>
       </div>
-
-      {satir?.profil && !profilBosMu(satir.profil) && (
-        <details className="group">
-          <summary
-            className={`flex h-11 cursor-pointer list-none items-center justify-center gap-1.5 rounded-xl text-[13px] text-[var(--k-t2)] transition-colors hover:text-[var(--k-t1)] ${ODAK}`}
-          >
-            Diğer işlemler
-            <ChevronDown size={14} aria-hidden className="transition-transform duration-150 group-open:rotate-180 motion-reduce:transition-none" />
-          </summary>
-          <div className="mt-1 space-y-1.5">
-            <IslemSatiri
-              onClick={yenidenPuanla}
-              disabled={yenideniliyor || !yenidenSayi || degisti}
-              title={degisti ? "Önce kaydet" : "Profil değiştiyse eski uyum sonuçları eski profile ait; bu düğme onları yeniden hesaplatır"}
-              yukleniyor={yenideniliyor}
-              Ikon={RefreshCw}
-              baslik={`Son 7 günün uyumunu yeniden hesapla${yenidenSayi ? ` (${yenidenSayi})` : ""}`}
-              aciklama="Profilini değiştirdiysen eski ilanları yeni profile göre yeniden sıralar."
-            />
-            <IslemSatiri
-              onClick={sifirla}
-              disabled={sifirlaniyor}
-              yukleniyor={sifirlaniyor}
-              Ikon={RotateCcw}
-              yikici
-              baslik="Profili sıfırla"
-              aciklama="Anlattığın metin, profil ve şehirler silinir; ilanlar kalır."
-            />
-          </div>
-        </details>
-      )}
     </div>
   );
 }
 
-/** Full-width row button inside "Diğer işlemler": icon + title + one-line explanation */
-function IslemSatiri({
-  onClick,
-  disabled,
-  title,
-  yukleniyor,
-  Ikon,
-  baslik,
-  aciklama,
-  yikici = false,
-  ikonSinifi = "text-[var(--k-t2)]",
-}: {
-  onClick: () => void;
-  disabled: boolean;
-  title?: string;
-  yukleniyor: boolean;
-  Ikon: typeof Trash2;
-  baslik: string;
-  aciklama: string;
-  yikici?: boolean;
-  ikonSinifi?: string;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      disabled={disabled}
-      title={title}
-      className={`flex min-h-12 w-full items-center gap-3 rounded-xl bg-white/[0.03] px-3 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-        yikici ? "enabled:hover:bg-rose-300/[0.10]" : "enabled:hover:bg-white/[0.06]"
-      } ${ODAK}`}
-    >
-      {yukleniyor ? (
-        <Loader2 size={16} aria-hidden className={`flex-shrink-0 motion-safe:animate-spin ${ikonSinifi}`} />
-      ) : (
-        <Ikon size={16} aria-hidden className={`flex-shrink-0 ${ikonSinifi}`} />
-      )}
-      <span className="min-w-0">
-        <span className="block text-[13.5px] text-[var(--k-t1)]">{baslik}</span>
-        <span className="block text-[11.5px] leading-4 text-[var(--k-t2)]">{aciklama}</span>
-      </span>
-    </button>
-  );
-}
-
-/**
- * Etiket girdisi: Enter ya da virgül ekler, × siler, Backspace boş kutuda
- * sonuncuyu siler. Şehirler için; ablam tek tek yazsın, liste görünsün.
- * "Ekle" button: the same ekle(), for people who do not know Enter adds.
- */
-function EtiketGirdisi({ deger, onChange, placeholder }: { deger: string[]; onChange: (v: string[]) => void; placeholder?: string }) {
-  const [yazilan, setYazilan] = useState("");
-  const ekle = () => {
-    const parcalar = yazilan.split(",").map((s) => s.trim()).filter(Boolean);
-    if (parcalar.length) onChange([...deger, ...parcalar]);
-    setYazilan("");
-  };
-  return (
-    <div className="flex items-center gap-2">
-      <div className="flex min-h-11 min-w-0 flex-1 flex-wrap items-center gap-1.5 rounded-xl border border-white/[0.08] bg-[var(--surface)] px-2.5 py-1.5 transition-shadow focus-within:border-[var(--accent)]/40 focus-within:ring-2 focus-within:ring-[rgb(var(--accent-rgb)/0.6)]">
-        {deger.map((d) => (
-          <span key={d} className="flex items-center gap-1 rounded-full bg-[var(--accent)]/10 py-1 pl-3 pr-1 text-[12.5px] text-[var(--accent-light)]">
-            {d}
-            {/* 28x24 button; the hit area grows to 40x40 but only 4 px towards the label and
-                8 px elsewhere, so it stays inside the chip padding and the 6 px gaps (no overlap
-                with the input or the next row). */}
-            <button
-              type="button"
-              onClick={() => onChange(deger.filter((x) => x !== d))}
-              aria-label={`${d} kaldır`}
-              className={`relative grid h-6 w-7 place-items-center rounded-full text-[var(--accent-light)]/70 transition-colors after:absolute after:-inset-y-2 after:-left-1 after:-right-2 after:content-[''] hover:bg-white/10 hover:text-[var(--k-t1)] ${ODAK}`}
-            >
-              <X size={12} aria-hidden />
-            </button>
-          </span>
-        ))}
-        <input
-          value={yazilan}
-          onChange={(e) => setYazilan(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" || e.key === ",") {
-              e.preventDefault();
-              ekle();
-            } else if (e.key === "Backspace" && !yazilan && deger.length) {
-              onChange(deger.slice(0, -1));
-            }
-          }}
-          onBlur={ekle}
-          aria-label={placeholder ?? "Ekle"}
-          placeholder={deger.length ? "" : placeholder}
-          className="min-w-[10ch] flex-1 bg-transparent px-1 py-1 text-[13.5px] text-[var(--k-t1)] placeholder-[var(--k-t3)] outline-none"
-        />
-      </div>
-      {yazilan.trim() && (
-        <button
-          type="button"
-          // Keep focus in the input so blur does not add first and remove this button mid-click
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={ekle}
-          className={`h-10 flex-shrink-0 rounded-xl bg-white/[0.08] px-3 text-[13px] text-[var(--k-t1)] transition-colors hover:bg-white/[0.12] ${ODAK}`}
-        >
-          Ekle
-        </button>
-      )}
-    </div>
-  );
-}
-
-/**
- * Facts public ads ask for (height, licence, certificates…). Typed in once; scoring compares
- * the ad against them instead of listing them under "kontrol et". An empty field is unknown.
- */
-function KisiselBilgilerFormu({ deger, onChange }: { deger: KisiselBilgiler; onChange: (k: KisiselBilgiler) => void }) {
-  const d = deger;
-  const set = <K extends keyof KisiselBilgiler>(alan: K, v: KisiselBilgiler[K]) => onChange({ ...d, [alan]: v });
-  const [yeniPuan, setYeniPuan] = useState({ yil: "", tur: "", puan: "" });
-  const puanEkle = () => {
-    const temiz = kisiselDogrula({ ...d, kpssPuanlari: [...d.kpssPuanlari, yeniPuan] });
-    if (temiz.kpssPuanlari.length > d.kpssPuanlari.length) {
-      set("kpssPuanlari", temiz.kpssPuanlari);
-      setYeniPuan({ yil: "", tur: "", puan: "" });
-    }
-  };
-  const altBaslik = "text-[12px] font-semibold uppercase tracking-wide text-[var(--k-t3)]";
-  const ikiSutun = "grid gap-3 sm:grid-cols-2";
-  const secimSinifi = `${girdiSinifi} appearance-none`;
-
-  return (
-    <div className="mt-4 space-y-5">
-      <div className="space-y-3">
-        <h3 className={altBaslik}>Yaş ve beden</h3>
-        <div className="grid gap-3 sm:grid-cols-3">
-          <Alan etiket="Doğum tarihi">
-            <input type="date" value={d.dogumTarihi} onChange={(e) => set("dogumTarihi", e.target.value)} className={girdiSinifi} />
-          </Alan>
-          <Alan etiket="Boy (cm)">
-            <SayiGirdisi deger={d.boyCm} onChange={(v) => set("boyCm", v)} placeholder="165" />
-          </Alan>
-          <Alan etiket="Kilo (kg)">
-            <SayiGirdisi deger={d.kiloKg} onChange={(v) => set("kiloKg", v)} placeholder="58" />
-          </Alan>
-        </div>
-      </div>
-
-      <div className="space-y-3">
-        <h3 className={altBaslik}>Ehliyet</h3>
-        <Alan etiket="Elindeki ehliyetler" aciklama="Yoksa boş bırak." sarmalama={false}>
-          <EtiketGirdisi deger={d.ehliyetSiniflari} onChange={(v) => set("ehliyetSiniflari", v)} placeholder="Sınıf yaz (B), Ekle'ye bas" />
-        </Alan>
-        <div className={ikiSutun}>
-          <Alan etiket="Hazırlandığın sınıf">
-            <input value={d.ehliyetHazirlik} onChange={(e) => set("ehliyetHazirlik", e.target.value)} placeholder="B" className={girdiSinifi} />
-          </Alan>
-          <Alan etiket="Tahminen ne zaman alırsın">
-            <input type="month" value={d.ehliyetTahmini} onChange={(e) => set("ehliyetTahmini", e.target.value)} className={girdiSinifi} />
-          </Alan>
-        </div>
-      </div>
-
-      <div className="space-y-3">
-        <h3 className={altBaslik}>KPSS ve okul</h3>
-        <Alan etiket="Diğer KPSS puanların" aciklama="2026 P93 puanın Tercih Rehberi'nden geliyor. P94 ya da eski yıllar varsa ekle." sarmalama={false}>
-          {d.kpssPuanlari.length > 0 && (
-            <ul className="mb-2 flex flex-wrap gap-1.5">
-              {d.kpssPuanlari.map((p, i) => (
-                <li key={`${p.yil}-${p.tur}-${i}`} className="flex items-center gap-1 rounded-full bg-[var(--accent)]/10 py-1 pl-3 pr-1 text-[12.5px] text-[var(--accent-light)]">
-                  {p.yil} {p.tur} · {String(p.puan).replace(".", ",")}
-                  <button
-                    type="button"
-                    onClick={() => set("kpssPuanlari", d.kpssPuanlari.filter((_, j) => j !== i))}
-                    aria-label={`${p.yil} ${p.tur} puanını kaldır`}
-                    className={`grid h-6 w-7 place-items-center rounded-full text-[var(--accent-light)]/70 hover:bg-white/10 hover:text-[var(--k-t1)] ${ODAK}`}
-                  >
-                    <X size={12} aria-hidden />
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-          <div className="grid grid-cols-[1fr_1fr_1fr_auto] gap-2">
-            <input value={yeniPuan.yil} onChange={(e) => setYeniPuan({ ...yeniPuan, yil: e.target.value })} inputMode="numeric" placeholder="Yıl" aria-label="KPSS yılı" className={girdiSinifi} />
-            <input value={yeniPuan.tur} onChange={(e) => setYeniPuan({ ...yeniPuan, tur: e.target.value })} placeholder="P94" aria-label="Puan türü" className={girdiSinifi} />
-            <input value={yeniPuan.puan} onChange={(e) => setYeniPuan({ ...yeniPuan, puan: e.target.value })} inputMode="decimal" placeholder="Puan" aria-label="Puan" className={girdiSinifi} />
-            <button type="button" onClick={puanEkle} className={`h-11 rounded-xl bg-white/[0.08] px-3 text-[13px] text-[var(--k-t1)] hover:bg-white/[0.12] ${ODAK}`}>
-              Ekle
-            </button>
-          </div>
-        </Alan>
-        <label className="flex min-h-11 cursor-pointer items-center gap-3 rounded-xl bg-[var(--surface)] px-3.5 py-2">
-          <input type="checkbox" checked={d.baskaKpssYok} onChange={(e) => set("baskaKpssYok", e.target.checked)} className={`h-5 w-5 flex-shrink-0 accent-[var(--accent)] ${ODAK}`} />
-          <span className="text-[13px] text-[var(--k-t1)]">Bunlardan başka KPSS puanım yok</span>
-        </label>
-        <div className={ikiSutun}>
-          <Alan etiket="Lise türü">
-            <select value={d.liseTuru} onChange={(e) => set("liseTuru", e.target.value)} className={secimSinifi}>
-              <option value="">Seçilmedi</option>
-              {["Genel lise", "Anadolu lisesi", "Meslek lisesi", "İmam hatip lisesi", "Açık lise", "Diğer"].map((x) => (
-                <option key={x}>{x}</option>
-              ))}
-            </select>
-          </Alan>
-          <Alan etiket="Lise alanı" aciklama="Meslek lisesiyse alanın; değilse boş bırak.">
-            <input value={d.liseAlani} onChange={(e) => set("liseAlani", e.target.value)} placeholder="Örn. Büro yönetimi" className={girdiSinifi} />
-          </Alan>
-        </div>
-      </div>
-
-      <div className="space-y-3">
-        <h3 className={altBaslik}>Sertifikalar ve klavye</h3>
-        <p className="text-[12px] leading-5 text-[var(--k-t3)]">Sertifika isteyen ilanlar elenmez; eksikse yalnız uyarı olarak görünür.</p>
-        <div className="space-y-2">
-          {(Object.keys(SERTIFIKA_ETIKETI) as (keyof KisiselBilgiler["sertifikalar"])[]).map((anahtar) => (
-            <fieldset key={anahtar} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--surface)] px-3.5 py-2">
-              <legend className="sr-only">{SERTIFIKA_ETIKETI[anahtar]}</legend>
-              <span aria-hidden className="min-w-0 text-[13px] text-[var(--k-t1)]">{SERTIFIKA_ETIKETI[anahtar]}</span>
-              <span className="flex gap-1.5">
-                {([["var", "Var"], ["yok", "Yok"], ["", "Bilmiyorum"]] as const).map(([v, ad]) => (
-                  <button
-                    key={ad}
-                    type="button"
-                    aria-pressed={d.sertifikalar[anahtar] === v}
-                    onClick={() => set("sertifikalar", { ...d.sertifikalar, [anahtar]: v })}
-                    className={cipSinifi(d.sertifikalar[anahtar] === v)}
-                  >
-                    {ad}
-                  </button>
-                ))}
-              </span>
-            </fieldset>
-          ))}
-        </div>
-        <Alan etiket="Başka belgelerin" aciklama="SRC, psikoteknik, kurs belgeleri…" sarmalama={false}>
-          <EtiketGirdisi deger={d.digerSertifikalar} onChange={(v) => set("digerSertifikalar", v)} placeholder="Belge adı yaz, Ekle'ye bas" />
-        </Alan>
-        <div className={ikiSutun}>
-          <Alan etiket="Klavye hızı" aciklama="3 dakikada kaç kelime yazıyorsun?">
-            <SayiGirdisi deger={d.klavyeKelime} onChange={(v) => set("klavyeKelime", v)} placeholder="90" />
-          </Alan>
-          <Alan etiket="Klavye türü">
-            <select value={d.klavyeDuzen} onChange={(e) => set("klavyeDuzen", e.target.value as KisiselBilgiler["klavyeDuzen"])} className={secimSinifi}>
-              <option value="">Seçilmedi</option>
-              <option value="F">F klavye</option>
-              <option value="Q">Q klavye</option>
-            </select>
-          </Alan>
-        </div>
-      </div>
-
-      <details className="group rounded-xl bg-[var(--surface)]/60 px-3.5 py-2">
-        <summary className={`flex min-h-10 cursor-pointer list-none items-center justify-between text-[13px] font-medium text-[var(--k-t1)] ${ODAK}`}>
-          Olsa iyi olur: kamu, ikamet, mezuniyet, vardiya
-          <ChevronDown size={14} aria-hidden className="transition-transform duration-150 group-open:rotate-180 motion-reduce:transition-none" />
-        </summary>
-        <div className="mt-3 space-y-3 pb-2">
-          <div className={ikiSutun}>
-            <Alan etiket="Şu an kamuda çalışıyor musun?">
-              <select value={d.kamuDurumu} onChange={(e) => set("kamuDurumu", e.target.value as KisiselBilgiler["kamuDurumu"])} className={secimSinifi}>
-                <option value="">Seçilmedi</option>
-                <option value="yok">Hayır</option>
-                <option value="4B">4/B sözleşmeli</option>
-                <option value="4C">4/C geçici</option>
-                <option value="kadrolu">Kadrolu memur</option>
-                <option value="isci">Kamu işçisi</option>
-              </select>
-            </Alan>
-            <Alan etiket="Son 1 yılda 4/B sözleşmeni feshettin mi?">
-              <select value={d.son1YildaFesih} onChange={(e) => set("son1YildaFesih", e.target.value as KisiselBilgiler["son1YildaFesih"])} className={secimSinifi}>
-                <option value="">Seçilmedi</option>
-                <option value="yok">Hayır</option>
-                <option value="var">Evet</option>
-              </select>
-            </Alan>
-          </div>
-          <div className="grid gap-3 sm:grid-cols-3">
-            <Alan etiket="İkamet ili">
-              <input value={d.ikametIl} onChange={(e) => set("ikametIl", e.target.value)} className={girdiSinifi} />
-            </Alan>
-            <Alan etiket="İlçe">
-              <input value={d.ikametIlce} onChange={(e) => set("ikametIlce", e.target.value)} className={girdiSinifi} />
-            </Alan>
-            <Alan etiket="Ne zamandan beri">
-              <input type="month" value={d.ikametBaslangic} onChange={(e) => set("ikametBaslangic", e.target.value)} className={girdiSinifi} />
-            </Alan>
-          </div>
-          <div className="grid gap-3 sm:grid-cols-3">
-            <Alan etiket="Mezuniyet">
-              <input type="month" value={d.mezuniyetTarihi} onChange={(e) => set("mezuniyetTarihi", e.target.value)} className={girdiSinifi} />
-            </Alan>
-            <Alan etiket="Diploma notu (100'lük)">
-              <SayiGirdisi deger={d.diplomaNotu} onChange={(v) => set("diplomaNotu", v)} placeholder="78,5" />
-            </Alan>
-            <Alan etiket="Vardiya ve gece çalışma">
-              <select value={d.vardiya} onChange={(e) => set("vardiya", e.target.value as KisiselBilgiler["vardiya"])} className={secimSinifi}>
-                <option value="">Seçilmedi</option>
-                <option value="evet">Olur</option>
-                <option value="hayir">İstemem</option>
-              </select>
-            </Alan>
-          </div>
-        </div>
-      </details>
-    </div>
-  );
-}
-
-/** Number field that accepts a comma and commits on blur, so typing "78," is not wiped */
-function SayiGirdisi({ deger, onChange, placeholder }: { deger: number | null; onChange: (v: number | null) => void; placeholder?: string }) {
-  const [metin, setMetin] = useState(deger === null ? "" : String(deger).replace(".", ","));
-  return (
-    <input
-      value={metin}
-      inputMode="decimal"
-      placeholder={placeholder}
-      onChange={(e) => setMetin(e.target.value)}
-      onBlur={() => {
-        const n = Number(metin.trim().replace(",", "."));
-        onChange(metin.trim() && Number.isFinite(n) ? n : null);
-      }}
-      className={girdiSinifi}
-    />
-  );
-}
-
-const girdiSinifi = `min-h-11 w-full rounded-xl border border-white/[0.08] bg-[var(--surface)] px-3.5 py-2.5 text-[13.5px] text-[var(--k-t1)] placeholder-[var(--k-t3)] ${GIRDI_ODAK}`;
+const girdiSinifi = `min-h-11 w-full rounded-xl border border-white/[0.08] bg-[var(--surface)] px-3.5 py-2.5 text-base text-[var(--k-t1)] placeholder-[var(--k-t3)] sm:text-[13.5px] ${GIRDI_ODAK}`;
 
 /**
  * Alan başlığı + girdi. Varsayılan <label>: başlığa tıklayınca girdi odaklanır.
@@ -2480,25 +2106,5 @@ function Alan({ etiket, aciklama, children, sarmalama = true }: { etiket: string
       {aciklama && <span className="mb-1.5 block text-[12px] text-[var(--k-t3)]">{aciklama}</span>}
       {children}
     </Sarici>
-  );
-}
-
-/**
- * Liste alanı: her satır bir madde. Ablam için en az sürtünmeli düzenleme biçimi.
- * Metin yerel state; dışarıdan yeni profil gelince (yeniden anla) üst bileşen
- * key değiştirerek bu alanı sıfırlıyor — efektle prop'tan state kopyalamak yok.
- */
-function ListeAlani({ etiket, aciklama, deger, onChange }: { etiket: string; aciklama?: string; deger: string[]; onChange: (v: string[]) => void }) {
-  const [metin, setMetin] = useState(deger.join("\n"));
-  return (
-    <Alan etiket={etiket} aciklama={aciklama}>
-      <textarea
-        value={metin}
-        onChange={(e) => setMetin(e.target.value)}
-        onBlur={() => onChange(metin.split("\n").map((s) => s.trim()).filter(Boolean))}
-        rows={Math.max(2, Math.min(6, deger.length + 1))}
-        className={girdiSinifi + " resize-y leading-relaxed"}
-      />
-    </Alan>
   );
 }
