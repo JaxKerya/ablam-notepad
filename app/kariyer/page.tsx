@@ -23,6 +23,7 @@ import { useToast } from "@/components/Toast";
 import BahceLogo, { MODUL_PALETLERI } from "@/components/BahceLogo";
 import {
   acilacakKopya,
+  ayniKurumGunu,
   BOS_KISISEL,
   BOS_PROFIL,
   kisiselDogrula,
@@ -30,7 +31,10 @@ import {
   kalanGun,
   KARIYER_ACIK,
   kaynakEtiketi,
+  METINSIZ_KOSULU,
   konumdakiIller,
+  okunanKararVerebilirMi,
+  okunanKopyaSozSahibiMi,
   ONIZLEME_ANAHTARI,
   ISKUR_KAMU_KOSULU,
   OZEL_KAYNAK_LISTESI,
@@ -47,6 +51,7 @@ import {
   taramaDustuMu,
   tarihMetni,
   type BasvuruDurumu,
+  type DuyuruBilgisi,
   type GeriBildirim,
   type KariyerProfili,
   type Karar,
@@ -106,6 +111,37 @@ interface Eslesme {
   kopyalar?: { kaynak: string; url: string | null }[];
 }
 
+/** A stored ad of a deadline day, for the hands-off check of the cards (see gunIlanlariniGetir) */
+type GunIlani = DuyuruBilgisi & { id: string };
+
+/**
+ * Every stored public ad with a deadline on these days, as the worker sees them
+ * (worker/bildir.ts kopyaAdaylari): the hands-off rule (lib/kariyer.ts baskaCagriKarisabilir)
+ * must see the institution's other call even when its copies are "ele", filtered, outside
+ * the list's 200 rows or not scored yet. Paged; null when a page fails or the count is over
+ * the cap, so the caller acts on nothing rather than on a partial list.
+ */
+async function gunIlanlariniGetir(gunler: string[]): Promise<GunIlani[] | null> {
+  const SAYFA = 1000;
+  const TAVAN = 10000;
+  const satirlar: GunIlani[] = [];
+  for (;;) {
+    const { data, error, count } = await supabase
+      .from("kariyer_ilanlar")
+      .select("id, kaynak, baslik, sirket, son_basvuru", { count: "exact" })
+      .in("son_basvuru", gunler)
+      .not("kaynak", "in", OZEL_KAYNAK_LISTESI)
+      .neq("kaynak", "iskur")
+      .order("id")
+      .range(satirlar.length, satirlar.length + SAYFA - 1);
+    if (error || !data || count == null || count > TAVAN) return null;
+    satirlar.push(...(data as GunIlani[]));
+    if (satirlar.length >= count) return satirlar;
+    // Rows left between pages: the list is no longer whole
+    if (!data.length) return null;
+  }
+}
+
 interface ProfilSatiri {
   serbest_metin: string | null;
   profil: KariyerProfili | null;
@@ -163,6 +199,8 @@ function kaynakDurumlari(satirlar: Tarama[]): KaynakDurumu[] {
 }
 
 const SIRA: Karar[] = ["bildir", "ozet", "listele"];
+/** Verdict order of the copies of one card: "ele" last (SIRA leaves it out, indexOf gave -1, first) */
+const KARAR_SIRASI: Karar[] = [...SIRA, "ele"];
 
 // Decision tone (local redefinition): no borders, no amber; the colour only says how well it fits.
 const KARAR_STIL: Record<Karar, string> = {
@@ -273,6 +311,15 @@ function KariyerUygulamasi() {
   const [yukleniyor, setYukleniyor] = useState(true);
   const [profilSatiri, setProfilSatiri] = useState<ProfilSatiri | null>(null);
   const [eslesmeler, setEslesmeler] = useState<Eslesme[]>([]);
+  /** Open ads whose text was not read (scored from the title): never the card over a read copy */
+  const [metinsizler, setMetinsizler] = useState<Set<string>>(new Set());
+  /**
+   * "Uymadı" copies of announcements a title-only copy in the list stands for: loaded only
+   * to group with it, so the read copy's verdict speaks for the card (never listed alone)
+   */
+  const [eleKopyalar, setEleKopyalar] = useState<Eslesme[]>([]);
+  /** Every stored ad of the days of eleKopyalar: only for the hands-off check, never shown */
+  const [gunIlanlari, setGunIlanlari] = useState<GunIlani[]>([]);
   const [sonTarama, setSonTarama] = useState<Tarama | null>(null);
   const [tumu, setTumu] = useState<Eslesme[] | null>(null);
   /** Başvurulmuş ilanlar — ayrı sorgu: eşleşme listesi 200 ile sınırlı ve "ele"yi dışlıyor, başvurular hepsinden olabilir */
@@ -327,7 +374,9 @@ function KariyerUygulamasi() {
   };
 
   const getir = useCallback(async () => {
-    const [p, e, t, n, b, y] = await Promise.all([
+    // From yesterday (UTC): covers every deadline the list still shows, whatever the time zone
+    const dun = new Date(Date.now() - 24 * 3600_000).toISOString().slice(0, 10);
+    const [p, e, t, n, b, y, m] = await Promise.all([
       supabase.from("kariyer_profil").select("*").eq("id", 1).maybeSingle(),
       supabase
         .from("kariyer_eslesmeler")
@@ -359,6 +408,8 @@ function KariyerUygulamasi() {
         .or(ISKUR_KAMU_KOSULU, { referencedTable: "kariyer_ilanlar" }),
       supabase.from("kariyer_eslesmeler").select("ilan_id", { count: "exact", head: true }).not("basvuru_durumu", "is", null),
       supabase.from("kariyer_ilanlar").select("id", { count: "exact", head: true }).gt("gorulme", BAKILAN_TABANI.tarih),
+      // Ids only: the texts themselves can be very long (lib/kariyer.ts METINSIZ_KOSULU)
+      supabase.from("kariyer_ilanlar").select("id").gte("son_basvuru", dun).or(METINSIZ_KOSULU).limit(1000),
     ]);
     setToplamBakilan(y.count != null ? BAKILAN_TABANI.adet + y.count : null);
     setToplamInceleme(n.count ?? null);
@@ -374,16 +425,67 @@ function KariyerUygulamasi() {
       setProfilSatiri({ ...p.data, profil: p.data.profil ? profilDogrula(p.data.profil) : null, sehirler: p.data.sehirler ?? [] });
     }
     setListeHatasi(e.error?.message ?? null);
-    setEslesmeler(
-      (e.data ?? [])
-        .map((r) => {
-          const ham = r.kariyer_ilanlar as unknown;
-          const ilan = ilanNormalle(ham);
-          return { ...(r as Omit<Eslesme, "ilan">), ilan };
-        })
-        // Son başvurusu geçen ilan listede durmasın — kayıt kalır, gösterilmez
-        .filter((x) => (kalanGun(x.ilan?.son_basvuru) ?? 0) >= 0)
-    );
+    const liste = (e.data ?? [])
+      .map((r) => {
+        const ham = r.kariyer_ilanlar as unknown;
+        const ilan = ilanNormalle(ham);
+        return { ...(r as Omit<Eslesme, "ilan">), ilan };
+      })
+      // Son başvurusu geçen ilan listede durmasın — kayıt kalır, gösterilmez
+      .filter((x) => (kalanGun(x.ilan?.son_basvuru) ?? 0) >= 0);
+    // A failed lookup only loses the ordering below; the list itself stands
+    const metinsiz = new Set(((m.data ?? []) as { id: string }[]).map((r) => r.id));
+    // The main list leaves "ele" out, so a read copy that eliminated the announcement is
+    // fetched for the days of the title-only copies shown (MSB uzman erbaş, 13.12.2026)
+    const gunler = [...new Set(liste.filter((x) => metinsiz.has(x.ilan_id)).map((x) => x.ilan?.son_basvuru?.slice(0, 10)).filter((g): g is string => !!g))];
+    let eleler: Eslesme[] = [];
+    let gunun: GunIlani[] = [];
+    // An "ele" copy is used only when every stored ad of those days is known (the hands-off
+    // check); otherwise none is used and the cards show as before
+    const tumGun = gunler.length ? await gunIlanlariniGetir(gunler) : null;
+    if (tumGun) {
+      const basliktan = liste.filter((x) => metinsiz.has(x.ilan_id));
+      const listede = new Set(liste.map((x) => x.ilan_id));
+      // Only ads of the institution and day of a title-only copy shown can be its copies
+      const adaylar = tumGun
+        .filter((a) => !listede.has(a.id) && basliktan.some((x) => ayniKurumGunu(a, { kaynak: x.ilan?.kaynak ?? "", baslik: x.ilan?.baslik ?? "", sirket: x.ilan?.sirket ?? null, son_basvuru: x.ilan?.son_basvuru ?? null })))
+        .map((a) => a.id);
+      // Capped so the id list stays a short request; over it, no "ele" copy is used
+      if (adaylar.length && adaylar.length <= 100) {
+        const [{ data: ele, error: eleHatasi }, ms] = await Promise.all([
+          supabase
+            .from("kariyer_eslesmeler")
+            .select(
+              "ilan_id, puan, gerekce, uyusan, uyusmayan, karar, geri_bildirim, geri_bildirim_notu, risk, uyarilar, basvuru_durumu, basvuru_ts, basvuru_hatirlatma, degerlendirildi, olcum, kariyer_ilanlar!inner(baslik, sirket, sehir, url, kaynak, son_basvuru, kaldirildi)"
+            )
+            .eq("karar", "ele")
+            .in("ilan_id", adaylar)
+            .is("kariyer_ilanlar.kaldirildi", null)
+            .not("kariyer_ilanlar.kaynak", "in", OZEL_KAYNAK_LISTESI)
+            .or(ISKUR_KAMU_KOSULU, { referencedTable: "kariyer_ilanlar" }),
+          // Which of them were scored from the title, asked of these ids alone: the
+          // list-wide lookup above is capped and a title-only copy must never pass as read
+          supabase.from("kariyer_ilanlar").select("id").in("id", adaylar).or(METINSIZ_KOSULU),
+        ]);
+        if (!eleHatasi && !ms.error) {
+          const basliktanAday = new Set(((ms.data ?? []) as { id: string }[]).map((r) => r.id));
+          eleler = (ele ?? [])
+            .map((r) => ({ ...(r as Omit<Eslesme, "ilan">), ilan: ilanNormalle(r.kariyer_ilanlar as unknown) }))
+            // Only a verdict on the text itself may speak: not a title-rule or filter row
+            // (lib/kariyer.ts okunanKararVerebilirMi), and not a copy scored from its title.
+            // The others still count for the hands-off check, through gunun.
+            .filter((x) => okunanKararVerebilirMi({ gerekce: x.gerekce, kaynak: x.ilan?.kaynak ?? "", baslik: x.ilan?.baslik ?? "" }) && !basliktanAday.has(x.ilan_id));
+          // Only the days of these copies matter to the check (every rule needs the same day)
+          const eleGunleri = new Set(eleler.map((x) => x.ilan?.son_basvuru?.slice(0, 10)));
+          gunun = tumGun.filter((a) => eleGunleri.has(a.son_basvuru?.slice(0, 10)));
+        }
+      }
+    }
+    // Set together, so a title-only card is never drawn before its read copy arrives
+    setEslesmeler(liste);
+    setMetinsizler(metinsiz);
+    setEleKopyalar(eleler);
+    setGunIlanlari(gunun);
     const son = t.data?.[0];
     setSonTarama(son ? { ...son, sessiz: Date.now() - new Date(son.baslangic).getTime() > 3 * 3600_000 } : null);
     setYukleniyor(false);
@@ -462,16 +564,24 @@ function KariyerUygulamasi() {
     });
   }, [eslesmeler, secilenSehirler, son24, yuklenmeZamani]);
 
+  const eleIdleri = useMemo(() => new Set(eleKopyalar.map((e) => e.ilan_id)), [eleKopyalar]);
+
   const gruplar = useMemo(() => {
     const g: Record<Karar, Eslesme[]> = { bildir: [], ozet: [], listele: [], ele: [] };
     // Copies of one announcement from several official sites become one card
     // (lib/kariyer.ts duyuruGruplari). The card is the copy she marked applied or liked,
-    // else the best-rated one; a copy she called "not for me" stands for the group only
-    // when every copy was. The others are linked from the card, none is lost.
+    // else a copy whose text was read, else the best-rated one; a copy she called "not for
+    // me" stands for the group only when every copy was. A title-only copy never speaks
+    // over a read one: when the read copy eliminated the announcement (eleKopyalar), the
+    // card goes with it to "ele", which this list does not show. That happens only when the
+    // grouping is unambiguous (lib/kariyer.ts okunanKopyaSozSahibiMi); otherwise the "ele"
+    // copy is left out and the card shows as before. The others are linked from the card,
+    // none is lost.
     const oncelik = (e: Eslesme) => [
       e.basvuru_durumu ? 0 : 1,
       e.geri_bildirim === "ilgilenmedim" ? 2 : e.geri_bildirim ? 0 : 1,
-      SIRA.indexOf(e.karar),
+      metinsizler.has(e.ilan_id) ? 1 : 0,
+      KARAR_SIRASI.indexOf(e.karar),
       -e.puan,
     ];
     const once = (a: Eslesme, b: Eslesme) => {
@@ -480,22 +590,55 @@ function KariyerUygulamasi() {
       for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return x[i] - y[i];
       return 0;
     };
-    const kartlar = duyuruGruplari(suzulmus, (e) => ({
+    const bilgi = (e: Eslesme) => ({
       kaynak: e.ilan?.kaynak ?? "",
       baslik: e.ilan?.baslik ?? "",
       sirket: e.ilan?.sirket ?? null,
       son_basvuru: e.ilan?.son_basvuru ?? null,
-    })).map((grup) => {
-      const [ana, ...diger] = [...grup].sort(once);
-      if (!diger.length) return ana;
-      // The best-rated copy speaks for the group, but the links open the site that serves her best
-      const acilan = acilacakKopya(grup.map((x) => x.ilan)) ?? ana.ilan;
-      return {
-        ...ana,
-        ilan: { ...ana.ilan, kaynak: acilan.kaynak, url: acilan.url },
-        kopyalar: grup.filter((x) => x.ilan !== acilan).map((x) => ({ kaynak: x.ilan.kaynak, url: x.ilan.url })),
-      };
     });
+    const eleMi = (e: Eslesme) => eleIdleri.has(e.ilan_id);
+    // Whether an "ele" copy may speak for a card is judged on the whole list plus every
+    // stored ad of those days (gunIlanlari: "ele", filtered, older or unscored copies too),
+    // before the city and 24-hour filters, so nothing hidden from the list can lift the
+    // hands-off rule. Kept per "ele" copy: the ids of the other members of its group.
+    const eleGrubu = new Map<string, Set<string>>();
+    const ogeler = new Map<string, DuyuruBilgisi>();
+    for (const e of [...eslesmeler, ...eleKopyalar]) ogeler.set(e.ilan_id, bilgi(e));
+    for (const a of gunIlanlari) if (!ogeler.has(a.id)) ogeler.set(a.id, a);
+    const listede = new Set(eslesmeler.map((e) => e.ilan_id));
+    const ogeBilgisi = (id: string) => ogeler.get(id)!;
+    const tumGruplar = duyuruGruplari([...ogeler.keys()], ogeBilgisi);
+    for (const grup of tumGruplar) {
+      const eleler = grup.filter((id) => eleIdleri.has(id));
+      const metinsizKopyalar = grup.filter((id) => listede.has(id) && metinsizler.has(id));
+      if (!okunanKopyaSozSahibiMi(tumGruplar, grup, eleler, metinsizKopyalar, ogeBilgisi)) continue;
+      const uyeler = new Set(grup.filter((id) => !eleIdleri.has(id)));
+      for (const id of eleler) eleGrubu.set(id, uyeler);
+    }
+    // The "ele" copies go last: they only join groups, the list's own grouping comes first
+    const kartlar = duyuruGruplari([...suzulmus, ...eleKopyalar.filter((e) => eleGrubu.has(e.ilan_id))], bilgi)
+      .map((grup) => {
+        const gorunen = grup.filter((x) => !eleMi(x));
+        // An "ele" copy stays only beside a title-only copy, and only in the group it was
+        // judged in (the filtered list may group differently)
+        const gecerli = gorunen.some((x) => metinsizler.has(x.ilan_id));
+        return grup.filter((x) => !eleMi(x) || (gecerli && gorunen.every((u) => eleGrubu.get(x.ilan_id)?.has(u.ilan_id))));
+      })
+      // A group of "ele" copies alone was never a card of this list
+      .filter((grup) => grup.some((x) => !eleMi(x)))
+      .map((grup) => {
+        const [ana, ...diger] = [...grup].sort(once);
+        if (!diger.length) return ana;
+        // The best-rated copy speaks for the group, but the links open the site that serves
+        // her best; an "ele" copy is never one of them (its card is hidden anyway when it leads)
+        const baglanti = grup.filter((x) => !eleMi(x));
+        const acilan = acilacakKopya(baglanti.map((x) => x.ilan)) ?? ana.ilan;
+        return {
+          ...ana,
+          ilan: { ...ana.ilan, kaynak: acilan.kaynak, url: acilan.url },
+          kopyalar: baglanti.filter((x) => x.ilan !== acilan).map((x) => ({ kaynak: x.ilan.kaynak, url: x.ilan.url })),
+        };
+      });
     for (const e of kartlar) g[e.karar]?.push(e);
     // Inside each group: deadline within three days first (a 60 closing tomorrow must not
     // sit under a 70 with three weeks left), then by score
@@ -505,7 +648,7 @@ function KariyerUygulamasi() {
     };
     for (const k of SIRA) g[k].sort((a, b) => acil(a) - acil(b) || b.puan - a.puan);
     return g;
-  }, [suzulmus]);
+  }, [suzulmus, eslesmeler, eleKopyalar, gunIlanlari, eleIdleri, metinsizler]);
 
   const ziyarettenBeriYeni = useMemo(
     () => (sonZiyaret ? eslesmeler.filter((e) => e.degerlendirildi > sonZiyaret).length : 0),

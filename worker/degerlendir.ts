@@ -38,7 +38,7 @@ import {
   type KesinBilgiler,
 } from "../lib/kariyer-cikarim";
 import {
-  ayniKurumGunu,
+  baskaCagriKarisabilir,
   duyuruEngeli,
   duyuruGruplari,
   ekDogrula,
@@ -664,6 +664,9 @@ interface PuanlamaSecenegi {
  * ads that left their source included, oldest first). Empty when the ad has no deadline
  * yet, is an İŞKUR job ad or a private-board ad, or when its institution has more than one
  * call that day: two calls scored as one would lend one call's open post to the other.
+ * Unless the calls are told apart by their titles (lib/kariyer.ts baskaCagriKarisabilir:
+ * every title of every such group names a role, and the groups share none, like MSB's
+ * uzman erbaş and sözleşmeli er calls of 13.12.2026).
  * A notice the title rules reject (duyuruEngeli: follow-up, görevde yükselme) is never a
  * copy: it keeps its own "ele" row and its text stays out of the intake's message.
  */
@@ -698,8 +701,9 @@ async function kopyalariBul(db: SupabaseClient, ilanId: string, ham: HamIlan, fi
   const gruplar = duyuruGruplari(adaylar, bilgi);
   const grup = gruplar.find((g) => g.includes(ben));
   if (!grup || grup.length < 2) return [];
-  // Another group of the same institution and day = several calls that day: hands off
-  if (gruplar.some((g) => g !== grup && ayniKurumGunu(bilgi(g[0]), bilgi(grup[0])))) return [];
+  // Another group of the same institution and day = several calls that day: hands off,
+  // unless every title names a role and the calls' roles are disjoint
+  if (baskaCagriKarisabilir(gruplar, grup, bilgi)) return [];
   // The model already found two of them to be different calls (olcum.farkliKopyalar): alone
   const eslesmesi = (r: Satir) =>
     (Array.isArray(r.kariyer_eslesmeler) ? r.kariyer_eslesmeler[0] : r.kariyer_eslesmeler) as Record<string, unknown> | null | undefined;

@@ -11,7 +11,7 @@
 // Only single-row updates; nothing is deleted.
 
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { ayniKurumGunu, duyuruGruplari, OZEL_KAYNAK_LISTESI, type DuyuruBilgisi, type Kaynak } from "../lib/kariyer";
+import { baskaCagriKarisabilir, duyuruGruplari, OZEL_KAYNAK_LISTESI, type DuyuruBilgisi, type Kaynak } from "../lib/kariyer";
 import { kaynakTarihi } from "./degerlendir";
 import { takipNotu, type KayitliIlan, type TakipBaglantisi } from "./kaynaklar/takip";
 
@@ -168,7 +168,8 @@ export async function bagliDuyurulariOku(db: SupabaseClient, kaynak: Kaynak): Pr
  * through its copies (Bozköy itfaiye eri, 13.12.2026). Copies are found by the strict rule
  * the e-mail and the scorer use (lib/kariyer.ts duyuruGruplari: same institution and
  * deadline day, every member matches every other), and only when that institution has no
- * other call that day (worker/degerlendir.ts kopyalariBul does the same). Each copy gets
+ * other call that day, or its calls that day are told apart by disjoint roles in every
+ * title (lib/kariyer.ts baskaCagriKarisabilir; worker/degerlendir.ts kopyalariBul does the same). Each copy gets
  * the same note and kaldirildi; its ham.takip entry carries a source-prefixed id, so it is
  * never mistaken for one of that source's own notices. Only single-row updates.
  */
@@ -198,7 +199,8 @@ export async function kopyalariKapat(
   const grup = gruplar.find((g) => g.includes(ben));
   if (!grup || grup.length < 2) return 0;
   // Another call of the same institution that day: the cancellation may be that one's
-  if (gruplar.some((g) => g !== grup && ayniKurumGunu(g[0], grup[0]))) {
+  // (not when every title names a role and the calls' roles are disjoint)
+  if (baskaCagriKarisabilir(gruplar, grup, (s) => s)) {
     log(`  iptalin kopyalarına dokunulmadı: kurumun aynı gün başka çağrısı var (${kapanan.baslik.slice(0, 60)})`);
     return 0;
   }

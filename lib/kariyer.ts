@@ -498,7 +498,23 @@ const ROLLER: [string, RegExp][] = [
   ["saglik", /\bhemsire|\bebe\b|\bsaglik personel|\bsaglik teknikeri/],
   ["katip", /\bzabit katib|\bicra katib|\bkatip\b|\bkatibi\b/],
   ["mubasir", /\bmubasir/],
-  ["uzman", /\buzman erbas|\bsozlesmeli er\b/],
+  // Military and security posts: one institution opens several of them with one deadline
+  // (MSB, 13.12.2026: uzman erbaş and sözleşmeli er calls, both closing 29.12; under one
+  // shared role each call matched the other's copies and nothing was grouped). Only post
+  // names, never words of an institution's name (jandarma, sahil güvenlik, emniyet,
+  // "Astsubay Meslek Yüksekokulu", "Subay Orduevi", "Uzman Jandarma Okulu", "POMEM
+  // Müdürlüğü"): a role shared through the name would join two calls of that institution.
+  ["uzmanerbas", /\buzman erbas/],
+  // Singular only: "Sözleşmeli Erler (Şoför)" keeps its old roles, so it does not join a
+  // bare "Sözleşmeli Er Temini" of that day through this role (never looser than before)
+  ["sozlesmelier", /\bsozlesmeli er\b/],
+  ["uzmanjandarma", /\buzman jandarma(?! okul)/],
+  ["astsubay", /\bastsubay(?! meslek| hazirlama| okul| orduev)/],
+  ["subay", /\bsubay(?! orduev)/],
+  ["bekci", /\bbekci/],
+  ["polis", /\bpolis memur|\bpolis adayi/],
+  ["korucu", /\bguvenlik korucu/],
+  ["muhafaza", /\bmuhafaza memur/],
   ["akademik", /\bogretim (uyesi|elemani|gorevlisi)|\barastirma gorevlisi/],
   ["isci", /\bsurekli isci|\bisci alim/],
   ["denetci", /\bdenetci|\bmufettis/],
@@ -509,6 +525,16 @@ const ROLLER: [string, RegExp][] = [
   ["memur", /\bmemur\b/],
   ["sekreter", /\bsekreter\b/],
 ];
+
+/**
+ * The military and security post roles above. They may only tell two calls apart, never
+ * join them: two titles that also name other roles, and share none of those, are two
+ * calls even when they name the same post ("Astsubay Temini (Teknisyen)" and "Astsubay
+ * Temini (Sağlık Personeli)"), and two titles that both name posts, and share none, are
+ * two calls whatever else they share. Before these roles existed such titles did not match, and
+ * copy grouping must not become looser in general (owner decision, 13.12.2026).
+ */
+const GOREV_ROLLERI = new Set(["uzmanerbas", "sozlesmelier", "uzmanjandarma", "astsubay", "subay", "bekci", "polis", "korucu", "muhafaza"]);
 
 export interface DuyuruBilgisi {
   kaynak: string;
@@ -577,6 +603,15 @@ export function ayniDuyuruMu(a: DuyuruBilgisi, b: DuyuruBilgisi): boolean {
   if (sayiA !== null && sayiB !== null && sayiA !== sayiB) return false;
   const rolA = roller(a.baslik);
   const rolB = roller(b.baslik);
+  // A shared post role never joins titles whose other roles differ (GOREV_ROLLERI)
+  const digerA = [...rolA].filter((r) => !GOREV_ROLLERI.has(r));
+  const digerB = [...rolB].filter((r) => !GOREV_ROLLERI.has(r));
+  if (digerA.length && digerB.length && !digerA.some((r) => digerB.includes(r))) return false;
+  // Nor titles that both name a post and share none ("Astsubay Temini (Tekniker)" and
+  // "Subay Temini (Tekniker)" are two calls even though both name tekniker)
+  const gorevA = [...rolA].filter((r) => GOREV_ROLLERI.has(r));
+  const gorevB = [...rolB].filter((r) => GOREV_ROLLERI.has(r));
+  if (gorevA.length && gorevB.length && !gorevA.some((r) => gorevB.includes(r))) return false;
   return !rolA.size || !rolB.size || [...rolA].some((r) => rolB.has(r));
 }
 
@@ -608,6 +643,100 @@ export function duyuruGruplari<T>(ogeler: T[], bilgi: (o: T) => DuyuruBilgisi): 
     else gruplar.push([o]);
   }
   return gruplar;
+}
+
+/** Every member's roles together; null when one names none (a generic title may stand for any call) */
+function grupRolleri<T>(grup: T[], bilgi: (o: T) => DuyuruBilgisi): Set<string> | null {
+  const hepsi = new Set<string>();
+  for (const o of grup) {
+    const r = roller(bilgi(o).baslik);
+    if (!r.size) return null;
+    r.forEach((x) => hepsi.add(x));
+  }
+  return hepsi;
+}
+
+/**
+ * The hands-off rule of the worker steps that act on a whole group (scoring the copies
+ * together, mail suppression, closing the copies of a cancelled call): true when the
+ * group's institution has another group with the same deadline day, because a copy may
+ * then belong to the other call. Exception (13.12.2026, MSB uzman erbaş and sözleşmeli er
+ * calls closing the same day): every member of every such group, this one included, names
+ * a role, and this group's roles share none with any other such group's. Then no title
+ * can stand for the other call, and the group is safe to act on. Nothing else is loosened:
+ * one generic title in any of the groups keeps the old rule.
+ */
+export function baskaCagriKarisabilir<T>(gruplar: T[][], grup: T[], bilgi: (o: T) => DuyuruBilgisi): boolean {
+  const digerleri = gruplar.filter((g) => g !== grup && ayniKurumGunu(bilgi(g[0]), bilgi(grup[0])));
+  if (!digerleri.length) return false;
+  const bizim = grupRolleri(grup, bilgi);
+  if (!bizim) return true;
+  return digerleri.some((g) => {
+    const onlarin = grupRolleri(g, bilgi);
+    return !onlarin || [...onlarin].some((r) => bizim.has(r));
+  });
+}
+
+/**
+ * Collectors' note for an ad whose text is only on the institution's site and was not
+ * read (worker/kaynaklar/kariyerkapisi.ts, Kariyer Kapısı ilanTipi 2). Keep in step.
+ */
+export const KURUM_SITESI_NOTU = "İlan metni kurum sitesinde:";
+
+/**
+ * PostgREST filter (for `.or()`) on kariyer_ilanlar: ads whose text was not read at all
+ * (no text, or only the "on the institution's site" note). Lets a list find such copies
+ * without loading every ad's full text; same rule as metniOkunmadiMi.
+ */
+export const METINSIZ_KOSULU = `aciklama.is.null,aciklama.eq."",aciklama.like."*${KURUM_SITESI_NOTU}*"`;
+
+/**
+ * True when nothing of the ad's text was read: no text, or only the note that it is on
+ * the institution's site. Such a copy was scored from its title, so it must not speak for
+ * a group over a copy whose text was read (MSB uzman erbaş, 13.12.2026: the title-only
+ * Kariyer Kapısı copy showed 55 while the read Kamu İlan copy was "ele": men only).
+ */
+export function metniOkunmadiMi(aciklama: string | null | undefined): boolean {
+  const metin = (aciklama ?? "").trim();
+  return !metin || metin.includes(KURUM_SITESI_NOTU);
+}
+
+/**
+ * May this read copy's verdict count against a title-only copy of the same announcement?
+ * Not when the verdict came from the title rules or the mechanical filter ("Filtre: …",
+ * duyuruEngeli: follow-up, academic, görevde yükselme) or from the title pre-check ("Ön
+ * eleme: …", the text was not read): such a row says nothing about the call the other copy
+ * stands for, and worker/degerlendir.ts kopyalariBul never counts it as a copy either.
+ */
+export function okunanKararVerebilirMi(e: { gerekce: string | null; kaynak: string; baslik: string }): boolean {
+  const gerekce = (e.gerekce ?? "").trim();
+  if (gerekce.startsWith("Filtre:") || gerekce.startsWith("Ön eleme:")) return false;
+  return !duyuruEngeli({ kaynak: e.kaynak as Kaynak, baslik: e.baslik }, { onlisans: true });
+}
+
+/**
+ * The read copies (`okunanlar`) of a group decide for its title-only copies (`metinsizler`)
+ * only when the grouping is unambiguous: every title in the group names a role (a generic
+ * title matches any call), each read copy shares a role with each title-only one, and the
+ * institution's other groups of that deadline day cannot be mixed in (baskaCagriKarisabilir;
+ * `gruplar` must hold `grup` itself). Shared by the site's cards (app/kariyer/page.tsx) and
+ * the Son günler reminder (worker/bildir.ts), so both judge one group the same way.
+ */
+export function okunanKopyaSozSahibiMi<T>(
+  gruplar: T[][],
+  grup: T[],
+  okunanlar: T[],
+  metinsizler: T[],
+  bilgi: (o: T) => DuyuruBilgisi
+): boolean {
+  if (!okunanlar.length || !metinsizler.length) return false;
+  if (!grupRolleri(grup, bilgi)) return false;
+  const ortakRol = (a: T, b: T) => {
+    const rb = roller(bilgi(b).baslik);
+    return [...roller(bilgi(a).baslik)].some((r) => rb.has(r));
+  };
+  if (!okunanlar.every((o) => metinsizler.every((m) => ortakRol(o, m)))) return false;
+  return !baskaCagriKarisabilir(gruplar, grup, bilgi);
 }
 
 /** "İSTANBUL / FATİH" -> "İSTANBUL", "Ankara (Çankaya)" -> "Ankara". Parmak izi için; filtre için değil. */

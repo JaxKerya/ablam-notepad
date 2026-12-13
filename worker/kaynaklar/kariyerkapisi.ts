@@ -19,12 +19,20 @@
 // forms are only BBCode links inside the preview and position texts:
 // [url=https://kariyerkapisi.gov.tr/Ups/Evraklar/…pdf]tıklayınız[/url]. They are
 // taken out before bbcodeTemizle strips the tags and read with ekleriOku.
+//
+// External-link ads (ilanTipi 2) carry no text on the platform: since 13.12.2026 the page
+// at basvuruLinki is opened when it is on an official public host (kurumsayfasi.ts), its
+// text becomes the ad text and its documents go to ekleriOku with the platform's own.
+// At most DIS_SAYFA_SINIRI such pages per run; an ad whose page was not read is stored
+// with the KURUM_SITESI_NOTU line ("… okunamadı"), counts as partial and is read again
+// by the daily re-read (worker/yenidenoku.ts).
 
 import type { HamIlan } from "../../lib/kariyer";
-import { sadelestir, sonucaGoreAlimMi } from "../../lib/kariyer";
+import { KURUM_SITESI_NOTU, sadelestir, sonucaGoreAlimMi } from "../../lib/kariyer";
 import { ILAN_MODEL_SINIRI } from "../../lib/kariyer-prompts";
 import { aciklamaKur, ekAdresi, ekleriOku, kisiselListeMi, type Bolum, type EkAdayi, type EkKaydi } from "./ekler";
 import { getir, nazikBekle } from "./http";
+import { EK_UZANTISI, kurumSayfasiOku, RESMI_ALAN, resmiAdres, resmiIndir } from "./kurumsayfasi";
 
 const API = "https://api.kariyerkapisi.gov.tr/api";
 const SITE = "https://kariyerkapisi.gov.tr";
@@ -85,14 +93,6 @@ export function bbcodeTemizle(metin: string): string {
 const BBCODE_BAGLANTI = /\[url(?:=["']?([^\]"']+)["']?)?\]([\s\S]*?)\[\/url\]/gi;
 /** Link texts that say nothing about the file ("tıklayınız.", a bare address) */
 const ANLAMSIZ_BAGLANTI = /^(https?:|www\.)|t[ıi]kla|^(indir|ek|dosya|link|ba[gğ]lant[ıi]|buraya)\.?$/i;
-
-/**
- * Official public hosts besides *.gov.tr: universities, municipalities, schools, the
- * armed forces and the police publish their tables on their own domains
- */
-const RESMI_ALAN = /\.(gov|edu|bel|k12|tsk|pol)\.tr$/;
-/** Document and spreadsheet files; position tables often come as xls/xlsx/ods */
-const EK_UZANTISI = /\.(pdf|docx?|rtf|xlsx?|odt|ods)$/i;
 
 /** Attachment worth fetching: a file under kariyerkapisi.gov.tr/Ups/, or a document/spreadsheet on an official public host */
 function ekMi(url: URL): boolean {
@@ -173,6 +173,47 @@ const detayEksikNotu = (eksik: string) =>
 
 const pozisyonAdi = (p: Pozisyon) => (p.unvan || p.ilanBaslik || "Pozisyon").trim();
 
+/**
+ * Institution pages opened per run for external-link ads (ilanTipi 2). Each is one GET
+ * (plus its documents); the pool holds about 25 open ads, so a handful a run is plenty.
+ * Further external-link ads are left out unread (not stored) and come again next run.
+ */
+const DIS_SAYFA_SINIRI = 5;
+/**
+ * Documents per ad read from an institution's page, and Claude scan transcriptions among
+ * them: far above a real announcement page (MSB: one guide), far below ekleriOku's general
+ * ceilings (40 files, 20 scans), because a page that also lists other calls' files must not
+ * cost this ad dozens of downloads and paid scans. Safety ceilings, logged when hit.
+ */
+const DIS_SAYFA_EN_COK_DOSYA = 10;
+const DIS_SAYFA_EN_COK_TARAMA = 3;
+
+/** What became of an external-link ad's institution page (stored as ham.disSayfa) */
+type DisSayfa =
+  | { durum: "okundu"; adres?: string; karakter: number }
+  | { durum: "okunamadi"; neden: string }
+  /** Not an official public host: never opened, a retry would change nothing */
+  | { durum: "resmiDegil" }
+  /** Results/follow-up notice: its page may list candidates, it is not opened */
+  | { durum: "takip" };
+
+/**
+ * Ad text when nothing of the institution's page was read. Starts with KURUM_SITESI_NOTU
+ * (lib/kariyer.ts metniOkunmadiMi, METINSIZ_KOSULU) and says "okunamadı"/"okunmadı", so
+ * lib/kariyer.ts metinEksikMi and worker/yenidenoku.ts metniEksikMi count it as partial.
+ */
+function kurumSitesiNotu(link: string, d: DisSayfa): string {
+  const neden =
+    d.durum === "resmiDegil"
+      ? "adres resmî kamu alan adı olmadığı için açılmadı, metni okunmadı"
+      : d.durum === "takip"
+        ? "sonuç/takip duyurusu olduğu için sayfası okunmadı"
+        : d.durum === "okunamadi"
+          ? `sayfa okunamadı: ${d.neden}`
+          : "sayfada ve eklerinde ilan metni okunamadı";
+  return `${KURUM_SITESI_NOTU} ${link} [${neden}; koşullar ilanın aslından doğrulanmalı.]`;
+}
+
 /** Marks a post whose quota provinces are all outside her cities */
 const IL_DISI = " (il dışı)";
 
@@ -248,6 +289,10 @@ export async function kariyerKapisiTara(secenekler: KariyerKapisiSecenekleri) {
   let ertelenen = 0;
   /** Ads stored without part of their detail after DETAY_ERTELEME failed runs */
   let eksikKaydedilen = 0;
+  /** External-link ads' institution pages: opened this run, not read; ads left for the next run */
+  let disSayfaAcilan = 0;
+  let disSayfaOkunamayan = 0;
+  let disSayfaErtelenen = 0;
   /** The list's deadline for known ads: a later one extends the stored date (worker/takip.ts) */
   const sonGunler: { kaynakId: string; sonBasvuru: string }[] = [];
   for (const i of aktif) {
@@ -259,6 +304,11 @@ export async function kariyerKapisiTara(secenekler: KariyerKapisiSecenekleri) {
     // Deferred ads count too: while the detail service fails, every unknown ad would
     // otherwise get two requests each run with no cap
     if (ilanlar.length + ertelenen >= detaySiniri) continue;
+    // This run's institution pages are used up: unknown, the ad is read next run
+    if (i.ilanTipi === 2 && disSayfaAcilan >= DIS_SAYFA_SINIRI) {
+      disSayfaErtelenen++;
+      continue;
+    }
 
     let pozisyonlar: Pozisyon[] = [];
     let onizlemeMetni = "";
@@ -341,8 +391,33 @@ export async function kariyerKapisiTara(secenekler: KariyerKapisiSecenekleri) {
     // technical safety ceiling (ILAN_MODEL_SINIRI) remains.
     const bolumler: Bolum[] = [];
     if (eksikler.length) bolumler.push({ metin: detayEksikNotu(eksikler.join(" ve ")), oncelik: 0, tavan: ILAN_MODEL_SINIRI });
+    // External-link ad without text of its own: the institution's page is the announcement.
+    // Its text is a section like the platform's (20, the announcement itself); its
+    // documents join the platform's attachment candidates below
+    let disSayfa: DisSayfa | undefined;
+    let disSayfaBolumu = 0;
     if (i.ilanTipi === 2 && !govde && !pozisyonGovdeleri.some(Boolean) && i.basvuruLinki) {
-      bolumler.push({ metin: `İlan metni kurum sitesinde: ${i.basvuruLinki}`, oncelik: 0, tavan: ILAN_MODEL_SINIRI });
+      if (takip) disSayfa = { durum: "takip" };
+      else if (!resmiAdres(i.basvuruLinki)) disSayfa = { durum: "resmiDegil" };
+      else {
+        disSayfaAcilan++;
+        const sayfa = await kurumSayfasiOku(i.basvuruLinki, {
+          etiket: `Kariyer Kapısı ${i.guid.slice(0, 8)}`,
+          log,
+          // Tells the call's own page from a home page or another call's page
+          ilan: { baslik: i.ilanBaslik, kurum: i.kurumAdi?.trim() || undefined },
+        });
+        if (sayfa.durum === "okundu") {
+          disSayfa = { durum: "okundu", adres: sayfa.adres, karakter: sayfa.karakter };
+          bolumler.push(...sayfa.bolumler);
+          disSayfaBolumu = sayfa.bolumler.length;
+          for (const e of sayfa.ekler) if (!ekAdaylari.has(e.url)) ekAdaylari.set(e.url, e);
+        } else {
+          disSayfa = { durum: "okunamadi", neden: sayfa.neden ?? "bilinmiyor" };
+          disSayfaOkunamayan++;
+        }
+        await nazikBekle();
+      }
     }
     if (gosterilecek.length) {
       // Every post's fields, whole (was 6k-16k, which cut the last posts of a long ad)
@@ -386,15 +461,29 @@ export async function kariyerKapisiTara(secenekler: KariyerKapisiSecenekleri) {
         etiket: `Kariyer Kapısı ${i.guid.slice(0, 8)}`,
         log,
         taban: SITE,
-        // Every candidate already passed ekMi (official host, /Ups/ or a document extension);
-        // /Ups/ links often carry no extension, the real type comes from the bytes
+        // Every candidate already passed ekMi (official host, /Ups/ or a document extension)
+        // or kurumsayfasi.ts sayfaEkleri (official host; a document extension or a download
+        // handler on the page's host). /Ups/ and handler links often carry no extension,
+        // the real type comes from the bytes
         uzantisizKabul: true,
-        // File, scan and time limits: ekleriOku's defaults (safety ceilings, not content rules)
+        // File, scan and time limits: ekleriOku's defaults (safety ceilings, not content
+        // rules); lower for an institution page's documents, which are also downloaded only
+        // while every redirect stays on an official host (kurumsayfasi.ts resmiIndir)
+        ...(disSayfa?.durum === "okundu" ? { indir: resmiIndir, enCokDosya: DIS_SAYFA_EN_COK_DOSYA, enCokGorsel: DIS_SAYFA_EN_COK_TARAMA } : {}),
       });
       bolumler.push(...sonuc.bolumler);
       ozetSatiri = sonuc.ozetSatiri;
       ekKaydi = sonuc.kayit;
       okunanEk += sonuc.bolumler.length;
+      disSayfaBolumu += disSayfa ? sonuc.bolumler.length : 0;
+    }
+    if (disSayfa && !disSayfaBolumu) {
+      // Nothing of the institution's page or its documents was read: the link stays, marked partial
+      if (disSayfa.durum === "okundu") {
+        disSayfa = { durum: "okunamadi", neden: "sayfada ve eklerinde metin okunamadı" };
+        disSayfaOkunamayan++;
+      }
+      bolumler.push({ metin: kurumSitesiNotu(i.basvuruLinki, disSayfa), oncelik: 0, tavan: ILAN_MODEL_SINIRI });
     }
     const aciklama = aciklamaKur(bolumler, ozetSatiri);
     ilanlar.push({
@@ -413,6 +502,8 @@ export async function kariyerKapisiTara(secenekler: KariyerKapisiSecenekleri) {
         // Always written: a later complete re-read must overwrite the flag when merged
         detayEksik: eksikler.length ? eksikler.join(" ve ") : false,
         ekler: ekKaydi,
+        // Always written: worker/yenidenoku.ts reads ads stored before this field once more
+        disSayfa: disSayfa ?? null,
         ...(takip && ekAdaylari.size ? { okunmayanEkSayisi: ekAdaylari.size } : {}),
         ekSurumu: 4,
       },
@@ -424,6 +515,8 @@ export async function kariyerKapisiTara(secenekler: KariyerKapisiSecenekleri) {
   const uyarilar = [
     ertelenen ? `${ertelenen} ilanın detay isteği düştü, sonraki taramaya bırakıldı` : "",
     eksikKaydedilen ? `${eksikKaydedilen} ilan ${DETAY_ERTELEME} koşudur detayı okunamadığı için eksik kaydedildi` : "",
+    disSayfaOkunamayan ? `${disSayfaOkunamayan} dış bağlantılı ilanın kurum sayfası okunamadı (eksik kaydedildi)` : "",
+    disSayfaErtelenen ? `${disSayfaErtelenen} dış bağlantılı ilanın kurum sayfası bu taramanın sınırı (${DIS_SAYFA_SINIRI}) dolduğu için sonraki taramaya bırakıldı` : "",
   ].filter(Boolean);
   if (uyarilar.length) log(`Kariyer Kapısı: ${uyarilar.join("; ")}`);
   return { ilanlar, gorulen: aktif.length, sonGunler, ...(uyarilar.length ? { uyari: uyarilar.join("; ") } : {}) };

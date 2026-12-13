@@ -40,7 +40,7 @@ export const nazikBekle = () => bekle(1500 + Math.random() * 2000);
  * government server must not cost an ad its page. A safety ceiling, not a content rule;
  * there is deliberately no response-size limit.
  */
-export async function getir(url: string, init: UndiciRequestInit = {}, zamanAsimiMs = 60_000) {
+export async function getir(url: string, init: UndiciRequestInit = {}, zamanAsimiMs = 60_000, yonlendirmeDondur = false) {
   const denetim = new AbortController();
   const sayac = setTimeout(() => denetim.abort(), zamanAsimiMs);
   try {
@@ -54,7 +54,8 @@ export async function getir(url: string, init: UndiciRequestInit = {}, zamanAsim
         ...(init.headers as Record<string, string> | undefined),
       },
     });
-    if (!cevap.ok) {
+    // yonlendirmeDondur (with redirect: "manual"): a 3xx answer goes back to the caller
+    if (!cevap.ok && !(yonlendirmeDondur && cevap.status >= 300 && cevap.status < 400)) {
       throw new Error(`HTTP ${cevap.status} — ${url.slice(0, 120)}`);
     }
     return cevap;
@@ -64,6 +65,15 @@ export async function getir(url: string, init: UndiciRequestInit = {}, zamanAsim
   } finally {
     clearTimeout(sayac);
   }
+}
+
+/**
+ * getir that does not follow redirects: a 3xx answer is returned with its Location header,
+ * so the caller decides where it may go (worker/kaynaklar/kurumsayfasi.ts follows only
+ * official public-sector hosts). Plain fetch follows a redirect to any host.
+ */
+export function getirYonlendirmeden(url: string, init: UndiciRequestInit = {}, zamanAsimiMs = 60_000) {
+  return getir(url, { ...init, redirect: "manual" }, zamanAsimiMs, true);
 }
 
 const VARLIKLAR: Record<string, string> = {

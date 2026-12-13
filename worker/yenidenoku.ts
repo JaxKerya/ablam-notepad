@@ -18,9 +18,23 @@
 // Since 13.12.2026 a re-read may also move the deadline, but only to a LATER date (an
 // extension); and ilan.gov.tr, whose list gives no deadline, has its open ads due within
 // two days read once more a day just for that (sonGunIcin).
+//
+// Since 13.12.2026 Kariyer Kapısı reads the institution's page of an external-link ad
+// (ilanTipi 2, kaynaklar/kurumsayfasi.ts). Such ads stored before hold only the
+// "İlan metni kurum sitesinde: <link>" line; they are read once more (kurumSayfasiBekliyor)
+// even when their daily tries are spent.
 
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { duyuruEngeli, ISKUR_KAMU_ISARETI, ISKUR_KURUM_DISI_NOTU, type FiltreProfili, type HamIlan, type Kaynak } from "../lib/kariyer";
+import {
+  duyuruEngeli,
+  ISKUR_KAMU_ISARETI,
+  ISKUR_KURUM_DISI_NOTU,
+  KURUM_SITESI_NOTU,
+  metniOkunmadiMi,
+  type FiltreProfili,
+  type HamIlan,
+  type Kaynak,
+} from "../lib/kariyer";
 import { kaynakTarihi } from "./degerlendir";
 import { dahaGecTarih, takipBirlestir, takipKimlikleri, takipNotlari } from "./takip";
 
@@ -127,8 +141,14 @@ export function metniEksikMi(kaynak: Kaynak, aciklama: string | null | undefined
   // İŞKUR Kurum Dışı puts its application note above the announcement text
   const metin = (aciklama ?? "").trim().replace(ISKUR_KURUM_DISI_NOTU, "").trim();
   if (metin.startsWith(DOSYASIZ) || metin.startsWith(TAVAN_USTU)) return false;
+  const h = (ham ?? {}) as { ekler?: unknown; ekSayisi?: unknown; detayEksik?: unknown; disSayfa?: { durum?: unknown } | null };
+  // Kariyer Kapısı external-link ad whose institution page was not read. Not retried when
+  // the link is not on an official host or the notice is a results/follow-up one: the
+  // collector never opens those, a retry would read nothing more
+  if (kaynak === "kariyerkapisi" && metin.includes(KURUM_SITESI_NOTU)) {
+    return h.disSayfa?.durum !== "resmiDegil" && h.disSayfa?.durum !== "takip";
+  }
   if (metin.length < KISA_METIN || OKUNAMADI_NOTU.test(metin)) return true;
-  const h = (ham ?? {}) as { ekler?: unknown; ekSayisi?: unknown; detayEksik?: unknown };
   // Yerel Yönetimler: the page is a one-paragraph summary, the announcement is the attachment
   if (kaynak === "yerelyonetim" && h.ekSayisi === 0) return true;
   // Kariyer Kapısı: stored after its preview or position request kept failing (kariyerkapisi.ts)
@@ -173,7 +193,21 @@ export function eskiKuralliMi(kaynak: Kaynak, aciklama: string | null | undefine
 const pozisyonSayisi = (ham: unknown) => Number((ham as { pozisyonSayisi?: unknown } | null)?.pozisyonSayisi) || 0;
 
 const denemeler = (ham: TekrarSatiri["ham"]) =>
-  (ham?.yenidenOkuma ?? {}) as { sayi?: number; son?: string; surum?: number; surumSayi?: number };
+  (ham?.yenidenOkuma ?? {}) as { sayi?: number; son?: string; surum?: number; surumSayi?: number; disSayfaSayi?: number };
+
+/**
+ * Kariyer Kapısı external-link ad (ilanTipi 2) stored before the collector read the
+ * institution's page (no ham.disSayfa, only the KURUM_SITESI_NOTU line): due for a read
+ * under the new rule, up to EN_COK_SURUM_DENEMESI times, counted apart from the daily
+ * tries (which a week of title-only retries may have spent). The re-read stores
+ * ham.disSayfa, so once it went through the ad is not picked for this again.
+ */
+const kurumSayfasiBekliyor = (kaynak: Kaynak, r: TekrarSatiri) =>
+  kaynak === "kariyerkapisi" &&
+  Number(r.ham?.ilanTipi) === 2 &&
+  r.ham?.disSayfa === undefined &&
+  (r.aciklama ?? "").includes(KURUM_SITESI_NOTU) &&
+  (denemeler(r.ham).disSayfaSayi ?? 0) < EN_COK_SURUM_DENEMESI;
 
 /** Due for one read under the current rules: not yet read under them, tries left */
 const surumuEski = (kaynak: Kaynak, r: TekrarSatiri) => {
@@ -218,7 +252,7 @@ export async function tekrarOkunacaklar(db: SupabaseClient, kaynak: Kaynak, filt
     const d = denemeler(r.ham);
     return (
       new Date(d.son ?? r.gorulme).getTime() < esik &&
-      (((d.sayi ?? 0) < EN_COK_DENEME && metniEksikMi(kaynak, r.aciklama, r.ham)) || surumuEski(kaynak, r))
+      (((d.sayi ?? 0) < EN_COK_DENEME && metniEksikMi(kaynak, r.aciklama, r.ham)) || surumuEski(kaynak, r) || kurumSayfasiBekliyor(kaynak, r))
     );
   };
   // Due within two days and not looked at today: the deadline may have been extended
@@ -248,6 +282,7 @@ export async function tekrarOkunacaklar(db: SupabaseClient, kaynak: Kaynak, filt
       sayi: (d.sayi ?? 0) + 1,
       son: new Date(simdi).toISOString(),
       ...(surumuEski(kaynak, r) ? { surumSayi: (d.surumSayi ?? 0) + 1 } : {}),
+      ...(kurumSayfasiBekliyor(kaynak, r) ? { disSayfaSayi: (d.disSayfaSayi ?? 0) + 1 } : {}),
     };
     // A deadline check is not a text try: only its own day is stamped
     const ham = r.sonGunIcin
@@ -288,14 +323,20 @@ export async function tekrarOkunanlariYaz(
     // The source read it under the current rules: whatever came of it, this ad is not
     // picked again for the rules alone
     const yenidenOkuma = { ...denemeler(r.ham), surum: OKUMA_SURUMU };
+    // Still nothing but the "on the institution's site" note (Kariyer Kapısı ilanTipi 2, the
+    // page could not be read again): never better, however much longer its reason makes it.
+    // Stored, it would flag a paid re-score of an ad still scored from its title alone
+    const yalnizNot = metniOkunmadiMi(yeni);
     // Better = complete now, or clearly longer; never a much shorter text over a real one.
     // A text that was complete and is only read again under the new rules must not shrink
     // much either: new limits keep more, so a far shorter text is a failed read
-    const daha = r.surumIcin
-      ? yeni !== eski && yeni.length >= eski.length * 0.8 && (tamam || yeni.length >= eski.length + 200)
-      : tamam
-        ? eski.length < KISA_METIN || yeni.length >= eski.length * 0.6
-        : yeni.length >= eski.length + 200;
+    const daha =
+      !yalnizNot &&
+      (r.surumIcin
+        ? yeni !== eski && yeni.length >= eski.length * 0.8 && (tamam || yeni.length >= eski.length + 200)
+        : tamam
+          ? eski.length < KISA_METIN || yeni.length >= eski.length * 0.6
+          : yeni.length >= eski.length + 200);
     if (!daha || (pozisyonSayisi(r.ham) > 0 && pozisyonSayisi(i.ham) === 0)) {
       if (r.surumIcin) {
         log(`  yeni kurallarla okunan metin eskisinden iyi değil, eskisi kaldı: ${r.baslik.slice(0, 70)} (${eski.length} -> ${yeni.length} karakter)`);
@@ -303,10 +344,18 @@ export async function tekrarOkunanlariYaz(
         log(`  metin yine okunamadı (${denemeler(r.ham).sayi}/${EN_COK_DENEME}): ${r.baslik.slice(0, 70)}`);
       }
       const surumYaz = (denemeler(r.ham).surum ?? 0) < OKUMA_SURUMU;
-      if (surumYaz || sonBasvuru) {
+      // What became of the institution's page is kept even though the note stays as it was:
+      // a link that is not official or a follow-up notice is then not tried again, and an
+      // old ad leaves the one-off institution-page queue (kurumSayfasiBekliyor)
+      const disSayfa = yalnizNot ? (i.ham as { disSayfa?: unknown } | undefined)?.disSayfa : undefined;
+      const hamYaz = surumYaz || disSayfa !== undefined;
+      if (hamYaz || sonBasvuru) {
         const { error: h } = await db
           .from("kariyer_ilanlar")
-          .update({ ...(surumYaz ? { ham: { ...(r.ham ?? {}), yenidenOkuma } } : {}), ...(sonBasvuru ? { son_basvuru: sonBasvuru } : {}) })
+          .update({
+            ...(hamYaz ? { ham: { ...(r.ham ?? {}), ...(surumYaz ? { yenidenOkuma } : {}), ...(disSayfa !== undefined ? { disSayfa } : {}) } } : {}),
+            ...(sonBasvuru ? { son_basvuru: sonBasvuru } : {}),
+          })
           .eq("id", r.id);
         if (h) log(`  okuma sürümü yazılamadı (${r.baslik.slice(0, 60)}): ${h.message}`);
       }

@@ -15,12 +15,15 @@ import { Resend } from "resend";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   acilacakKopya,
-  ayniKurumGunu,
+  baskaCagriKarisabilir,
   ekDogrula,
   duyuruGruplari,
   ISKUR_KAMU_KOSULU,
   kalanGun,
   kaynakEtiketi,
+  METINSIZ_KOSULU,
+  okunanKararVerebilirMi,
+  okunanKopyaSozSahibiMi,
   OZEL_KAYNAK_LISTESI,
   sadelestir,
   sonBasvuruMetni,
@@ -279,6 +282,9 @@ interface KopyaAdayi extends DuyuruBilgisi {
   url: string | null;
 }
 
+/** Row cap of the copy lookups; reaching it means the result may be cut */
+const KOPYA_SINIRI = 1000;
+
 /** Stored public ads sharing a deadline day with the waiting ones, with their notified stamp */
 async function kopyaAdaylari(db: SupabaseClient, liste: EslesmeSatiri[]): Promise<KopyaAdayi[]> {
   const gunler = [...new Set(liste.map((e) => e.kariyer_ilanlar?.son_basvuru?.slice(0, 10)).filter((g): g is string => !!g))];
@@ -290,12 +296,28 @@ async function kopyaAdaylari(db: SupabaseClient, liste: EslesmeSatiri[]): Promis
     .not("kaynak", "in", OZEL_KAYNAK_LISTESI)
     .neq("kaynak", "iskur")
     .order("gorulme", { ascending: true })
-    .limit(1000);
+    .limit(KOPYA_SINIRI);
   if (error) throw new Error(`kopya adayları okunamadı: ${error.message}`);
+  // A cut list could hide an institution's other call that day: fail open (send everything)
+  if ((data ?? []).length >= KOPYA_SINIRI) throw new Error(`kopya adayları ${KOPYA_SINIRI} satırı aştı`);
   return (data ?? []).map((r) => {
     const e = (Array.isArray(r.kariyer_eslesmeler) ? r.kariyer_eslesmeler[0] : r.kariyer_eslesmeler) as { bildirildi: string | null; karar: string | null } | null;
     return { id: r.id, kaynak: r.kaynak, baslik: r.baslik, sirket: r.sirket, son_basvuru: r.son_basvuru, bildirildi: e?.bildirildi ?? null, karar: e?.karar ?? null, url: r.kaldirildi ? null : r.url };
   });
+}
+
+/**
+ * Ids of stored ads with a deadline on these days whose text was not read (lib/kariyer.ts
+ * METINSIZ_KOSULU): ids only, the texts can be very long. Such a copy was scored from its
+ * title and never stands for a group over a copy whose text was read.
+ */
+async function metinsizIlanlar(db: SupabaseClient, gunler: string[]): Promise<Set<string>> {
+  if (!gunler.length) return new Set();
+  const { data, error } = await db.from("kariyer_ilanlar").select("id").in("son_basvuru", gunler).or(METINSIZ_KOSULU).limit(KOPYA_SINIRI);
+  if (error) throw new Error(`metni okunmamış ilanlar okunamadı: ${error.message}`);
+  // A cut set would count a title-only copy as read: callers fall back to the old order
+  if ((data ?? []).length >= KOPYA_SINIRI) throw new Error(`metni okunmamış ilanlar ${KOPYA_SINIRI} satırı aştı`);
+  return new Set((data ?? []).map((r) => r.id as string));
 }
 
 /**
@@ -308,7 +330,8 @@ async function kopyaAdaylari(db: SupabaseClient, liste: EslesmeSatiri[]): Promis
  * Kept ads get `ayrica`. Suppression is careful because a lost mail cannot be undone:
  * a copy marked by the trial-source filter (sessiz) was never mailed and does not count,
  * and when one institution has more than one call on that deadline day nothing of it is
- * suppressed (a generic title could otherwise stand in for another call). A failed
+ * suppressed (a generic title could otherwise stand in for another call), unless the calls
+ * are told apart by disjoint roles in every title (lib/kariyer.ts baskaCagriKarisabilir). A failed
  * lookup sends everything: a repeat beats a miss.
  */
 async function kopyalariAyikla(
@@ -324,6 +347,11 @@ async function kopyalariAyikla(
     log(`UYARI: ${(e as Error).message}; kopyalar ayıklanmadan gönderiliyor`);
     return { liste, eslik: [] };
   }
+  // Only the order of the copies depends on it: a failed lookup keeps the score order
+  const metinsiz = await metinsizIlanlar(db, [...new Set(adaylar.map((a) => a.son_basvuru?.slice(0, 10)).filter((g): g is string => !!g))]).catch((e) => {
+    log(`UYARI: ${(e as Error).message}; kopyalar yalnız puana göre sıralanıyor`);
+    return new Set<string>();
+  });
   const bekleyen = new Map(liste.map((e) => [e.ilan_id, e]));
   const gruplar = duyuruGruplari(adaylar, (a) => a);
   const oncedenGiden: string[] = [];
@@ -332,15 +360,19 @@ async function kopyalariAyikla(
     if (g.length < 2) continue;
     const bu = g.filter((a) => bekleyen.has(a.id));
     if (!bu.length) continue;
-    // Another group of the same institution and day = several calls that day: hands off
-    if (gruplar.some((h) => h !== g && ayniKurumGunu(h[0], g[0]))) continue;
+    // Another group of the same institution and day = several calls that day: hands off,
+    // unless every title names a role and the calls' roles are disjoint (as kopyalariBul)
+    if (baskaCagriKarisabilir(gruplar, g, (a) => a)) continue;
     // An ad lifted to a strong match on re-scoring (olcum.yukseldi) is news even though a
     // weaker mail about the announcement went out before. Not when another copy already
     // went out as a strong match: a scanned copy's text read a day later lifts it too.
     const yukselen = bu.some((a) => yukseldiMi(bekleyen.get(a.id)!));
     const gonderilmis = g.some((a) => a.bildirildi && !bekleyen.has(a.id) && !sessiz.has(a.kaynak) && (!yukselen || a.karar === "bildir"));
-    // Best copy first: highest score, then the one seen first (stable)
-    const sirali = [...bu].sort((a, b) => bekleyen.get(b.id)!.puan - bekleyen.get(a.id)!.puan);
+    // Best copy first: one whose text was read before a title-only one, then the highest
+    // score, then the one seen first (stable)
+    const sirali = [...bu].sort(
+      (a, b) => Number(metinsiz.has(a.id)) - Number(metinsiz.has(b.id)) || bekleyen.get(b.id)!.puan - bekleyen.get(a.id)!.puan
+    );
     const kalan = gonderilmis ? null : sirali[0];
     for (const a of sirali) if (a !== kalan) (gonderilmis ? oncedenGiden : eslik).push(a.id);
     if (kalan) {
@@ -450,7 +482,13 @@ interface SonGunSatiri extends EslesmeSatiri {
  * any copy was already reminded, because the site shows one card for the group and her
  * mark lands on that one copy. A group qualifies when it was mailed before today (not
  * minutes ago in this same run) through a source that is really mailed (not a trial
- * source), and its best copy is a bildir/ozet match of 60 or more.
+ * source), and its best copy is a bildir/ozet match of 60 or more. When a title-only copy is
+ * grouped with copies whose text was read, the read copies decide whether it qualifies and
+ * one of them is shown if it can be: a title-only copy's score does not speak over the
+ * verdict of the text (MSB uzman erbaş, 13.12.2026). Only when the grouping is unambiguous
+ * (lib/kariyer.ts okunanKopyaSozSahibiMi, the same rule as the site's cards) and only read
+ * copies whose verdict is about the text (okunanKararVerebilirMi): a reminder lost to
+ * another call's verdict cannot be sent later.
  */
 async function sonGunler(db: SupabaseClient, sessiz: Set<string>): Promise<{ secilen: EslesmeSatiri[]; damga: string[] }> {
   const bugun = turkiyeGunu();
@@ -474,14 +512,30 @@ async function sonGunler(db: SupabaseClient, sessiz: Set<string>): Promise<{ sec
   })) as SonGunSatiri[];
   const secilen: EslesmeSatiri[] = [];
   const damga: string[] = [];
-  for (const g of duyuruGruplari(liste, (e) => e.kariyer_ilanlar!)) {
+  // A failed lookup counts every copy as read, as before
+  const metinsiz = await metinsizIlanlar(db, [...new Set(liste.map((e) => e.kariyer_ilanlar?.son_basvuru?.slice(0, 10)).filter((g): g is string => !!g))]).catch(
+    () => new Set<string>()
+  );
+  const bilgi = (e: SonGunSatiri) => e.kariyer_ilanlar!;
+  const gruplar = duyuruGruplari(liste, bilgi);
+  for (const g of gruplar) {
     if (secilen.length >= SON_GUNLER_EN_FAZLA) break;
     if (g.some((e) => e.basvuru_durumu || e.geri_bildirim === "ilgilenmedim" || e.basvuru_hatirlatma)) continue;
     const gonderildi = g.some(
       (e) => e.bildirildi && Date.parse(e.bildirildi) < bugunBasi && !sessiz.has(e.kariyer_ilanlar?.kaynak ?? "") && (e.karar === "bildir" || e.karar === "ozet")
     );
-    // Rows come sorted by score, so the first qualifying copy is the best one
-    const en = g.find((e) => (e.karar === "bildir" || e.karar === "ozet") && e.puan >= SON_GUNLER_EN_AZ_PUAN && !sessiz.has(e.kariyer_ilanlar?.kaynak ?? ""));
+    // Rows come sorted by score, so the first qualifying copy is the best one. When a copy's
+    // text was read, the read copies decide (a trial source's verdict counts too; only its
+    // row is not mailed) and a read copy is preferred as the one shown
+    const nitelikli = (e: SonGunSatiri) => (e.karar === "bildir" || e.karar === "ozet") && e.puan >= SON_GUNLER_EN_AZ_PUAN;
+    const gonderilebilir = (e: SonGunSatiri) => nitelikli(e) && !sessiz.has(e.kariyer_ilanlar?.kaynak ?? "");
+    const metinsizKopyalar = g.filter((e) => metinsiz.has(e.ilan_id));
+    const okunan = g.filter(
+      (e) => !metinsiz.has(e.ilan_id) && okunanKararVerebilirMi({ gerekce: e.gerekce, kaynak: e.kariyer_ilanlar?.kaynak ?? "", baslik: e.kariyer_ilanlar?.baslik ?? "" })
+    );
+    const okunanKarar = okunanKopyaSozSahibiMi(gruplar, g, okunan, metinsizKopyalar, bilgi);
+    if (okunanKarar && !okunan.some(nitelikli)) continue;
+    const en = (okunanKarar ? okunan.find(gonderilebilir) : undefined) ?? g.find(gonderilebilir);
     if (!gonderildi || !en) continue;
     const acilan = acilacakKopya(g.flatMap((e) => (e.kariyer_ilanlar && !sessiz.has(e.kariyer_ilanlar.kaynak) ? [e.kariyer_ilanlar] : [])));
     secilen.push(acilan && en.kariyer_ilanlar ? { ...en, kariyer_ilanlar: { ...en.kariyer_ilanlar, kaynak: acilan.kaynak, url: acilan.url } } : en);
