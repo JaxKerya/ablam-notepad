@@ -18,7 +18,11 @@ const ARA_SERTIFIKA = readFileSync(new URL("../sertifikalar/geotrust-tls-rsa-ca-
 // certificate's own AIA URL (crt.sectigo.com); chains to Sectigo Public Server
 // Authentication Root R46, which Node already trusts. Expires 2034-07-30.
 const SSL2BUY_ARA = readFileSync(new URL("../sertifikalar/ssl2buy-emea-rsa-ov.pem", import.meta.url), "utf8");
-const dagitici = new Agent({ connect: { ca: [...rootCertificates, ARA_SERTIFIKA, SSL2BUY_ARA] } });
+// And on www.pa.edu.tr (Polis Akademisi, POMEM watcher): "Sectigo Public Server
+// Authentication CA DV R36" is omitted. From the certificate's own AIA URL
+// (crt.sectigo.com), signed by Root R46 (checked 13.12.2026). Expires 2036-03-21.
+const SECTIGO_DV_ARA = readFileSync(new URL("../sertifikalar/sectigo-dv-r36.pem", import.meta.url), "utf8");
+const dagitici = new Agent({ connect: { ca: [...rootCertificates, ARA_SERTIFIKA, SSL2BUY_ARA, SECTIGO_DV_ARA] } });
 
 /** Gerçek bir tarayıcı gibi görünen istek başlıkları — bazı siteler boş UA'yı reddediyor */
 const TARAYICI_UA =

@@ -44,6 +44,7 @@ import {
   ekDogrula,
   ILAN_GUVENILIRLIGI,
   ISKUR_KAMU_ISARETI,
+  ISKUR_KURUM_DISI_NOTU,
   ISKUR_KAMU_KOSULU,
   kamuIlaniMi,
   kararVer,
@@ -89,14 +90,27 @@ export const bosOzet = (): DegerlendirmeOzeti => ({
  * else is collected there, and the title gate had dropped 65 of 67 open ones although
  * their text was downloaded (12.12.2026).
  */
-const KAPISIZ_KAYNAKLAR = new Set<string>(["ilangov", "kamuilan", "yerelyonetim", "kariyerkapisi", "iskurkamu", "adalet", "osym", "iskur"]);
+const KAPISIZ_KAYNAKLAR = new Set<string>(["ilangov", "kamuilan", "yerelyonetim", "kariyerkapisi", "iskurkamu", "iskurkurumdisi", "adalet", "osym", "pomem", "iskur"]);
 /** Below this many characters the ad text is a stub (title echo, search snippet, "metni okunamadı" note) */
 const KISA_ACIKLAMA = 300;
 const ACIKLAMASIZ_TAVAN = 70;
 
 const GUNLUK_TAVAN_USD =Number(process.env.GUNLUK_MALIYET_USD) || 1;
+/**
+ * Share of the daily cap kept for new ads (YENI_ILAN_PAYI env, 0-0.9, default 0.25): the
+ * re-score queue starts no ad once only this much of the cap is left. New ads use all of it.
+ */
+const YENI_ILAN_PAYI = (() => {
+  const p = Number(process.env.YENI_ILAN_PAYI);
+  return process.env.YENI_ILAN_PAYI && Number.isFinite(p) && p >= 0 && p <= 0.9 ? p : 0.25;
+})();
 
-/** Bugün (UTC) kaydedilmiş eşleşmelerin toplam model ücreti */
+/**
+ * Bugün (UTC) harcanan model ücreti: bugün yazılan satırların maliyetUsd + oncekiMaliyetUsd
+ * değeri. Önceki günlerin ücreti satırda gecmisMaliyetUsd'ye taşınır (gecmiseYaz) ve
+ * sayılmaz; 13.12.2026'ya kadar yeniden puanlanan satır eski günlerin ücretini de bugüne
+ * yazıyordu (denetim). Bu sürümden önce bugün yazılmış satırlar gün sonuna dek fazla sayar.
+ */
 async function bugunkuHarcama(db: SupabaseClient): Promise<number> {
   const gun = new Date().toISOString().slice(0, 10);
   const { data, error } = await db
@@ -106,7 +120,8 @@ async function bugunkuHarcama(db: SupabaseClient): Promise<number> {
     .limit(2000);
   // Okunamıyorsa "sıfır harcandı" değil "bilinmiyor": tavan dolu say, toplama sürsün
   if (error) return Number.POSITIVE_INFINITY;
-  // Yeniden puanlanan satır eski ücretini de taşır; ikisi birden sayılır
+  // oncekiMaliyetUsd: calls of an earlier pass spent today (a second pass, a re-score of a
+  // row first scored today); what earlier days spent sits in gecmisMaliyetUsd
   return (data ?? []).reduce(
     (t, r) => t + (Number((r as { maliyetUsd?: unknown }).maliyetUsd) || 0) + (Number((r as { onceki?: unknown }).onceki) || 0),
     0
@@ -126,6 +141,8 @@ async function yenidenPuanlanacaklar(db: SupabaseClient, sinir: number) {
     // Public-sector ads only: a flagged private-board ad is not worth a model call
     .not("kariyer_ilanlar.kaynak", "in", OZEL_KAYNAK_LISTESI)
     .or(ISKUR_KAMU_KOSULU, { referencedTable: "kariyer_ilanlar" })
+    // A removed ad (cancelled, gone from the source) is hidden everywhere; no paid re-score
+    .is("kariyer_ilanlar.kaldirildi", null)
     .eq("olcum->>yeniden", "true")
     .limit(sinir);
   return yenidenSatirlari(data);
@@ -153,6 +170,62 @@ async function kapidaKalanlar(db: SupabaseClient, sinir: number) {
     .or(`son_basvuru.is.null,son_basvuru.gte.${bugun}`, { referencedTable: "kariyer_ilanlar" })
     .limit(sinir);
   return yenidenSatirlari(data);
+}
+
+/** Stamp on a "Filtre: … lisans" row that the current education rule has checked it */
+const EGITIM_KONTROL_SURUMU = 1;
+
+/**
+ * One-time recovery (13.12.2026): the education pre-filter did not know "Ön-Lisans",
+ * "Meslek Yüksek Okulu" or "MYO" and dropped mixed ads as bachelor's-only. Rows of the last
+ * 30 days still holding that "Filtre:" verdict are tested again with the current sertFiltre;
+ * the ones that pass are returned to be scored like a re-score (the row is replaced, never
+ * deleted; damgaKarari keeps any mail stamp). The ones still dropped get
+ * olcum.egitimKontrol, so each row is read once, not every run. Closed and removed ads stay.
+ */
+async function lisansFiltresindeKalanlar(db: SupabaseClient, filtre: FiltreProfili, sinir: number, log: (m: string) => void) {
+  if (!filtre.onlisans) return [];
+  const bugun = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Istanbul" }).format(new Date());
+  const { data, error } = await db
+    .from("kariyer_eslesmeler")
+    .select("ilan_id, olcum, karar, bildirildi, geri_bildirim, basvuru_durumu, degerlendirildi, kariyer_ilanlar!inner(id, kaynak, kaynak_id, baslik, sirket, sehir, aciklama, url, son_basvuru, ham)")
+    .like("gerekce", "Filtre: ilan yalnız%lisans%")
+    .is("olcum->>egitimKontrol", null)
+    .not("kariyer_ilanlar.kaynak", "in", OZEL_KAYNAK_LISTESI)
+    .or(ISKUR_KAMU_KOSULU, { referencedTable: "kariyer_ilanlar" })
+    .is("kariyer_ilanlar.kaldirildi", null)
+    .gte("kariyer_ilanlar.gorulme", new Date(Date.now() - 30 * 86_400_000).toISOString())
+    .or(`son_basvuru.is.null,son_basvuru.gte.${bugun}`, { referencedTable: "kariyer_ilanlar" })
+    .limit(sinir);
+  if (error) {
+    log(`lisans filtresinde kalan ilanlar okunamadı: ${error.message}`);
+    return [];
+  }
+  const gecenler: ReturnType<typeof yenidenSatirlari> = [];
+  let kalan = 0;
+  for (const r of yenidenSatirlari(data)) {
+    const ham: HamIlan = {
+      kaynak: r.ilan.kaynak as Kaynak,
+      baslik: r.ilan.baslik,
+      sehir: r.ilan.sehir ?? undefined,
+      aciklama: r.ilan.aciklama ?? undefined,
+      ham: (r.ilan.ham ?? undefined) as HamIlan["ham"],
+    };
+    if (!sertFiltre(ham, filtre)) {
+      gecenler.push(r);
+      continue;
+    }
+    kalan++;
+    const { error: h } = await db
+      .from("kariyer_eslesmeler")
+      .update({ olcum: { ...(r.onceki.olcum ?? {}), egitimKontrol: EGITIM_KONTROL_SURUMU } })
+      .eq("ilan_id", r.ilan.id);
+    if (h) log(`  lisans filtresi kontrol damgası yazılamadı (${r.ilan.baslik.slice(0, 60)}): ${h.message}`);
+  }
+  if (gecenler.length || kalan) {
+    log(`lisans filtresi yeniden denetlendi: ${gecenler.length} ilan yeni kuralla geçti ve puanlanacak, ${kalan} ilan yine elendi`);
+  }
+  return gecenler;
 }
 
 /** kariyer_eslesmeler rows with their ad embedded -> what puanlaVeKaydet needs for a re-score */
@@ -777,7 +850,7 @@ async function puanlaVeKaydet(
                 olcum: {
                   filtre: true,
                   ...damga.olcum,
-                  ...(odeyen && u.oncekiMaliyetUsd ? { oncekiMaliyetUsd: u.oncekiMaliyetUsd } : {}),
+                  ...(odeyen ? gecmiseYaz(u) : {}),
                   ...(odeyen && secenek.farkli ? { farkliKopyalar: secenek.farkli } : {}),
                 },
               }
@@ -821,7 +894,7 @@ async function puanlaVeKaydet(
         karar: "ele",
         gerekce: "Ön eleme: başlık bu alana yakın görünmüyor, ilan okunmadı",
         degerlendirildi: new Date().toISOString(),
-        olcum: { maliyetUsd: kapi.maliyetUsd, model: kapi.model, kapi: true, ...(oncekiMaliyetUsd ? { oncekiMaliyetUsd } : {}) },
+        olcum: { maliyetUsd: kapi.maliyetUsd, model: kapi.model, kapi: true, ...gecmiseYaz(uyeler[0]) },
       },
       { onConflict: "ilan_id" }
     );
@@ -938,7 +1011,10 @@ async function puanlaVeKaydet(
     // alacak" scored 74 while its full text asked for a bachelor's (12.11.2026); the cap
     // was 80, which could have paged the user for such an ad. Also in the prompt.
     // Copies: the longest text counts (a stub copy beside a full one is not "no text")
-    const enUzun = Math.max(...uyeler.map((u) => u.ham.aciklama?.length ?? 0));
+    // The collectors' fixed first lines (İŞKUR Kamu / Kurum Dışı) are not ad text: with a
+    // failed-download note behind them they passed 300 characters on a title-only ad
+    const metinUzunlugu = (a?: string) => (a ?? "").replace(ISKUR_KURUM_DISI_NOTU, "").replace(ISKUR_KAMU_ISARETI, "").trim().length;
+    const enUzun = Math.max(...uyeler.map((u) => metinUzunlugu(u.ham.aciklama)));
     if (enUzun < KISA_ACIKLAMA && puan > ACIKLAMASIZ_TAVAN) puan = ACIKLAMASIZ_TAVAN;
     // Kırmızı bayrak puanı içine gizlenmez, tavan koyar: kritik ≤ 40, orta ≤ 74
     const risk = ILAN_GUVENILIRLIGI ? riskDogrula(veri.risk) : null;
@@ -974,8 +1050,8 @@ async function puanlaVeKaydet(
           olcum: {
             ...(odeyen ? olcum : { ...olcum, maliyetUsd: 0, grupBasi: ilanId }),
             ...damga.olcum,
-            ...(odeyen && u.oncekiMaliyetUsd ? { oncekiMaliyetUsd: u.oncekiMaliyetUsd } : {}),
-            ...(!odeyen ? gecmiseYaz(u) : {}),
+            // Today's and earlier days' carried cost apart, for the payer as for the copies
+            ...gecmiseYaz(u),
             ...(odeyen && secenek.farkli ? { farkliKopyalar: secenek.farkli } : {}),
             ...(ek ? { ek } : {}),
             ...(grup ? { grup } : {}),
@@ -1001,18 +1077,20 @@ async function puanlaVeKaydet(
 }
 
 /**
- * A copy re-scored with the ad that paid for the call: its own earlier cost moves to
- * gecmisMaliyetUsd, which the daily cap leaves out (it was not spent today) and the cost
- * page still counts (app/api/maliyet). A cost spent earlier today stays oncekiMaliyetUsd,
- * still counted in today's cap.
+ * A re-scored row's earlier cost split by day. What the row held before (maliyetUsd +
+ * oncekiMaliyetUsd of its old olcum) moves to gecmisMaliyetUsd unless it was scored today:
+ * the daily cap leaves gecmisMaliyetUsd out (it was not spent today) and the cost page still
+ * counts it (app/api/maliyet). The rest stays oncekiMaliyetUsd and counts in today's cap:
+ * a cost spent earlier today, and for the ad that pays for the call the calls of this pass
+ * (a second pass carries them in oncekiMaliyetUsd). Until 13.12.2026 only copies were split
+ * and the payer's earlier days counted in today's cap (audit).
  */
 function gecmiseYaz(u: GrupUyesi): { gecmisMaliyetUsd?: number; oncekiMaliyetUsd?: number } {
   const eski = Number(u.onceki?.olcum?.gecmisMaliyetUsd) || 0;
-  if (bugunMu(u.onceki?.degerlendirildi)) {
-    return { ...(u.oncekiMaliyetUsd ? { oncekiMaliyetUsd: u.oncekiMaliyetUsd } : {}), ...(eski ? { gecmisMaliyetUsd: eski } : {}) };
-  }
-  const toplam = u.oncekiMaliyetUsd + eski;
-  return toplam ? { gecmisMaliyetUsd: toplam } : {};
+  const dunku = u.onceki && !bugunMu(u.onceki.degerlendirildi) ? Math.min(u.oncekiMaliyetUsd, maliyetToplami(u.onceki.olcum)) : 0;
+  const bugunku = u.oncekiMaliyetUsd - dunku;
+  const gecmis = eski + dunku;
+  return { ...(bugunku > 1e-9 ? { oncekiMaliyetUsd: bugunku } : {}), ...(gecmis ? { gecmisMaliyetUsd: gecmis } : {}) };
 }
 
 /** Yeni toplanan ilanlar: kaydet (tekilleştirerek), sonra puanla. */
@@ -1077,7 +1155,8 @@ async function butceyiKur(db: SupabaseClient, log: (m: string) => void) {
 
 /**
  * Eşleşmesi olmayan kayıtlı ilanlar: önceki koşuda model düşmüşse ya da
- * profil o sırada boşsa burada kalırlar. Her koşunun başında yeniden denenir.
+ * profil o sırada boşsa burada kalırlar. Her koşuda, kaynaklar tarandıktan ve
+ * bildirimler gittikten sonra yeniden denenir (worker/ana.ts tekKosu).
  */
 /** Unscored or flagged-for-rescore ads retried per run (YARIM_SINIRI env overrides) */
 const YARIM_SINIRI = Number(process.env.YARIM_SINIRI) || 150;
@@ -1086,12 +1165,20 @@ export async function yarimKalanlariTamamla(
   db: SupabaseClient,
   profil: KariyerProfili,
   filtre: FiltreProfili,
-  log: (m: string) => void
+  log: (m: string) => void,
+  /** Time (ms) after which no re-score is started; the rest keep their flag for next run */
+  bitis = Number.POSITIVE_INFINITY,
+  /**
+   * Start of this run (ms): unscored ads first seen since then are left to the next run.
+   * Their scoring failed minutes ago in the scan (model timeout, extraction down); retrying
+   * at once, with no time limit, paid twice and overran the hourly loop.
+   */
+  kosuBasi?: number
 ): Promise<DegerlendirmeOzeti> {
   const ozet = bosOzet();
   if (profilBosMu(profil)) return ozet;
 
-  const { data } = await db
+  let sorgu = db
     .from("kariyer_ilanlar")
     .select("id, kaynak, kaynak_id, baslik, sirket, sehir, aciklama, url, son_basvuru, ham, kariyer_eslesmeler(ilan_id)")
     .is("kariyer_eslesmeler", null)
@@ -1099,35 +1186,54 @@ export async function yarimKalanlariTamamla(
     .is("kaldirildi", null)
     // Nor is a private-board ad whose filter/gate row a profile edit has reset
     .not("kaynak", "in", OZEL_KAYNAK_LISTESI)
-    .or(ISKUR_KAMU_KOSULU)
+    .or(ISKUR_KAMU_KOSULU);
+  if (kosuBasi) sorgu = sorgu.lt("gorulme", new Date(kosuBasi).toISOString());
+  const { data } = await sorgu
     .order("gorulme", { ascending: false })
     // 25 per run left a 937-ad backlog after the 10.11.2026 credit outage (~37 h to
     // clear). Most are dropped by the cheap gate; the daily cost cap still applies.
     .limit(YARIM_SINIRI);
   const eslesmesizler = (data ?? []).map((r) => ({ ilan: r, oncekiMaliyetUsd: 0, onceki: undefined as OncekiSonuc | undefined }));
-  // Re-scores go FIRST and have their own allowance: they are ads that already scored
-  // 25+, while the unscored backlog is mostly gate fodder. On 12.11.2026 a profile edit
-  // reset 1,218 gate rows and the shared limit left 301 flagged re-scores waiting ~8 h.
+  // Re-scores have their own allowance: on 12.11.2026 a profile edit reset 1,218 gate rows
+  // and the shared limit left 301 flagged re-scores waiting ~8 h. Since 13.12.2026 the
+  // unscored ads go first (they were never scored at all: an ad the cap or a model error
+  // held back is a new ad) and only re-scores are cut by run time and the new-ad share.
   const yenidenler = await yenidenPuanlanacaklar(db, YARIM_SINIRI);
   // After the flagged re-scores: these are already-scored rows too, but never read in full
   // A gate row flagged "yeniden" (worker/yenidenoku.ts) is in both queries: score it once
   const yenidenIdler = new Set(yenidenler.map((r) => r.ilan.id));
   const kapidakiler = (await kapidaKalanlar(db, YARIM_SINIRI)).filter((r) => !yenidenIdler.has(r.ilan.id));
-  const liste = [...yenidenler, ...kapidakiler, ...eslesmesizler];
+  // Mixed ads the old education rule dropped as bachelor's-only, once (13.12.2026)
+  const lisanstakiler = (await lisansFiltresindeKalanlar(db, filtre, YARIM_SINIRI, log)).filter((r) => !yenidenIdler.has(r.ilan.id));
+  const liste = [...eslesmesizler, ...yenidenler, ...kapidakiler, ...lisanstakiler];
   if (!liste.length) return ozet;
 
   const butce = await butceyiKur(db, log);
   if (butce.kalanUsd <= 0) return ozet;
   log(
     `yarım kalan ${eslesmesizler.length} + yeniden puanlanacak ${yenidenler.length}` +
-      `${kapidakiler.length ? ` + ön elemede kalmış ${kapidakiler.length}` : ""} ilan değerlendiriliyor`
+      `${kapidakiler.length ? ` + ön elemede kalmış ${kapidakiler.length}` : ""}` +
+      `${lisanstakiler.length ? ` + lisans filtresinden dönen ${lisanstakiler.length}` : ""} ilan değerlendiriliyor`
   );
   const sistem = await degerlendiriciKur(db, profil, filtre);
   const kapiSistem = onElemePrompt(profil);
   // Copies scored together with an earlier ad of this list are not scored again
   const islenen = new Set<string>();
+  const payUsd = GUNLUK_TAVAN_USD * YENI_ILAN_PAYI;
+  let sureyeKalan = 0;
+  let payaKalan = 0;
   for (const { ilan: r, oncekiMaliyetUsd, onceki } of liste) {
     if (islenen.has(r.id)) continue;
+    // A re-score (flagged, gate or education-filter row) waits for next run with its flag
+    // once the run's time is up or only the new ads' share of today's cap is left
+    if (onceki && Date.now() >= bitis) {
+      sureyeKalan++;
+      continue;
+    }
+    if (onceki && butce.kalanUsd <= payUsd) {
+      payaKalan++;
+      continue;
+    }
     const ham: HamIlan = {
       kaynak: r.kaynak as Kaynak,
       kaynakId: r.kaynak_id ?? undefined,
@@ -1143,5 +1249,9 @@ export async function yarimKalanlariTamamla(
     await puanlaVeKaydet(db, r.id, ham, sistem, kapiSistem, filtre, ozet, log, butce, oncekiMaliyetUsd, onceki, { islenen });
   }
   if (ertelenenYeniden) log(`çıkarım yolu kapalıyken ${ertelenenYeniden} yeniden puanlama sonraki koşuya bırakıldı`);
+  if (sureyeKalan) log(`koşu süresi doldu: ${sureyeKalan} yeniden puanlama sonraki koşuya bırakıldı`);
+  if (payaKalan) {
+    log(`günlük tavanın yeni ilan payı ($${payUsd.toFixed(2)}) korunuyor: ${payaKalan} yeniden puanlama sonraki koşuya bırakıldı`);
+  }
   return ozet;
 }

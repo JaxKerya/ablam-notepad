@@ -16,10 +16,11 @@
 // (checked 10.11.2026); attachments live on webdosya.csb.gov.tr.
 
 import type { HamIlan } from "../../lib/kariyer";
-import { sadelestir } from "../../lib/kariyer";
+import { sadelestir, sonucaGoreAlimMi } from "../../lib/kariyer";
 import { metniToparla } from "./belge";
 import { EK_TAVANI, aciklamaKur, ekleriOku, ekSinifi, kisiselListeMi, type Bolum, type EkAdayi, type EkKaydi } from "./ekler";
 import { getir, gomuluBelgeAdresleri, metneCevir, nazikBekle } from "./http";
+import { takipHedefi, takipTuru, tamIptalMi, type KayitliIlan, type TakipBaglantisi } from "./takip";
 
 const SITE = "https://yerelyonetimler.csb.gov.tr";
 /** Name given to the announcement file itself; its section is headed "## İlan metni" */
@@ -29,6 +30,12 @@ export interface YerelYonetimSecenekleri {
   /** Profile cities; empty = every province */
   sehirler?: string[];
   bilinenKimlikler: Set<string>;
+  /** Stored open ads, for linking later cancellation/correction notices to them */
+  kayitlilar?: KayitliIlan[];
+  /** Notices already linked to any stored ad of the source; never linked again */
+  bagliDuyurular?: ReadonlySet<string>;
+  /** Notices (detail + attachments) read per run for stored ads */
+  takipSiniri?: number;
   /** Announcements older than this are ignored (application windows are short) */
   enEskiGun?: number;
   /** Detail pages + attachments fetched per run */
@@ -62,16 +69,54 @@ export function haritayiAyikla(xml: string): ListeOgesi[] {
 
 /** Hiring announcements only: cancellations, results and corrections are not jobs */
 export function alimIlaniMi(kisaAd: string): boolean {
-  if (/iptal|sonuc|duzeltme|erteleme|degisiklik|gorevde-yukselme/.test(kisaAd)) return false;
+  // "…-kpss-b-sonuclarina-gore-memur-alimi": its only "sonuc" is the ranking basis
+  const ad = sonucaGoreAlimMi(kisaAd) ? kisaAd.replace(/sonuc/g, "") : kisaAd;
+  if (/iptal|sonuc|duzeltme|erteleme|degisikli[kg]|gorevde-yukselme/.test(ad)) return false;
   // Call-up and ranking pages ("…-sozlu-sinava-cagrilan-adaylar", "…-basari-listesi")
   if (kisiselListeMi(kisaAd.replace(/-/g, " "))) return false;
-  return /alim|alin|atanmak|istihdam|personel/.test(kisaAd);
+  return /alim|alin|atanmak|istihdam|personel/.test(ad);
 }
 
 /**
  * "tokat-ili-tanoba-…" or "izmir-buyuksehir-belediye-…" -> "tokat" / "izmir"
  * (same form as sadelestir); other slugs give null (city unknown)
  */
+/**
+ * A slug split into the issuing body, up to its "belediye"/"idaresi"/"birligi" word with
+ * the suffix dropped ("samsun-ili-asarcik-belediyesinin-…" and "…-asarcik-belediye-
+ * baskanligina-…" both give "samsun ili asarcik belediye"), and the words after it. The
+ * body is "" when the slug names none; such a notice is never linked.
+ */
+export function yerelKurum(kisaAd: string): { kurum: string; geri: string } {
+  const kelimeler = kisaAd.split("-");
+  const son = kelimeler.findIndex((k) => /^(belediye|idare|birli[gk])/.test(k));
+  if (son <= 0) return { kurum: "", geri: kelimeler.join(" ") };
+  const kok = kelimeler[son].match(/^(belediye|idare|birli[gk])/)?.[1].replace(/g$/, "k") ?? kelimeler[son];
+  return { kurum: [...kelimeler.slice(0, son), kok].join(" "), geri: kelimeler.slice(son + 1).join(" ") };
+}
+
+/** Slug of a stored announcement's address (…/<slug>-duyuru-<id>) */
+const adrestenKisaAd = (url: string | null) => url?.match(/csb\.gov\.tr\/([^/?#]+?)-duyuru-\d+/)?.[1] ?? "";
+
+/**
+ * A cancellation/correction slug -> the stored ad it refers to: same issuing body, an
+ * older id, and the slugs' words agree (worker/kaynaklar/takip.ts takipHedefi).
+ */
+export function yerelTakipHedefi(o: Pick<ListeOgesi, "id" | "kisaAd" | "tarih">, kayitlilar: KayitliIlan[]) {
+  const duyuru = yerelKurum(o.kisaAd);
+  if (!duyuru.kurum) return null;
+  const adaylar = kayitlilar
+    .filter((a) => Number(a.kaynakId) < Number(o.id))
+    .map((a) => {
+      const k = yerelKurum(adrestenKisaAd(a.url));
+      return { ...a, kurum: k.kurum, baslik: k.geri };
+    })
+    .filter((a) => a.kurum);
+  const eslesme = takipHedefi({ kurum: duyuru.kurum, baslik: duyuru.geri, tarih: o.tarih?.toISOString() ?? null }, adaylar);
+  // Back to the stored record (the matching used slug words in place of the title)
+  return eslesme ? { ...eslesme, hedef: kayitlilar.find((a) => a.kaynakId === eslesme.hedef.kaynakId) ?? eslesme.hedef } : null;
+}
+
 export function ilKisaAdi(kisaAd: string): string | null {
   const m = kisaAd.match(/^([a-z]+(?:-[a-z]+)?)-(?:ili|buyuksehir)-/);
   return m ? m[1].replace(/-/g, " ") : null;
@@ -164,7 +209,7 @@ export function sonBasvuruBul(metin: string, yayin?: Date | null): string | unde
 }
 
 export async function yerelYonetimTara(secenekler: YerelYonetimSecenekleri) {
-  const { sehirler = [], bilinenKimlikler, enEskiGun = 30, detaySiniri = 15 } = secenekler;
+  const { sehirler = [], bilinenKimlikler, enEskiGun = 30, detaySiniri = 15, takipSiniri = 5 } = secenekler;
   const bugun = secenekler.bugun ?? new Date();
   const log = secenekler.log ?? (() => {});
   const istenen = sehirler.map(sadelestir);
@@ -238,5 +283,42 @@ export async function yerelYonetimTara(secenekler: YerelYonetimSecenekleri) {
   }
 
   if (sehirDisi) log(`Yerel Yönetimler: ${sehirDisi} ilan ${sehirler.join("/")} dışında, atlandı`);
-  return { ilanlar, gorulen: liste.length };
+
+  // Cancellation, correction, postponement and change notices (left out by alimIlaniMi)
+  // of a stored open ad: the notice's page and files are read and linked to the ad
+  // (worker/takip.ts). A whole cancellation closes the ad only when the slugs agree closely.
+  const takipler: TakipBaglantisi[] = [];
+  const kayitli = (secenekler.kayitlilar ?? []).filter((a) => bilinenKimlikler.has(a.kaynakId));
+  for (const o of kayitli.length ? liste : []) {
+    if (takipler.length >= takipSiniri) break;
+    const kelimeler = o.kisaAd.replace(/-/g, " ");
+    const tur = takipTuru(kelimeler);
+    if (!tur || alimIlaniMi(o.kisaAd) || /sonuc/.test(o.kisaAd) || kisiselListeMi(kelimeler)) continue;
+    if (secenekler.bagliDuyurular?.has(o.id)) continue;
+    const eslesme = yerelTakipHedefi(o, kayitli);
+    if (!eslesme || eslesme.hedef.takip.includes(o.id) || takipler.some((t) => t.hedefKaynakId === eslesme.hedef.kaynakId)) continue;
+    let metin = "";
+    let baslik = "";
+    try {
+      await nazikBekle();
+      const d = await detayOku(o.url);
+      baslik = d.baslik;
+      const ekler = d.ekler.length ? await ekleriOku(ekAdaylari(d.ekler), { etiket: `Yerel Yönetimler duyurusu (${o.id})`, log, taban: SITE }) : null;
+      metin = aciklamaKur([...(ekler?.bolumler ?? []), { metin: d.ozet, oncelik: 80, tavan: EK_TAVANI.ilan }], ekler?.ozetSatiri ?? "");
+    } catch (e) {
+      log(`Yerel Yönetimler: duyuru okunamadı (${o.id}): ${(e as Error).message}`);
+    }
+    const yeniSon = tur === "uzatma" && metin ? sonBasvuruBul(metin, o.tarih) : undefined;
+    takipler.push({
+      hedefKaynakId: eslesme.hedef.kaynakId,
+      duyuruKimligi: o.id,
+      baslik: baslik || kelimeler.toLocaleUpperCase("tr"),
+      tur,
+      tamIptal: eslesme.guclu && tamIptalMi(kelimeler),
+      metin,
+      ...(o.tarih ? { tarih: o.tarih.toISOString().slice(0, 10) } : {}),
+      ...(yeniSon ? { sonBasvuru: yeniSon } : {}),
+    });
+  }
+  return { ilanlar, gorulen: liste.length, takipler };
 }

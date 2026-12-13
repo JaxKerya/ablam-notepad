@@ -32,7 +32,8 @@ export async function GET(request: Request) {
     .from("kariyer_taramalar")
     .select("bitis")
     .not("kaynak", "in", "(nabiz,ozet)")
-    .is("hata", null)
+    // A finished scan with a partial-failure warning ("UYARI: " prefix, lib/kariyer.ts TARAMA_UYARISI) counts as alive
+    .or("hata.is.null,hata.like.UYARI:*")
     .not("bitis", "is", null)
     .order("bitis", { ascending: false })
     .limit(1)

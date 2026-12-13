@@ -26,6 +26,7 @@
 // attachments are 40 KB-2 MB text PDFs or DOCX, 0 of ~60 scanned outside Kamu İlan /
 // İŞKUR Kamu, 1-6 per ad; position tables run 171 to 121,000 characters.
 
+import { siralamaOlcusuz, sonucaGoreAlimMi } from "../../lib/kariyer";
 import { guvenlikTavaninaKes, ILAN_MODEL_SINIRI } from "../../lib/kariyer-prompts";
 import { belgeOku, katla, metniToparla, type BelgeDurumu, type BelgeRolu, type BelgeTuru } from "./belge";
 import { getir, nazikBekle, varliklariCoz } from "./http";
@@ -149,7 +150,7 @@ const KISISEL_DESENI = new RegExp(
     "sinav(a|ina)? (girecek|cagrilan|davet|katilacak)",
     "(sozlu sinava|mulakata|uygulamali sinava) (girecek|cagrilan|katilacak|davet)",
     "basari (sirasi|siralamasi|listesi)",
-    "(kesin|nihai|isim|atama|davet|cagri) listesi?",
+    "(kesin|nihai|isim|atama|davet|cagri) liste(si|leri)?\\b",
     "puan sirasina gore",
     "kura (cekimi|sonucu)",
     "yerlesen",
@@ -159,7 +160,10 @@ const KISISEL_DESENI = new RegExp(
 
 /** A title or file name of a results/candidate list (folded match) */
 export function kisiselListeMi(metin: string): boolean {
-  return KISISEL_DESENI.test(sadeAd(metin));
+  if (!KISISEL_DESENI.test(sadeAd(metin))) return false;
+  // "KPSS Puan Sırasına Göre Sözleşmeli Personel Alım İlanı" is an intake, not a ranking list;
+  // a list phrase outside the ranking basis still makes one ("… Alımı Başarılı Adaylar")
+  return !sonucaGoreAlimMi(metin) || KISISEL_DESENI.test(siralamaOlcusuz(metin));
 }
 
 /**
@@ -171,7 +175,10 @@ export function kisiselListeMi(metin: string): boolean {
  */
 export function ekSinifi(metin: string): EkSinifi {
   const s = sadeAd(metin);
-  if (KISISEL_DESENI.test(s) || /sonuc/.test(s)) return "kisisel";
+  // Except an intake's ranking basis: "KPSS sonuçlarına göre alım tablosu" is the table.
+  // Checked without that phrase, so "… Sonuçlarına Göre Alım Nihai Liste" stays personal.
+  const kisiselAd = (m: string) => KISISEL_DESENI.test(m) || /sonuc/.test(m);
+  if (kisiselAd(s) && (!sonucaGoreAlimMi(s) || kisiselAd(siralamaOlcusuz(s)))) return "kisisel";
   // \b: not "platform", "performans"
   if (/\bform|beyan|dilekce|taahhut|ozgecmis|basvuru bilgi|mal bildirim|etik sozlesme|acik riza|aydinlatma metni|kvkk|klavye/.test(s)) return "form";
   // Folded suffixes change the stem ("yönetmeliği" -> "yonetmeligi"). No "kanun": the text

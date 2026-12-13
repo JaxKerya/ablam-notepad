@@ -5,10 +5,11 @@
 //
 // Her koşu:
 //   1. profil ve filtreleri oku
-//   2. önceki koşudan yarım kalan değerlendirmeleri tamamla
-//   3. kaynakları sırayla tara (aşağıdaki KAYNAKLAR listesi)
-//   4. yeni ilanları kaydet, filtrele, puanla
-//   5. bildirimleri gönder
+//   2. kaynakları sırayla tara (aşağıdaki KAYNAKLAR listesi)
+//   3. yeni ilanları kaydet, filtrele, puanla
+//   4. bildirimleri gönder
+//   5. önceki koşudan yarım kalanları ve yeniden puanlama kuyruğunu tamamla (kalan
+//      süreyle ve günlük tavanın yeni ilan payına dokunmadan), güçlü çıkan varsa yine bildir
 //   6. her kaynağın koşusunu kariyer_taramalar'a yaz — kırılırsa hata satırı ve uyarı
 //
 // Kaynaklar birbirinden bağımsız: biri düşerse diğerleri koşar.
@@ -23,7 +24,7 @@
 
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { createServerSupabaseClient } from "../lib/supabase-server";
-import { BOS_PROFIL, onlisansProfiliMi, profilBosMu, profilDogrula, sehirleriDogrula, type FiltreProfili, type HamIlan, type KariyerProfili, type Kaynak } from "../lib/kariyer";
+import { BOS_PROFIL, onlisansProfiliMi, profilBosMu, profilDogrula, sehirleriDogrula, TARAMA_UYARISI, taramaDustuMu, type FiltreProfili, type HamIlan, type KariyerProfili, type Kaynak } from "../lib/kariyer";
 import { iskurTara } from "./kaynaklar/iskur";
 import { ilangovTara } from "./kaynaklar/ilangov";
 import { kariyerKapisiTara } from "./kaynaklar/kariyerkapisi";
@@ -31,11 +32,14 @@ import { kamuIlanTara } from "./kaynaklar/kamuilan";
 import { yerelYonetimTara } from "./kaynaklar/yerelyonetim";
 import { adaletTara } from "./kaynaklar/adalet";
 import { osymTara } from "./kaynaklar/osym";
-import { iskurKamuTara } from "./kaynaklar/iskurkamu";
+import { pomemTara } from "./kaynaklar/pomem";
+import { iskurKamuTara, iskurKurumDisiTara } from "./kaynaklar/iskurkamu";
 import { bosOzet, cikarimSayaciniSifirla, ilanlariDegerlendir, yarimKalanlariTamamla, type DegerlendirmeOzeti } from "./degerlendir";
 import { bildirimleriGonder, gelistiriciyeUyar, kirilmaUyarisi, sessizSifirUyarisi } from "./bildir";
 import { kpssDuyurulariniIsle, kpssSonuclariniIsle } from "./kpss/yukle";
 import { tekrarOkunacaklar, tekrarOkunanlariYaz } from "./yenidenoku";
+import { bagliDuyurulariOku, kayitlilariOku, sonGunleriUzat, takipleriUygula, type SonGun } from "./takip";
+import type { KayitliIlan, TakipBaglantisi } from "./kaynaklar/takip";
 
 /**
  * Lines of this run that say a safety ceiling left ad content out ("GUVENLIK_TAVANI": 1M
@@ -83,6 +87,10 @@ interface TaramaBaglami {
   bilinenKimlikler: Set<string>;
   /** Stored ads left out of bilinenKimlikler so that their text is read again (yenidenoku.ts) */
   tekrar: ReadonlySet<string>;
+  /** Stored open ads, for linking later correction/cancellation notices (worker/takip.ts) */
+  kayitlilar: KayitliIlan[];
+  /** Notices already linked to any of the source's ads (worker/takip.ts bagliDuyurulariOku) */
+  bagliDuyurular: ReadonlySet<string>;
   log: (m: string) => void;
 }
 
@@ -101,6 +109,10 @@ interface KaynakSonucu {
   uyari?: string;
   /** ÖSYM only: KPSS results announcements, read into Tercih Rehberi (kpssSonuclariniIsle) */
   sonucDuyurulari?: { donem: string; url: string }[];
+  /** Deadlines the list rows give for known ads; a later one extends the stored date */
+  sonGunler?: SonGun[];
+  /** Later notices (correction, extension, cancellation) linked to stored ads */
+  takipler?: TakipBaglantisi[];
 }
 
 interface KaynakTanimi {
@@ -130,7 +142,7 @@ const KAYNAKLAR: KaynakTanimi[] = [
     // The list service answers only the site's own pages since 24.09.2026, so the
     // adapter reads them in a real browser (see ilangov.ts). Re-enabled 14.11.2026.
     enAzAralikDk: Number(process.env.ILANGOV_ARALIK_DK) || 360,
-    tara: (b) => ilangovTara({ sehirler: b.sehirler, bilinenKimlikler: b.bilinenKimlikler, log: b.log }),
+    tara: (b) => ilangovTara({ sehirler: b.sehirler, bilinenKimlikler: b.bilinenKimlikler, kayitlilar: b.kayitlilar, bagliDuyurular: b.bagliDuyurular, log: b.log }),
   },
   {
     ad: "kariyerkapisi",
@@ -142,14 +154,14 @@ const KAYNAKLAR: KaynakTanimi[] = [
     etiket: "Kamu İlan",
     // One page plus a PDF per new announcement; the list changes a few times a day
     enAzAralikDk: Number(process.env.KAMUILAN_ARALIK_DK) || 180,
-    tara: (b) => kamuIlanTara({ bilinenKimlikler: b.bilinenKimlikler, log: b.log }),
+    tara: (b) => kamuIlanTara({ bilinenKimlikler: b.bilinenKimlikler, kayitlilar: b.kayitlilar, bagliDuyurular: b.bagliDuyurular, log: b.log }),
   },
   {
     ad: "yerelyonetim",
     etiket: "Yerel Yönetimler",
     // List pages + detail + attachment per announcement in the profile's cities
     enAzAralikDk: Number(process.env.YERELYONETIM_ARALIK_DK) || 180,
-    tara: (b) => yerelYonetimTara({ sehirler: b.sehirler, bilinenKimlikler: b.bilinenKimlikler, log: b.log }),
+    tara: (b) => yerelYonetimTara({ sehirler: b.sehirler, bilinenKimlikler: b.bilinenKimlikler, kayitlilar: b.kayitlilar, bagliDuyurular: b.bagliDuyurular, log: b.log }),
   },
   {
     ad: "adalet",
@@ -166,6 +178,14 @@ const KAYNAKLAR: KaynakTanimi[] = [
     tara: (b) => osymTara({ bilinenKimlikler: b.bilinenKimlikler, log: b.log }),
   },
   {
+    ad: "pomem",
+    etiket: "Polis Akademisi (POMEM)",
+    // Watches pa.edu.tr for the yearly POMEM intake (önlisans places, KPSS P93), which no
+    // other scanned source carries: one JSON list request per run
+    enAzAralikDk: Number(process.env.POMEM_ARALIK_DK) || 360,
+    tara: (b) => pomemTara({ bilinenKimlikler: b.bilinenKimlikler, log: b.log }),
+  },
+  {
     ad: "iskurkamu",
     etiket: "İŞKUR Kamu İlanları",
     // İŞKUR's separate "Kamu Memur Alım İlanları" section, read with a real browser
@@ -173,6 +193,16 @@ const KAYNAKLAR: KaynakTanimi[] = [
     // PDF per new announcement (15 per run).
     enAzAralikDk: Number(process.env.ISKURKAMU_ARALIK_DK) || 360,
     tara: (b) => iskurKamuTara({ bilinenKimlikler: b.bilinenKimlikler, tekrar: b.tekrar, log: b.log }),
+  },
+  {
+    ad: "iskurkurumdisi",
+    etiket: "İŞKUR Kurum Dışı Kamu İşçi",
+    // The section's "Kurum Dışı Kamu İşçi Alım İlanları" page: municipal companies,
+    // foundations and the like that take applications themselves (owner decision
+    // 13.12.2026: included). Same reader as İŞKUR Kamu; only the profile's provinces
+    // are requested, plus a PDF per new announcement (15 per run).
+    enAzAralikDk: Number(process.env.ISKURKURUMDISI_ARALIK_DK) || 360,
+    tara: (b) => iskurKurumDisiTara({ sehirler: b.sehirler, bilinenKimlikler: b.bilinenKimlikler, tekrar: b.tekrar, log: b.log }),
   },
 ];
 
@@ -210,19 +240,26 @@ function ozetBirlestir(a: DegerlendirmeOzeti, b: DegerlendirmeOzeti): Degerlendi
   };
 }
 
-/** Kaynağın son başarılı taraması şu kadar dakikadan yeniyse atla */
+/** Partial-failure scans are tried again after this many minutes at most */
+const UYARI_ARALIGI_DK = 120;
+
+/**
+ * Kaynağın son başarılı taraması şu kadar dakikadan yeniyse atla. A scan that finished with
+ * a partial-failure warning counts as done (it used to make the 6-hour browser sources run
+ * every hour while one province kept failing); it is tried again after UYARI_ARALIGI_DK.
+ */
 async function yakinZamandaTarandiMi(db: Db, kaynak: Kaynak, dk: number): Promise<boolean> {
   const { data } = await db
     .from("kariyer_taramalar")
-    .select("bitis")
+    .select("bitis, hata")
     .eq("kaynak", kaynak)
-    .is("hata", null)
     .not("bitis", "is", null)
     .order("bitis", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-  if (!data?.bitis) return false;
-  return Date.now() - new Date(data.bitis).getTime() < dk * 60_000;
+    .limit(20);
+  const son = ((data ?? []) as { bitis: string | null; hata: string | null }[]).find((r) => !taramaDustuMu(r.hata));
+  if (!son?.bitis) return false;
+  const aralik = son.hata ? Math.min(dk, UYARI_ARALIGI_DK) : dk;
+  return Date.now() - new Date(son.bitis).getTime() < aralik * 60_000;
 }
 
 /** Kaynakta daha önce görülen kimlikler — detayı yeniden çekilmesin */
@@ -308,7 +345,15 @@ async function kaynagiKos(db: Db, k: KaynakTanimi, profil: KariyerProfili, filtr
       return new Map() as Awaited<ReturnType<typeof tekrarOkunacaklar>>;
     });
     for (const kimlik of tekrar.keys()) bilinenKimlikler.delete(kimlik);
-    const sonuc = await k.tara({ sehirler: filtre.sehirler, bilinenKimlikler, tekrar: new Set(tekrar.keys()), log });
+    // Best effort as well: without them notices are only not linked this run (both or neither,
+    // so a notice linked earlier is never linked again for want of the second list)
+    const [kayitlilar, bagliDuyurular] = await Promise.all([kayitlilariOku(db, k.ad), bagliDuyurulariOku(db, k.ad)]).catch(
+      (h): [KayitliIlan[], Set<string>] => {
+        log(`${k.etiket}: ${(h as Error).message}`);
+        return [[], new Set()];
+      }
+    );
+    const sonuc = await k.tara({ sehirler: filtre.sehirler, bilinenKimlikler, tekrar: new Set(tekrar.keys()), kayitlilar, bagliDuyurular, log });
     const yeniIlanlar = sonuc.ilanlar.filter((i) => !i.kaynakId || !tekrar.has(i.kaynakId));
     log(`${k.etiket}: ${sonuc.gorulen} görüldü, ${yeniIlanlar.length} yeni`);
     if (tekrar.size) {
@@ -324,12 +369,21 @@ async function kaynagiKos(db: Db, k: KaynakTanimi, profil: KariyerProfili, filtr
     // A round's results ("en küçük ve en büyük puanlar"): merged into the stored round automatically
     if (k.ad === "osym" && sonuc.sonucDuyurulari?.length) await kpssSonuclariniIsle(db, sonuc.sonucDuyurulari, log);
     if (sonuc.tumKimlikler) await kaybolanlariIsaretle(db, k.ad, sonuc.tumKimlikler, sonuc.arananlar);
+    // Extended deadlines and linked notices: single-row updates, a failure is logged only
+    if (sonuc.sonGunler?.length) {
+      await sonGunleriUzat(db, k.ad, sonuc.sonGunler, log).catch((h) => log(`${k.etiket}: son başvuru uzatımları yazılamadı: ${(h as Error).message}`));
+    }
+    if (sonuc.takipler?.length) {
+      await takipleriUygula(db, k.ad, sonuc.takipler, log).catch((h) => log(`${k.etiket}: duyurular bağlanamadı: ${(h as Error).message}`));
+    }
 
     const ozet = await ilanlariDegerlendir(db, yeniIlanlar, profil, filtre, log);
+    // The scan finished: a partial failure is kept as a warning, not as a failed scan
+    const uyari = [sonuc.uyari, ...ozet.hatalar.slice(0, 5)].filter(Boolean).join(" | ");
     await kapat({
       bulunan: sonuc.gorulen,
       yeni: ozet.yeni,
-      hata: [sonuc.uyari, ...ozet.hatalar.slice(0, 5)].filter(Boolean).join(" | ") || null,
+      hata: uyari ? `${TARAMA_UYARISI}${uyari}` : null,
     });
     if (!sonuc.gorulen) await sessizSifirUyarisi(db, k.ad, k.etiket).catch((h) => log(`uyarı gönderilemedi: ${h}`));
     return ozet;
@@ -345,7 +399,17 @@ async function kaynagiKos(db: Db, k: KaynakTanimi, profil: KariyerProfili, filtr
   }
 }
 
+/** Minutes between runs in loop mode */
+const TARAMA_ARALIGI_DK = Number(process.env.TARAMA_ARALIGI_DK) || 60;
+/**
+ * Minutes of the interval kept free of re-scores (YENIDEN_PAYI_DK env): the re-score queue
+ * starts no new ad once the run is this close to a full interval. The ad already started
+ * still finishes (one extraction takes 1-4 min, its timeout is 30).
+ */
+const YENIDEN_PAYI_DK = Number(process.env.YENIDEN_PAYI_DK) || 15;
+
 export async function tekKosu(): Promise<void> {
+  const kosuBasi = Date.now();
   const db = createServerSupabaseClient();
   // Each run gets its own share of fresh extractions for re-scores (worker/degerlendir.ts)
   cikarimSayaciniSifirla();
@@ -359,8 +423,9 @@ export async function tekKosu(): Promise<void> {
   }
   log(`profil hazır, şehir: ${filtre.sehirler.join(", ") || "(hepsi)"}`);
 
-  let toplam = await yarimKalanlariTamamla(db, profil, filtre, log);
-
+  // New ads first: scanned, scored and mailed before the re-score queue, which used to run
+  // first and held new ads and their mail back 0.5-2 h on mass re-score days (audit 13.12.2026)
+  let toplam = bosOzet();
   const secilen = process.env.KAYNAKLAR?.split(",").map((s) => s.trim()).filter(Boolean);
   for (const k of KAYNAKLAR) {
     if (secilen?.length && !secilen.includes(k.ad)) continue;
@@ -368,15 +433,26 @@ export async function tekKosu(): Promise<void> {
   }
 
   // --- Bildirim ------------------------------------------------------------
-  if (bildirimEposta) {
+  const bildir = async () => {
+    if (!bildirimEposta) return;
     const gonderilen = await bildirimleriGonder(db, bildirimEposta, log).catch((h) => {
       log(`bildirim hatası: ${(h as Error).message}`);
       return 0;
     });
     if (gonderilen) log(`${gonderilen} bildirim gönderildi`);
-  } else {
-    log("bildirim e-postası ayarlı değil — bildirim gönderilmiyor");
-  }
+  };
+  if (bildirimEposta) await bildir();
+  else log("bildirim e-postası ayarlı değil — bildirim gönderilmiyor");
+
+  // --- Yarım kalanlar ve yeniden puanlama --------------------------------------
+  // After the mail, within what is left of the interval (re-scores only; unscored ads
+  // left over from earlier runs go first and are not cut short)
+  const bitis = kosuBasi + Math.max(5, TARAMA_ARALIGI_DK - YENIDEN_PAYI_DK) * 60_000;
+  // Ads stored in this run's scan wait for the next run (a failed score is not retried at once)
+  const yarim = await yarimKalanlariTamamla(db, profil, filtre, log, bitis, kosuBasi);
+  toplam = ozetBirlestir(toplam, yarim);
+  // A re-score lifted to a strong match (or a left-over ad scored strong) goes out this run
+  if (yarim.bildir) await bildir();
 
   log(
     `bitti: ${toplam.yeni} yeni, ${toplam.filtreElenen} filtrede elendi, ` +
@@ -394,7 +470,7 @@ export async function tekKosu(): Promise<void> {
 
 async function main() {
   const dongu = process.argv.includes("--dongu");
-  const aralikDk = Number(process.env.TARAMA_ARALIGI_DK) || 60;
+  const aralikDk = TARAMA_ARALIGI_DK;
 
   if (!dongu) {
     await tekKosu();

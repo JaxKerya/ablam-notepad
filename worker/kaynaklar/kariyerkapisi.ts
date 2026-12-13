@@ -21,7 +21,7 @@
 // taken out before bbcodeTemizle strips the tags and read with ekleriOku.
 
 import type { HamIlan } from "../../lib/kariyer";
-import { sadelestir } from "../../lib/kariyer";
+import { sadelestir, sonucaGoreAlimMi } from "../../lib/kariyer";
 import { ILAN_MODEL_SINIRI } from "../../lib/kariyer-prompts";
 import { aciklamaKur, ekAdresi, ekleriOku, kisiselListeMi, type Bolum, type EkAdayi, type EkKaydi } from "./ekler";
 import { getir, nazikBekle } from "./http";
@@ -144,7 +144,8 @@ function takipDuyurusuMu(i: ListeIlani): boolean {
   const s = sadelestir(i.ilanBaslik);
   // Exam words alone describe an intake ("Sözlü Sınavla … Alımı"); only result and
   // call-up words, or the shared candidate-list names, make a follow-up
-  if (/sonuc|davet|cagrilan/.test(s) || kisiselListeMi(i.ilanBaslik)) return true;
+  // "KPSS Sonuçlarına Göre … Alımı" names its ranking basis, not a result (lib/kariyer.ts sonucaGoreAlimMi)
+  if ((/sonuc|davet|cagrilan/.test(s) && !sonucaGoreAlimMi(i.ilanBaslik)) || kisiselListeMi(i.ilanBaslik)) return true;
   return /duyuru/.test(s) && !/alim|ilani|giris sinavi|yarisma sinav/.test(s);
 }
 
@@ -155,6 +156,20 @@ function uyanSehir(p: Pozisyon, sehirler: string[]): string | null {
   const istenen = sehirler.map(sadelestir);
   return iller.find((il) => istenen.includes(sadelestir(il))) ?? null;
 }
+
+/**
+ * Failed detail requests per ad, counted across the runs of this process (the worker runs
+ * hourly in one process with --dongu). An ad whose preview or position request fails is
+ * not stored: unknown, it is requested again on the next run. Only after this many runs in
+ * a row is it stored as it is, flagged ham.detayEksik, so it is scored and the daily
+ * re-read (worker/yenidenoku.ts metniEksikMi) keeps trying, instead of the ad staying
+ * invisible while one request keeps failing.
+ */
+const detayHatalari = new Map<string, number>();
+const DETAY_ERTELEME = 3;
+/** Visible to the scorer: lib/kariyer.ts EKSIK_NOTU ("okunamadı") counts the text as partial */
+const detayEksikNotu = (eksik: string) =>
+  `[İlanın ${eksik} okunamadı (Kariyer Kapısı isteği hata verdi); kontenjan ve pozisyon şartları eksik olabilir. Koşullar ilanın aslından doğrulanmalı.]`;
 
 const pozisyonAdi = (p: Pozisyon) => (p.unvan || p.ilanBaslik || "Pozisyon").trim();
 
@@ -229,23 +244,60 @@ export async function kariyerKapisiTara(secenekler: KariyerKapisiSecenekleri) {
   const ilanlar: HamIlan[] = [];
   let sehirDisi = 0;
   let okunanEk = 0;
+  /** Ads left for the next run because a detail request failed */
+  let ertelenen = 0;
+  /** Ads stored without part of their detail after DETAY_ERTELEME failed runs */
+  let eksikKaydedilen = 0;
+  /** The list's deadline for known ads: a later one extends the stored date (worker/takip.ts) */
+  const sonGunler: { kaynakId: string; sonBasvuru: string }[] = [];
   for (const i of aktif) {
-    if (bilinenKimlikler.has(i.guid)) continue;
-    if (ilanlar.length >= detaySiniri) break;
+    if (bilinenKimlikler.has(i.guid)) {
+      if (i.bitTarih) sonGunler.push({ kaynakId: i.guid, sonBasvuru: i.bitTarih });
+      continue;
+    }
+    // continue, not break: the known ads further down still report their deadline.
+    // Deferred ads count too: while the detail service fails, every unknown ad would
+    // otherwise get two requests each run with no cap
+    if (ilanlar.length + ertelenen >= detaySiniri) continue;
 
     let pozisyonlar: Pozisyon[] = [];
     let onizlemeMetni = "";
+    // The two requests fail one by one (HTTP 500 seen on the position request): a failed
+    // preview no longer skips the positions, and each failure is known on its own
+    const eksikler: string[] = [];
     try {
       // One request at a time: attachments add several more per ad
       const onizleme = await post<{ ilanMetni?: string; kontenjan?: number } | null>("ilan/GetIlanPreviewPublic", { ilanGuid: i.guid });
       onizlemeMetni = onizleme?.ilanMetni ?? "";
-      await nazikBekle();
+    } catch (e) {
+      eksikler.push("metni");
+      log(`Kariyer Kapısı ilan metni okunamadı (${i.guid}): ${(e as Error).message}`);
+    }
+    await nazikBekle();
+    try {
       const alt = await post<Pozisyon[] | null>("altilan/GetAltIlanInfoByIlanIdPublic", { ilanGuid: i.guid });
       pozisyonlar = Array.isArray(alt) ? alt : [];
     } catch (e) {
-      log(`Kariyer Kapısı detay okunamadı (${i.guid}): ${(e as Error).message}`);
+      // An external-link ad (ilanTipi 2) has no positions on the platform; only an
+      // on-platform ad loses its quota and per-post requirements here
+      if (i.ilanTipi === 1) eksikler.push("pozisyon bilgileri");
+      log(`Kariyer Kapısı pozisyonlar okunamadı (${i.guid}): ${(e as Error).message}`);
     }
     await nazikBekle();
+    if (eksikler.length) {
+      const sayi = (detayHatalari.get(i.guid) ?? 0) + 1;
+      detayHatalari.set(i.guid, sayi);
+      if (sayi < DETAY_ERTELEME) {
+        // Left out, not stored: once stored its id is known and the detail is never
+        // requested again by the scan. Unknown, the next run requests it again.
+        ertelenen++;
+        continue;
+      }
+      eksikKaydedilen++;
+      log(`Kariyer Kapısı: ${i.guid} ${eksikler.join(" ve ")} ${sayi} koşudur okunamıyor, eksik kaydediliyor (günlük yeniden okuma dener)`);
+    } else {
+      detayHatalari.delete(i.guid);
+    }
 
     // Şehir: pozisyonların kontenjan illerinden profile uyan varsa o. Kontenjanı
     // OLMAYAN pozisyon "bilinmiyor"dur, uyumsuz değil — kalır, model bakar.
@@ -288,6 +340,7 @@ export async function kariyerKapisiTara(secenekler: KariyerKapisiSecenekleri) {
     // cut to a window any more (12.12.2026): every section is kept whole, only the
     // technical safety ceiling (ILAN_MODEL_SINIRI) remains.
     const bolumler: Bolum[] = [];
+    if (eksikler.length) bolumler.push({ metin: detayEksikNotu(eksikler.join(" ve ")), oncelik: 0, tavan: ILAN_MODEL_SINIRI });
     if (i.ilanTipi === 2 && !govde && !pozisyonGovdeleri.some(Boolean) && i.basvuruLinki) {
       bolumler.push({ metin: `İlan metni kurum sitesinde: ${i.basvuruLinki}`, oncelik: 0, tavan: ILAN_MODEL_SINIRI });
     }
@@ -357,6 +410,8 @@ export async function kariyerKapisiTara(secenekler: KariyerKapisiSecenekleri) {
       ham: {
         ...i,
         pozisyonSayisi: pozisyonlar.length,
+        // Always written: a later complete re-read must overwrite the flag when merged
+        detayEksik: eksikler.length ? eksikler.join(" ve ") : false,
         ekler: ekKaydi,
         ...(takip && ekAdaylari.size ? { okunmayanEkSayisi: ekAdaylari.size } : {}),
         ekSurumu: 4,
@@ -366,5 +421,10 @@ export async function kariyerKapisiTara(secenekler: KariyerKapisiSecenekleri) {
 
   if (okunanEk) log(`Kariyer Kapısı: ${okunanEk} ek okundu`);
   if (sehirDisi) log(`Kariyer Kapısı: ${sehirDisi} ilanın kontenjanı ${sehirler.join("/")} dışında, atlandı`);
-  return { ilanlar, gorulen: aktif.length };
+  const uyarilar = [
+    ertelenen ? `${ertelenen} ilanın detay isteği düştü, sonraki taramaya bırakıldı` : "",
+    eksikKaydedilen ? `${eksikKaydedilen} ilan ${DETAY_ERTELEME} koşudur detayı okunamadığı için eksik kaydedildi` : "",
+  ].filter(Boolean);
+  if (uyarilar.length) log(`Kariyer Kapısı: ${uyarilar.join("; ")}`);
+  return { ilanlar, gorulen: aktif.length, sonGunler, ...(uyarilar.length ? { uyari: uyarilar.join("; ") } : {}) };
 }

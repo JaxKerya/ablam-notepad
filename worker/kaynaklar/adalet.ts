@@ -21,7 +21,7 @@
 // slug (as before the second site was added), cte ids are "cte:<slug>".
 
 import type { HamIlan } from "../../lib/kariyer";
-import { sadelestir } from "../../lib/kariyer";
+import { sadelestir, sonucaGoreAlimMi } from "../../lib/kariyer";
 import { metniToparla } from "./belge";
 import { EK_TAVANI, aciklamaKur, ekleriOku, ekSinifi, kisiselListeMi, type Bolum, type EkAdayi, type EkKaydi } from "./ekler";
 import { getir, gomuluBelgeAdresleri, metneCevir, nazikBekle, varliklariCoz } from "./http";
@@ -136,9 +136,12 @@ function ekVarliklariCoz(html: string): string {
 
 /** "ilan" = a new intake, "takip" = result / exam information of an earlier one */
 export function duyuruTuru(baslik: string): "ilan" | "takip" {
+  // "KPSS (B) Sonuçlarına Göre Memur Alımı": its only "sonuç" is the ranking basis
+  // (lib/kariyer.ts sonucaGoreAlimMi), which must not count as a result word below
+  const s = sonucaGoreAlimMi(baslik) ? sade(baslik).replace(/sonuc/g, " ") : sade(baslik);
   // The shared candidate-list names (ekler.ts) add call-ups and rankings that TAKIP does
   // not word ("Çağrılan Adaylar", "Başarı Listesi", "Hak Kazananlar", "Kura Çekimi")
-  return TAKIP.test(sade(baslik)) || kisiselListeMi(baslik) || /cagrilan|hak kazan|\bkura\b|kesin kayit/.test(sade(baslik)) ? "takip" : "ilan";
+  return TAKIP.test(s) || kisiselListeMi(baslik) || /cagrilan|hak kazan|\bkura\b|kesin kayit/.test(s) ? "takip" : "ilan";
 }
 
 /** "4.11.2026" -> Date (UTC midnight) */

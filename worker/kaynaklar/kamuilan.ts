@@ -4,7 +4,8 @@
 // page server-renders all of them as <a href='ilanDetay.aspx?kod=…'> in two
 // markups: the headline slider (black / patrol / h5date spans) and the full
 // list (alt_p1 / alt_p2 paragraphs, dates in <em>). The same announcement can
-// appear in both, so items are de-duplicated by institution + title.
+// appear in both, so items are de-duplicated by institution + title + dates (an
+// institution's second same-titled announcement with other dates is its own item).
 //
 // `kod` is encrypted per session: it opens the announcement only with the
 // session cookie of the page that produced it and a Referer from the home
@@ -31,10 +32,11 @@
 
 import { createHash } from "node:crypto";
 import type { HamIlan } from "../../lib/kariyer";
-import { sadelestir } from "../../lib/kariyer";
+import { sadelestir, sonucaGoreAlimMi } from "../../lib/kariyer";
 import { belgeOku, katla, type BelgeSonucu } from "./belge";
 import { EK_TAVANI, aciklamaKur, kisiselListeMi, type Bolum, type EkKaydi } from "./ekler";
 import { getir, metneCevir, nazikBekle } from "./http";
+import { takipHedefi, takipTuru, tamIptalMi as tumIlaniIptalMi, type KayitliIlan, type TakipBaglantisi } from "./takip";
 
 const SITE = "https://kamuilan.sbb.gov.tr/";
 
@@ -56,6 +58,8 @@ export function duyuruMu(baslik: string): boolean {
 const SONUC_BASLIGI = /sonuc|kazanan|asil (ve )?yedek|yedek liste|aday listesi|sinava (girecek|cagrilan|davet)|basari sirasi|isim listesi/;
 
 export function sonucDuyurusuMu(baslik: string): boolean {
+  // "KPSS (B) Sonuçlarına Göre Memur Alımı" is an intake (lib/kariyer.ts sonucaGoreAlimMi)
+  if (sonucaGoreAlimMi(baslik)) return false;
   // The shared list (ekler.ts) adds call-ups, reserves and rankings ("Başarı Listesi")
   return SONUC_BASLIGI.test(katla(baslik)) || kisiselListeMi(baslik);
 }
@@ -100,6 +104,12 @@ const okunamadiNotu = (neden: string) => `[İlanın dosyası okunamadı (${neden
 
 export interface KamuIlanSecenekleri {
   bilinenKimlikler: Set<string>;
+  /** Stored open ads, for linking later notices to them (worker/takip.ts) */
+  kayitlilar?: KayitliIlan[];
+  /** Notices already linked to any stored ad of the source; never linked again */
+  bagliDuyurular?: ReadonlySet<string>;
+  /** Notices downloaded per run for stored ads */
+  takipSiniri?: number;
   /** PDFs downloaded per run; the rest wait for the next run */
   detaySiniri?: number;
   /** For tests: fixed "today" */
@@ -148,7 +158,8 @@ export function listeyiAyikla(html: string, bugun: Date): ListeOgesi[] {
     return m ? metneCevir(m[1]).replace(/\s+/g, " ").trim() : "";
   };
   const ogeler: ListeOgesi[] = [];
-  const gorulen = new Set<string>();
+  /** Date keys seen per institution + title */
+  const gorulen = new Map<string, Set<string>>();
   for (const m of html.matchAll(/<a href='ilanDetay\.aspx\?kod=([^']+)'[^>]*>([\s\S]*?)<\/a>/g)) {
     const blok = m[2];
     const kurum = sinif(blok, "black") || sinif(blok, "alt_p1");
@@ -157,10 +168,17 @@ export function listeyiAyikla(html: string, bugun: Date): ListeOgesi[] {
     const tarihMetni = sinif(blok, "h5date") || metneCevir(ham2.match(/<em[^>]*>([\s\S]*?)<\/em>/)?.[1] ?? "");
     const baslik = sinif(blok, "patrol") || metneCevir(ham2.replace(/<em[\s\S]*?<\/em>/, "")).replace(/\s+/g, " ").trim();
     if (!kurum || !baslik) continue;
+    // Same institution and title with other dates is another announcement (Mersin
+    // Üniversitesi's three "DÜZELTME İLANI"s of 4, 8 and 10 December, 13.12.2026). The
+    // first item of a group stays the one kept, so stored ids (kamuIlanKimligi) do not
+    // change; an item without dates still counts as a copy of any same-titled one.
+    const tarihler = tarihAraligi(tarihMetni, bugun);
     const anahtar = `${sadelestir(kurum)}|${sadelestir(baslik)}`;
-    if (gorulen.has(anahtar)) continue;
-    gorulen.add(anahtar);
-    ogeler.push({ kod: m[1], kurum, baslik, ...tarihAraligi(tarihMetni, bugun) });
+    const tarihAnahtari = tarihler.bas ? `${gunu(tarihler.bas)}|${gunu(tarihler.bit)}` : "";
+    const onceki = gorulen.get(anahtar);
+    if (onceki && (!tarihAnahtari || onceki.has(tarihAnahtari) || onceki.has(""))) continue;
+    gorulen.set(anahtar, (onceki ?? new Set()).add(tarihAnahtari));
+    ogeler.push({ kod: m[1], kurum, baslik, ...tarihler });
   }
   return ogeler;
 }
@@ -179,7 +197,7 @@ function cerezBasligi(cevap: Awaited<ReturnType<typeof getir>>): string {
 }
 
 export async function kamuIlanTara(secenekler: KamuIlanSecenekleri) {
-  const { bilinenKimlikler, detaySiniri = 15 } = secenekler;
+  const { bilinenKimlikler, detaySiniri = 15, takipSiniri = 5 } = secenekler;
   const bugun = secenekler.bugun ?? new Date();
   const log = secenekler.log ?? (() => {});
 
@@ -237,6 +255,12 @@ export async function kamuIlanTara(secenekler: KamuIlanSecenekleri) {
   // requests with the 12.11.2026 list)
   const duyuruMetinleri = new Map<string, string>();
 
+  // The list's deadline for known ads: a later one (an extension) moves the stored date
+  const sonGunler = aktif.flatMap((o) => {
+    const kimlik = kamuIlanKimligi(o);
+    return bilinenKimlikler.has(kimlik) && o.bit ? [{ kaynakId: kimlik, sonBasvuru: o.bit.toISOString() }] : [];
+  });
+
   const ilanlar: HamIlan[] = [];
   let taranmisSayisi = 0;
   let notluSayisi = 0;
@@ -254,7 +278,8 @@ export async function kamuIlanTara(secenekler: KamuIlanSecenekleri) {
     if (dosya && !metin) log(`Kamu İlan: ilan dosyası okunamadı (${o.kurum}): ${dosya.neden ?? dosya.durum}`);
     if (taranmis) taranmisSayisi++;
     const notlar: string[] = [];
-    for (const d of kurumDuyurulari(o).filter((d) => !kullanilan.has(d))) {
+    const eklenenDuyurular = kurumDuyurulari(o).filter((d) => !kullanilan.has(d));
+    for (const d of eklenenDuyurular) {
       if (!duyuruMetinleri.has(d.kod)) duyuruMetinleri.set(d.kod, (await dosyaOku(d, "duyuru"))?.metin ?? "");
       notlar.push(duyuruNotu(d, duyuruMetinleri.get(d.kod) ?? ""));
     }
@@ -287,11 +312,76 @@ export async function kamuIlanTara(secenekler: KamuIlanSecenekleri) {
       yayinTarihi: o.bas?.toISOString(),
       sonBasvuru: o.bit?.toISOString(),
       // The `kod` link is session-bound, so the file record carries no URL
-      ham: { kurum: o.kurum, baslik: o.baslik, pdf: Boolean(metin), taranmis, duyuruNotu: notlar.length, ekler: [kayit], ekSurumu: 4 },
+      ham: {
+        kurum: o.kurum,
+        baslik: o.baslik,
+        pdf: Boolean(metin),
+        taranmis,
+        duyuruNotu: notlar.length,
+        // The notices already in the text: a later run does not link them again (worker/takip.ts)
+        takip: eklenenDuyurular.map((d) => ({ kimlik: kamuIlanKimligi(d), baslik: d.baslik, tarih: gunu(d.bas) || undefined })),
+        ekler: [kayit],
+        ekSurumu: 4,
+      },
+    });
+  }
+
+  // Notices published after an ad was stored: linked to it (worker/takip.ts). The title
+  // never names the announcement, so a bare "DÜZELTME İLANI" is linked only when the
+  // institution has one stored open ad, and a whole cancellation closes an ad only when
+  // its date range is the ad's own (the rule used above for new ads).
+  const takipler: TakipBaglantisi[] = [];
+  const kayitli = (secenekler.kayitlilar ?? []).filter((a) => bilinenKimlikler.has(a.kaynakId));
+  const takipDuyurulari = kayitli.length
+    ? liste.filter((o) => !sonucDuyurusuMu(o.baslik) && takipTuru(o.baslik) && (duyuruMu(o.baslik) || /zeyilname|sure uzatim/.test(sadelestir(o.baslik))))
+    : [];
+  for (const d of takipDuyurulari) {
+    if (takipler.length >= takipSiniri) break;
+    const tur = takipTuru(d.baslik);
+    if (!tur) continue;
+    const dk = kamuIlanKimligi(d);
+    if (secenekler.bagliDuyurular?.has(dk)) continue;
+    const gun = gunu(d.bas);
+    // Matched against every stored ad, so an ad that already carries the notice still
+    // counts for the one-stored-ad rule; it is only not linked twice
+    const adaylar = kayitli.filter((a) => a.kaynakId !== dk);
+    const kurum = sadelestir(d.kurum);
+    const tarihi = tumIlaniIptalMi(d.baslik) && gun
+      ? adaylar.filter((a) => sadelestir(a.kurum) === kurum && a.yayin === gun && a.sonBasvuru === gunu(d.bit))
+      : [];
+    const hedef = tarihi.length === 1 ? tarihi[0] : takipHedefi({ kurum: d.kurum, baslik: d.baslik, tarih: gun || null }, adaylar)?.hedef;
+    // One notice per ad and run; the next run sees the rest (the ad stays a candidate, so
+    // the one-stored-ad rule still sees the institution's other ads)
+    if (!hedef || hedef.takip.includes(dk) || ilkKayittaEklendi(hedef, gun)) continue;
+    if (takipler.some((t) => t.hedefKaynakId === hedef.kaynakId)) continue;
+    if (!duyuruMetinleri.has(d.kod)) duyuruMetinleri.set(d.kod, (await dosyaOku(d, "duyuru"))?.metin ?? "");
+    takipler.push({
+      hedefKaynakId: hedef.kaynakId,
+      duyuruKimligi: dk,
+      baslik: d.baslik,
+      tur,
+      tamIptal: tarihi.length === 1,
+      metin: duyuruMetinleri.get(d.kod) ?? "",
+      ...(gun ? { tarih: gun } : {}),
+      // An extension's own list row ends on the new deadline; takipleriUygula applies it
+      // only when later than the stored date (dahaGecTarih)
+      ...(tur === "uzatma" && d.bit ? { sonBasvuru: d.bit.toISOString() } : {}),
     });
   }
   if (notluSayisi) log(`Kamu İlan: ${notluSayisi} ilanın açıklamasına kurumun iptal/düzeltme duyurusu eklendi`);
   if (taranmisSayisi) log(`Kamu İlan: ${taranmisSayisi} ilanın PDF'i taranmış görüntü, metni okunamadı`);
   if (pdfHatasi) log(`Kamu İlan: ${pdfHatasi} ilanın PDF'i okunamadı, yalnız başlıkla değerlendirilecek`);
-  return { ilanlar, gorulen: aktif.length };
+  return { ilanlar, gorulen: aktif.length, sonGunler, takipler };
+}
+
+/**
+ * Ads stored before ham.takip was kept: the notices of the institution listed when the
+ * ad was stored were put in its text then (duyuruNotu), so only a notice that started
+ * after the ad was first seen is new to it. Same day: new unless notes were attached.
+ */
+function ilkKayittaEklendi(a: KayitliIlan, gun: string): boolean {
+  if (a.takipBilinir) return false;
+  const ilk = a.gorulme.slice(0, 10);
+  if (!gun || !ilk) return a.duyuruNotu > 0;
+  return gun < ilk || (gun === ilk && a.duyuruNotu > 0);
 }

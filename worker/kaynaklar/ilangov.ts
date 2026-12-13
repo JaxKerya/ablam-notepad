@@ -26,12 +26,13 @@
 // from the page DOM, which is full of site-wide banners and share links.
 
 import type { HamIlan } from "../../lib/kariyer";
-import { sadelestir } from "../../lib/kariyer";
+import { sadelestir, sonucaGoreAlimMi } from "../../lib/kariyer";
 import type { Page } from "playwright-core";
 import { EK_ONCELIGI, EK_TAVANI, aciklamaKur, ekAdresi, ekleriOku, ekSinifi, kisiselListeMi, type Bolum, type EkAdayi } from "./ekler";
 import { gomuluBelgeAdresleri, metneCevir, nazikBekle, varliklariCoz } from "./http";
 import { tarayiciAc } from "./iskur";
 import { sonBasvuruBul as metindenSonBasvuru } from "./tarih";
+import { takipHedefi, takipTuru, tamIptalMi, type KayitliIlan, type TakipBaglantisi } from "./takip";
 
 const SITE = "https://www.ilan.gov.tr";
 const PERSONEL_ALIMI = 5;
@@ -41,14 +42,30 @@ const SAYFA_SINIRI = 20; // the site's own pages carry 12 ads each; ~120 ads wit
  * Başlığından işe yaramadığı belli olanlar: modele gitmesin, para gitmesin.
  * sadelestir ile bakılıyor — "İ" harfi JS regex'inin /i bayrağıyla eşleşmiyor.
  */
-const gereksizMi = (baslik: string) =>
-  /\b(iptal|duzeltme) ilan|ogretim (uyesi|elemani|gorevlisi)|arastirma gorevlisi|akademik personel/.test(sadelestir(baslik));
+/** Non-academic posts named next to academic ones in a mixed university call */
+const DIGER_KADRO =
+  /sozlesmeli|\bmemur|\bisci|idari|destek personel|\b4 ?[bd]\b|teknisyen|tekniker|hemsire|saglik personel|guvenlik|koruma|buro|sekreter|sofor|temizlik/;
+/** A notice about an earlier ad; never stored itself, but linked to the stored ad (worker/takip.ts) */
+const duyuruMu = (baslik: string) => /\b(iptal|duzeltme) ilan/.test(sadelestir(baslik));
+const gereksizMi = (baslik: string) => {
+  const s = sadelestir(baslik);
+  if (duyuruMu(baslik)) return true;
+  // Academic titles only when nothing else is called: "Öğretim Görevlisi ve Sözleşmeli Personel
+  // Alım İlanı" also holds idari posts, which lib/kariyer.ts duyuruEngeli lets through on purpose
+  return /ogretim (uyesi|elemani|gorevlisi)|arastirma gorevlisi|akademik personel/.test(s) && !DIGER_KADRO.test(s);
+};
 
 export interface IlangovSecenekleri {
   /** Profildeki şehirler; boşsa bütün iller */
   sehirler?: string[];
   bilinenKimlikler: Set<string>;
+  /** Stored open ads, for linking later correction/cancellation notices to them */
+  kayitlilar?: KayitliIlan[];
+  /** Notices already linked to any stored ad of the source; never linked again */
+  bagliDuyurular?: ReadonlySet<string>;
   detaySiniri?: number;
+  /** Notice details read per run for stored ads */
+  takipSiniri?: number;
   log?: (mesaj: string) => void;
 }
 
@@ -136,7 +153,8 @@ const RESMI_ALAN = /\.(gov|edu|bel|k12|tsk|pol)\.tr$/;
  * files; those files are only counted, never downloaded. "sözlü sınav ile alım"
  * is an intake, so the exam words alone do not make a follow-up.
  */
-const takipMi = (baslik: string) => kisiselListeMi(baslik) || /sonuc/.test(sadelestir(baslik));
+const takipMi = (baslik: string) =>
+  kisiselListeMi(baslik) || (/sonuc/.test(sadelestir(baslik)) && !sonucaGoreAlimMi(baslik));
 
 const dosyaAdiCoz = (url: URL) => {
   const son = url.pathname.split("/").pop() ?? "";
@@ -261,13 +279,14 @@ async function detayAl(tarayiciSayfasi: Page, k: ListeKaydi, log: (m: string) =>
 }
 
 export async function ilangovTara(secenekler: IlangovSecenekleri) {
-  const { sehirler = [], bilinenKimlikler, detaySiniri = 80 } = secenekler;
+  const { sehirler = [], bilinenKimlikler, detaySiniri = 80, takipSiniri = 5 } = secenekler;
   const log = secenekler.log ?? (() => {});
+  const kayitlilar = (secenekler.kayitlilar ?? []).filter((a) => bilinenKimlikler.has(a.kaynakId));
 
   const tarayici = await tarayiciAc();
   try {
     const sayfa = await (await tarayici.newContext({ locale: "tr-TR" })).newPage();
-    return await tara(sayfa, sehirler, bilinenKimlikler, detaySiniri, log);
+    return await tara(sayfa, sehirler, bilinenKimlikler, detaySiniri, log, kayitlilar, takipSiniri, secenekler.bagliDuyurular);
   } finally {
     await tarayici.close().catch(() => {});
   }
@@ -278,7 +297,10 @@ async function tara(
   sehirler: string[],
   bilinenKimlikler: Set<string>,
   detaySiniri: number,
-  log: (mesaj: string) => void
+  log: (mesaj: string) => void,
+  kayitlilar: KayitliIlan[] = [],
+  takipSiniri = 5,
+  bagliDuyurular: ReadonlySet<string> = new Set()
 ) {
   // İlk sayfa filtresiz: hem şehir kimliklerini verir hem şehir yoksa 1. sayfadır
   const ilk = await listeAl(tarayiciSayfasi, 1, null);
@@ -287,7 +309,7 @@ async function tara(
     sehirKimlikleri = sehirKimlikleriBul(ilk.cityCounts, sehirler);
     if (!sehirKimlikleri.length) {
       log(`ilan.gov.tr: ${sehirler.join(", ")} için aktif personel ilanı yok`);
-      return { ilanlar: [] as HamIlan[], gorulen: 0 };
+      return { ilanlar: [] as HamIlan[], gorulen: 0, takipler: [] as TakipBaglantisi[] };
     }
   }
 
@@ -334,5 +356,42 @@ async function tara(
   }
 
   if (atlanan) log(`ilan.gov.tr: ${atlanan} iptal/düzeltme ya da akademik ilan atlandı`);
-  return { ilanlar, gorulen: kayitlar.size };
+
+  // Correction, extension and cancellation notices of an institution with a stored open
+  // ad (same advertiserName, strong title overlap; worker/kaynaklar/takip.ts): the notice's
+  // page is read and linked to that ad. "Zeyilname"/"süre uzatımı" titles are also stored
+  // as ads of their own, as before. A whole cancellation closes the ad only when the titles
+  // agree closely; an extension's deadline moves the ad's only when it is later.
+  const takipler: TakipBaglantisi[] = [];
+  for (const k of kayitlilar.length ? kayitlar.values() : []) {
+    if (takipler.length >= takipSiniri) break;
+    const s = sadelestir(k.title);
+    const tur = takipTuru(k.title);
+    if (!tur || !(duyuruMu(k.title) || /zeyilname|sure uzatim/.test(s)) || takipMi(k.title)) continue;
+    const id = String(k.id);
+    if (bagliDuyurular.has(id)) continue;
+    const eslesme = takipHedefi(
+      { kurum: k.advertiserName ?? "", baslik: k.title, tarih: k.publishStartDate },
+      kayitlilar.filter((a) => a.kaynakId !== id)
+    );
+    if (!eslesme || eslesme.hedef.takip.includes(id) || takipler.some((t) => t.hedefKaynakId === eslesme.hedef.kaynakId)) continue;
+    let detay: Detay | null = null;
+    try {
+      await nazikBekle();
+      detay = await detayAl(tarayiciSayfasi, k, log);
+    } catch (e) {
+      log(`ilan.gov.tr duyuru detayı okunamadı (${id}): ${(e as Error).message}`);
+    }
+    takipler.push({
+      hedefKaynakId: eslesme.hedef.kaynakId,
+      duyuruKimligi: id,
+      baslik: k.title.trim(),
+      tur,
+      tamIptal: eslesme.guclu && tamIptalMi(k.title),
+      metin: detay?.aciklama ?? "",
+      ...(k.publishStartDate ? { tarih: k.publishStartDate.slice(0, 10) } : {}),
+      ...(tur === "uzatma" && detay?.sonBasvuru ? { sonBasvuru: detay.sonBasvuru } : {}),
+    });
+  }
+  return { ilanlar, gorulen: kayitlar.size, takipler };
 }

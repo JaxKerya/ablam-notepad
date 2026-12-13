@@ -44,6 +44,7 @@ import {
   sadelestir,
   sehirleriDogrula,
   takipGerekli,
+  taramaDustuMu,
   tarihMetni,
   type BasvuruDurumu,
   type GeriBildirim,
@@ -137,7 +138,7 @@ interface KaynakDurumu {
   bayat: boolean;
 }
 
-const KAYNAK_ARALIK_SAAT: Record<string, number> = { iskur: 6, ilangov: 6, kamuilan: 3, yerelyonetim: 3, adalet: 6, osym: 6, iskurkamu: 6 };
+const KAYNAK_ARALIK_SAAT: Record<string, number> = { iskur: 6, ilangov: 6, kamuilan: 3, yerelyonetim: 3, adalet: 6, osym: 6, pomem: 6, iskurkamu: 6, iskurkurumdisi: 6 };
 
 function kaynakDurumlari(satirlar: Tarama[]): KaynakDurumu[] {
   const simdi = Date.now();
@@ -147,14 +148,15 @@ function kaynakDurumlari(satirlar: Tarama[]): KaynakDurumu[] {
     gruplar.set(t.kaynak, [...(gruplar.get(t.kaynak) ?? []), t]);
   }
   return [...gruplar.entries()].map(([kaynak, liste]) => {
-    const sonBasarili = liste.find((t) => !t.hata && t.bitis);
+    // A finished scan with a partial-failure warning (TARAMA_UYARISI) is a successful one
+    const sonBasarili = liste.find((t) => !taramaDustuMu(t.hata) && t.bitis);
     const enSon = liste[0];
     const aralik = (KAYNAK_ARALIK_SAAT[kaynak] ?? 1) + 2;
     return {
       kaynak,
       sonBasari: sonBasarili?.bitis ?? null,
       bulunan: sonBasarili?.bulunan ?? 0,
-      sonHata: enSon?.hata ?? null,
+      sonHata: taramaDustuMu(enSon?.hata) ? (enSon?.hata ?? null) : null,
       bayat: !sonBasarili || simdi - new Date(sonBasarili.bitis!).getTime() > aralik * 3600_000,
     };
   });
@@ -366,7 +368,7 @@ function KariyerUygulamasi() {
     // TR günü: tarama satırları UTC, günü Europe/Istanbul'a göre kes
     const gunTR = (iso: string) => new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Istanbul" }).format(new Date(iso));
     const bugunTR = gunTR(new Date().toISOString());
-    const bugunku = ((t.data ?? []) as Tarama[]).filter((x) => gunTR(x.baslangic) === bugunTR && !x.hata);
+    const bugunku = ((t.data ?? []) as Tarama[]).filter((x) => gunTR(x.baslangic) === bugunTR && !taramaDustuMu(x.hata));
     setBugun({ kaynak: new Set(bugunku.map((x) => x.kaynak)).size, yeni: bugunku.reduce((a, x) => a + (x.yeni ?? 0), 0) });
     if (p.data) {
       setProfilSatiri({ ...p.data, profil: p.data.profil ? profilDogrula(p.data.profil) : null, sehirler: p.data.sehirler ?? [] });

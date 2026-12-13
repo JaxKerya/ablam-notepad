@@ -14,18 +14,23 @@
 // requirements PDF to 10k, ilan.gov.tr pages to 24k or 12k with no marker). Later the same
 // day every content cut was removed (only a ~1M-character safety ceiling is left), so texts
 // stored under the 60k window are read once more too.
+//
+// Since 13.12.2026 a re-read may also move the deadline, but only to a LATER date (an
+// extension); and ilan.gov.tr, whose list gives no deadline, has its open ads due within
+// two days read once more a day just for that (sonGunIcin).
 
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { duyuruEngeli, ISKUR_KAMU_ISARETI, type FiltreProfili, type HamIlan, type Kaynak } from "../lib/kariyer";
+import { duyuruEngeli, ISKUR_KAMU_ISARETI, ISKUR_KURUM_DISI_NOTU, type FiltreProfili, type HamIlan, type Kaynak } from "../lib/kariyer";
 import { kaynakTarihi } from "./degerlendir";
+import { dahaGecTarih, takipBirlestir, takipKimlikleri, takipNotlari } from "./takip";
 
 /**
  * Sources that read an announcement's own page or file; the others carry their text in the
  * list. Each reads an ad again once its id is left out of bilinenKimlikler: İŞKUR opens the
- * detail page of any unknown ad its Kamu search lists, ÖSYM the page of any unknown notice
- * in its 45-day window.
+ * detail page of any unknown ad its Kamu search lists, ÖSYM and the Polis Akademisi (POMEM)
+ * the page of any unknown notice in their 45-day window.
  */
-const KAYNAKLAR = new Set<Kaynak>(["kamuilan", "iskurkamu", "yerelyonetim", "kariyerkapisi", "ilangov", "adalet", "osym", "iskur"]);
+const KAYNAKLAR = new Set<Kaynak>(["kamuilan", "iskurkamu", "iskurkurumdisi", "yerelyonetim", "kariyerkapisi", "ilangov", "adalet", "osym", "pomem", "iskur"]);
 
 const SAAT = 3_600_000;
 /** "Every day", with slack so that a run a little earlier than yesterday's still counts */
@@ -54,6 +59,14 @@ const ESKI_SINIRLAR = new Set([12_000, 24_000, 30_000]);
 const KISALTMA_IZI = /karakter kısaltıldı\]/;
 /** Below this the text is a title echo or a note, not an announcement */
 const KISA_METIN = 400;
+/**
+ * Sources whose list rows carry no deadline: their open ads due within this many days are
+ * read once more a day so that an extension is seen (the others report it from the list,
+ * worker/takip.ts sonGunleriUzat)
+ */
+const SON_GUN_KAYNAKLARI = new Set<Kaynak>(["ilangov"]);
+const SON_GUN_PENCERESI = 2;
+const gunEkle = (gun: string, n: number) => new Date(Date.parse(`${gun}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
 
 /**
  * Notes the collectors write when the ad's own file could not be read (kamuilan.ts,
@@ -105,16 +118,21 @@ interface TekrarSatiri {
   ham: Record<string, unknown> | null;
   /** Picked because it was read under older rules (not because its text is missing) */
   surumIcin?: boolean;
+  /** Picked only to see whether its near deadline was extended; the text is left as it is */
+  sonGunIcin?: boolean;
 }
 
 /** True when the stored (or freshly read) text does not stand for the whole announcement */
 export function metniEksikMi(kaynak: Kaynak, aciklama: string | null | undefined, ham: unknown): boolean {
-  const metin = (aciklama ?? "").trim();
+  // İŞKUR Kurum Dışı puts its application note above the announcement text
+  const metin = (aciklama ?? "").trim().replace(ISKUR_KURUM_DISI_NOTU, "").trim();
   if (metin.startsWith(DOSYASIZ) || metin.startsWith(TAVAN_USTU)) return false;
   if (metin.length < KISA_METIN || OKUNAMADI_NOTU.test(metin)) return true;
-  const h = (ham ?? {}) as { ekler?: unknown; ekSayisi?: unknown };
+  const h = (ham ?? {}) as { ekler?: unknown; ekSayisi?: unknown; detayEksik?: unknown };
   // Yerel Yönetimler: the page is a one-paragraph summary, the announcement is the attachment
   if (kaynak === "yerelyonetim" && h.ekSayisi === 0) return true;
+  // Kariyer Kapısı: stored after its preview or position request kept failing (kariyerkapisi.ts)
+  if (kaynak === "kariyerkapisi" && h.detayEksik) return true;
   return Array.isArray(h.ekler) && h.ekler.some(iyilesebilirEk);
 }
 
@@ -195,20 +213,32 @@ export async function tekrarOkunacaklar(db: SupabaseClient, kaynak: Kaynak, filt
     .limit(300);
   if (error) throw new Error(`metinsiz ilanlar okunamadı: ${error.message}`);
 
+  const sonGunSiniri = gunEkle(bugun, SON_GUN_PENCERESI);
+  const metinIcin = (r: TekrarSatiri) => {
+    const d = denemeler(r.ham);
+    return (
+      new Date(d.son ?? r.gorulme).getTime() < esik &&
+      (((d.sayi ?? 0) < EN_COK_DENEME && metniEksikMi(kaynak, r.aciklama, r.ham)) || surumuEski(kaynak, r))
+    );
+  };
+  // Due within two days and not looked at today: the deadline may have been extended
+  const sonGunIcin = (r: TekrarSatiri) =>
+    SON_GUN_KAYNAKLARI.has(kaynak) &&
+    !!r.son_basvuru &&
+    r.son_basvuru <= sonGunSiniri &&
+    new Date(String(r.ham?.sonGunBakisi ?? 0)).getTime() < esik;
   const uygun = ((data ?? []) as TekrarSatiri[])
-    .filter((r) => {
-      const d = denemeler(r.ham);
-      return (
-        new Date(d.son ?? r.gorulme).getTime() < esik &&
-        (((d.sayi ?? 0) < EN_COK_DENEME && metniEksikMi(kaynak, r.aciklama, r.ham)) || surumuEski(kaynak, r)) &&
+    .filter(
+      (r) =>
+        (metinIcin(r) || sonGunIcin(r)) &&
         // Results notices and academic calls are dropped by their title; their text changes nothing
         !duyuruEngeli({ kaynak, baslik: r.baslik, ham: r.ham as HamIlan["ham"] }, filtre)
-      );
-    })
-    // A text that is missing outright before one that is only shorter than it could be
-    .map((r, sira) => ({ r, sira, eksik: metniEksikMi(kaynak, r.aciklama, r.ham) }))
-    .sort((a, b) => Number(b.eksik) - Number(a.eksik) || a.sira - b.sira)
-    .map(({ r, eksik }) => ({ ...r, surumIcin: !eksik }));
+    )
+    // A text that is missing outright before one that is only shorter than it could be,
+    // then texts read under older rules, then the deadline checks
+    .map((r, sira) => ({ r, sira, eksik: metniEksikMi(kaynak, r.aciklama, r.ham), metin: metinIcin(r) }))
+    .sort((a, b) => Number(b.metin) - Number(a.metin) || Number(b.eksik) - Number(a.eksik) || a.sira - b.sira)
+    .map(({ r, eksik, metin }) => ({ ...r, surumIcin: metin && !eksik, sonGunIcin: !metin }));
   if (uygun.length <= EN_COK_ILAN) sonBakis.set(kaynak, simdi);
 
   for (const r of uygun.slice(0, EN_COK_ILAN)) {
@@ -219,7 +249,10 @@ export async function tekrarOkunacaklar(db: SupabaseClient, kaynak: Kaynak, filt
       son: new Date(simdi).toISOString(),
       ...(surumuEski(kaynak, r) ? { surumSayi: (d.surumSayi ?? 0) + 1 } : {}),
     };
-    const ham = { ...(r.ham ?? {}), yenidenOkuma };
+    // A deadline check is not a text try: only its own day is stamped
+    const ham = r.sonGunIcin
+      ? { ...(r.ham ?? {}), sonGunBakisi: new Date(simdi).toISOString() }
+      : { ...(r.ham ?? {}), yenidenOkuma, ...(sonGunIcin(r) ? { sonGunBakisi: new Date(simdi).toISOString() } : {}) };
     const { error: h } = await db.from("kariyer_ilanlar").update({ ham }).eq("id", r.id);
     // An uncounted try could repeat every run; leave the ad for tomorrow instead
     if (h) continue;
@@ -239,7 +272,17 @@ export async function tekrarOkunanlariYaz(
   for (const i of ilanlar) {
     const r = i.kaynakId ? hedef.get(i.kaynakId) : undefined;
     if (!r) continue;
-    const eski = (r.aciklama ?? "").trim();
+    // A later deadline is taken whatever came of the text (an extension); never an earlier one
+    const sonBasvuru = dahaGecTarih(r.son_basvuru, i.sonBasvuru);
+    if (sonBasvuru) log(`  son başvuru uzatıldı: ${r.baslik.slice(0, 70)} (${r.son_basvuru} -> ${sonBasvuru})`);
+    if (r.sonGunIcin) {
+      if (!sonBasvuru) continue;
+      const { error: h } = await db.from("kariyer_ilanlar").update({ son_basvuru: sonBasvuru }).eq("id", r.id);
+      if (h) log(`  son başvuru yazılamadı (${r.baslik.slice(0, 60)}): ${h.message}`);
+      continue;
+    }
+    // Linked notices' notes (worker/takip.ts) are not part of the ad's own text
+    const eski = takipNotlari(r.ham).reduce((m, n) => m.replace(n, ""), r.aciklama ?? "").trim();
     const yeni = (i.aciklama ?? "").trim();
     const tamam = !metniEksikMi(i.kaynak, yeni, i.ham);
     // The source read it under the current rules: whatever came of it, this ad is not
@@ -259,19 +302,29 @@ export async function tekrarOkunanlariYaz(
       } else {
         log(`  metin yine okunamadı (${denemeler(r.ham).sayi}/${EN_COK_DENEME}): ${r.baslik.slice(0, 70)}`);
       }
-      if ((denemeler(r.ham).surum ?? 0) < OKUMA_SURUMU) {
-        const { error: h } = await db.from("kariyer_ilanlar").update({ ham: { ...(r.ham ?? {}), yenidenOkuma } }).eq("id", r.id);
+      const surumYaz = (denemeler(r.ham).surum ?? 0) < OKUMA_SURUMU;
+      if (surumYaz || sonBasvuru) {
+        const { error: h } = await db
+          .from("kariyer_ilanlar")
+          .update({ ...(surumYaz ? { ham: { ...(r.ham ?? {}), yenidenOkuma } } : {}), ...(sonBasvuru ? { son_basvuru: sonBasvuru } : {}) })
+          .eq("id", r.id);
         if (h) log(`  okuma sürümü yazılamadı (${r.baslik.slice(0, 60)}): ${h.message}`);
       }
       continue;
     }
-    const sonBasvuru = r.son_basvuru ? undefined : kaynakTarihi(i.sonBasvuru);
+    // An empty column is filled from the source; a stored date only moves later (above)
+    const sonGun = r.son_basvuru ? sonBasvuru : kaynakTarihi(i.sonBasvuru);
+    // Notes of notices linked to this ad (worker/takip.ts) stay in front of the new text,
+    // unless the collector put the same notice in it again
+    const yeniHam = (i.ham as Record<string, unknown> | undefined) ?? {};
+    const notlar = takipNotlari(r.ham, takipKimlikleri(yeniHam)).filter((n) => !yeni.includes(n));
+    const takip = takipBirlestir(r.ham, yeniHam);
     const { error } = await db
       .from("kariyer_ilanlar")
       .update({
-        aciklama: yeni,
-        ham: { ...(r.ham ?? {}), ...((i.ham as Record<string, unknown> | undefined) ?? {}), yenidenOkuma },
-        ...(sonBasvuru ? { son_basvuru: sonBasvuru } : {}),
+        aciklama: [...notlar, yeni].join("\n\n"),
+        ham: { ...(r.ham ?? {}), ...yeniHam, ...(takip ? { takip } : {}), yenidenOkuma },
+        ...(sonGun ? { son_basvuru: sonGun } : {}),
         // No text at all = the detail page never opened, so the title may be made from the
         // address (Yerel Yönetimler) and the institution and city missing
         ...(eski ? {} : { baslik: i.baslik, ...(i.sirket ? { sirket: i.sirket } : {}), ...(i.sehir ? { sehir: i.sehir } : {}) }),

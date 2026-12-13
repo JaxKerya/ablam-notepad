@@ -58,6 +58,8 @@ export interface IskurSonucu {
   ilanlar: HamIlan[];
   /** Kaynakta görülen toplam (bilinenler dahil) */
   gorulen: number;
+  /** Some province searches failed while others worked; shown on the scan record (worker/ana.ts) */
+  uyari?: string;
 }
 
 /**
@@ -86,6 +88,7 @@ export async function iskurTara(secenekler: IskurSecenekleri): Promise<IskurSonu
   const toplanan = new Map<string, HamIlan>();
   let gorulen = 0;
   let detayAcilan = 0;
+  let uyari: string | undefined;
   /** Ads left for the next run; a Set, as the same ad shows up in every province search */
   const ertelenen = new Set<string>();
 
@@ -122,13 +125,23 @@ export async function iskurTara(secenekler: IskurSecenekleri): Promise<IskurSonu
       sayfa.waitForLoadState("networkidle", { timeout: 60_000 }).catch(() => {}),
       sayfa.locator("#ctl04_ctlAcikIsPageCommand_CommandItem_Search").click(),
     ]);
+    // networkidle may time out silently; a results page that never came must not read
+    // as "no results". Either rows or the explicit empty-result text has to be there.
+    if ((await sonucuBekle(sayfa)) === "bos") {
+      log(`İŞKUR: ${kamu ? "Kamu ilanları" : `"${terim}"`} için sonuç yok`);
+      return;
+    }
+    // "… / 4 Sayfaya Git - Toplam Kayıt: 46": lets us tell the last page from a page that did not load
+    const toplam = await toplamKayit(sayfa);
 
     let oncekiIlkKimlik = "";
+    let okunan = 0;
     const sayfaSiniri = kamu ? KAMU_SAYFA_SINIRI : SAYFA_SINIRI;
     for (let sayfaNo = 1; sayfaNo <= sayfaSiniri; sayfaNo++) {
       const satirlar = await listeyiOku(sayfa);
       if (!satirlar.length) {
-        if (sayfaNo === 1) log(`İŞKUR: ${kamu ? "Kamu ilanları" : `"${terim}"`} için sonuç yok`);
+        // Page 1 had rows (sonucuBekle); an empty later page is a failed load, not the end
+        if (sayfaNo > 1) throw new Error(`sonuç sayfası ${sayfaNo} boş geldi (${okunan}/${toplam ?? "?"} ilan okunmuştu)`);
         break;
       }
       // Son sayfada "Sonraki" tıklanınca sayfa değişmiyor ama düğme duruyor;
@@ -136,6 +149,7 @@ export async function iskurTara(secenekler: IskurSecenekleri): Promise<IskurSonu
       if (satirlar[0].kimlik === oncekiIlkKimlik) break;
       oncekiIlkKimlik = satirlar[0].kimlik;
       gorulen += satirlar.length;
+      okunan += satirlar.length;
 
       for (const s of satirlar) {
         if (toplanan.has(s.kimlik) || bilinenKimlikler.has(s.kimlik)) continue;
@@ -174,8 +188,22 @@ export async function iskurTara(secenekler: IskurSecenekleri): Promise<IskurSonu
         toplanan.set(s.kimlik, ilan);
       }
 
-      const sonraki = await sonrakiSayfayaGec(sayfa);
-      if (!sonraki) break;
+      // Every listed ad read: the last page's "Sonraki" would not change the page
+      if (toplam !== null && okunan >= toplam) break;
+      const sonraki = await sonrakiSayfayaGec(sayfa, satirlar[0].kimlik);
+      if (sonraki === "yok") {
+        if (toplam !== null) throw new Error(`"Sonraki Sayfa" düğmesi yok ama ${toplam} ilanın ${okunan} tanesi okundu`);
+        break;
+      }
+      if (sonraki === "degismedi") {
+        // With the total known we only click on when rows are missing, so a page that
+        // did not change is a failed load. Without it this is the old last-page signal.
+        if (toplam !== null) throw new Error(`sonuç sayfası ${sayfaNo + 1} yüklenmedi (${okunan}/${toplam} ilan okundu)`);
+        break;
+      }
+    }
+    if (toplam !== null && okunan < toplam) {
+      log(`İŞKUR: sayfa sınırı (${sayfaSiniri}) doldu, ${toplam} ilanın ${okunan} tanesi okundu`);
     }
   }
 
@@ -196,21 +224,28 @@ export async function iskurTara(secenekler: IskurSecenekleri): Promise<IskurSonu
       } catch (e) {
         // Bir aramanın hatası diğerlerini götürmesin: ilk koşuda "memur"un
         // sonuçları toplanmışken sonraki terimin goto'su düşünce hepsi gitmişti.
-        basarisiz.push(il ? `${ad} (${il})` : ad);
-        log(`İŞKUR: "${ad}" taraması düştü: ${(e as Error).message.split("\n")[0]}`);
+        const neden = (e as Error).message.split("\n")[0];
+        basarisiz.push(`${il ?? ad} (${neden.slice(0, 120)})`);
+        log(`İŞKUR: "${ad}" taraması düştü${il ? ` (${il})` : ""}: ${neden}`);
       }
     }
-    // Hepsi düştüyse bu gerçek bir kırılmadır; dışarıya hata olarak çık ki
-    // kariyer_taramalar'a yazılsın ve uyarı gitsin.
-    if (aramalar.length && basarisiz.length === aramalar.length) {
+    // Hepsi düştüyse ve hiç satır okunmadıysa bu gerçek bir kırılmadır; dışarıya hata
+    // olarak çık ki kariyer_taramalar'a yazılsın ve uyarı gitsin. A search that failed on
+    // a later results page keeps the ads already read (their details are opened).
+    if (aramalar.length && basarisiz.length === aramalar.length && !gorulen) {
       throw new Error(`bütün aramalar düştü (${basarisiz.join(", ")})`);
+    }
+    // A partial failure goes on the scan record as a warning; such a scan is tried again
+    // within 2 hours, not 6 (worker/ana.ts yakinZamandaTarandiMi)
+    if (basarisiz.length) {
+      uyari = `${basarisiz.length}/${aramalar.length} ${iller.length ? "il" : "arama"} düştü: ${basarisiz.join(", ")}`;
     }
   } finally {
     await tarayici.close();
   }
 
   if (ertelenen.size) log(`İŞKUR: detay sınırı (${detaySiniri}) doldu, ${ertelenen.size} ilan sonraki taramaya bırakıldı`);
-  return { ilanlar: [...toplanan.values()], gorulen };
+  return { ilanlar: [...toplanan.values()], gorulen, ...(uyari ? { uyari } : {}) };
 }
 
 interface ListeSatiri {
@@ -261,8 +296,12 @@ async function detayOku(sayfa: Page, kimlik: string, isyeriTuru: string, log: (m
       { waitUntil: "domcontentloaded", timeout: 30_000 }
     );
     await detay.waitForTimeout(600);
-    const metin = await detay.evaluate(() => document.body.innerText);
-    return guvenlikTavani(temizle(metin), kimlik, log);
+    const metin = temizle(await detay.evaluate(() => document.body.innerText));
+    // An error, maintenance or empty page has none of the ad's headings. Taken as a failed
+    // read (the caller stores the "okunamadı" note), so the daily re-read opens it again
+    // instead of the page's menu passing for the ad text.
+    if (!DETAY_BASLIKLARI.test(metin)) throw new Error(`ilan başlıkları yok (${metin.length} karakter), detay sayfası ilan değil`);
+    return guvenlikTavani(metin, kimlik, log);
   } finally {
     await detay.close().catch(() => {});
   }
@@ -283,15 +322,68 @@ async function gotoDayanikli(sayfa: Page, url: string) {
   }
 }
 
-async function sonrakiSayfayaGec(sayfa: Page): Promise<boolean> {
+/**
+ * Section headings of a real detail page (checked 13.12.2026: a Kamu ad has "Nitelik ve
+ * Beceriler", "Meslek Bilgileri" and "Öğrenim ve Kişisel Bilgiler"; an Özel ad "İş Tanımı"
+ * too). An unknown id gives an empty page.
+ */
+const DETAY_BASLIKLARI = /^(?:İş Tanımı|Nitelik ve Beceriler|Meslek Bilgileri)$/m;
+
+/** Text the results grid shows for an empty search (seen 13.12.2026, Kamu + BAYBURT) */
+const SONUC_YOK = /kayıt bulunamadı/i;
+
+/**
+ * Waits for the search's outcome: result rows, or the grid's empty-result text. Neither
+ * within the time limit means the results page did not load; that is thrown, so the
+ * search counts as failed instead of as an empty one.
+ */
+async function sonucuBekle(sayfa: Page): Promise<"liste" | "bos"> {
+  try {
+    const durum = await sayfa.waitForFunction(
+      (yok) => {
+        if (document.querySelector('a[href*="flag_"]')) return "liste";
+        return new RegExp(yok, "i").test(document.body?.innerText ?? "") ? "bos" : false;
+      },
+      SONUC_YOK.source,
+      { timeout: 60_000 }
+    );
+    return (await durum.jsonValue()) as "liste" | "bos";
+  } catch (e) {
+    throw new Error(`sonuç sayfası yüklenmedi (ne ilan satırı ne "kayıt bulunamadı" geldi): ${(e as Error).message.split("\n")[0]}`);
+  }
+}
+
+/** "Toplam Kayıt: 46" under the grid; null when the pager text is not found */
+async function toplamKayit(sayfa: Page): Promise<number | null> {
+  const metin = await sayfa.evaluate(() => document.body?.innerText ?? "");
+  const m = metin.match(/Toplam Kayıt:\s*([\d.]+)/i);
+  return m ? Number(m[1].replace(/\./g, "")) : null;
+}
+
+/**
+ * Clicks "Sonraki Sayfa" and waits until the grid's first row is another ad. "degismedi"
+ * when it did not change in time: the last page (whose button stays) or a failed load.
+ */
+async function sonrakiSayfayaGec(sayfa: Page, ilkKimlik: string): Promise<"gecti" | "yok" | "degismedi"> {
   // Gerçek hedef: ctl04$ctlDataPagerDetay$btnNext ("Sonraki Sayfa >")
   const sonraki = sayfa.locator('a[href*="ctlDataPagerDetay$btnNext"]').first();
-  if (!(await sonraki.count())) return false;
+  if (!(await sonraki.count())) return "yok";
   await Promise.all([
     sayfa.waitForLoadState("networkidle", { timeout: 60_000 }).catch(() => {}),
     sonraki.click(),
   ]);
-  return true;
+  const degisti = await sayfa
+    .waitForFunction(
+      (onceki) => {
+        const ilk = document.querySelector('a[href*="flag_"]')?.getAttribute("href")?.match(/flag_(\d+)/)?.[1];
+        return Boolean(ilk) && ilk !== onceki;
+      },
+      ilkKimlik,
+      { timeout: 60_000 }
+    )
+    .then(() => true)
+    .catch(() => false);
+  return degisti ? "gecti" : "degismedi";
 }
 
 /**

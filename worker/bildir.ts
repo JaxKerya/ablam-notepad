@@ -25,6 +25,7 @@ import {
   sadelestir,
   sonBasvuruMetni,
   takipGerekli,
+  taramaDustuMu,
   type BasvuruDurumu,
   type DuyuruBilgisi,
   type IlanEki,
@@ -216,7 +217,7 @@ function ilanMetin(e: EslesmeSatiri): string {
 }
 
 /** Sources that carry public-sector hiring; listed first in the evening digest */
-const KAMU_KAYNAKLARI = new Set(["ilangov", "kamuilan", "yerelyonetim", "kariyerkapisi", "iskurkamu", "adalet", "osym"]);
+const KAMU_KAYNAKLARI = new Set(["ilangov", "kamuilan", "yerelyonetim", "kariyerkapisi", "iskurkamu", "iskurkurumdisi", "adalet", "osym", "pomem"]);
 
 const sarmala = (icerik: string) =>
   `<div style="font-family:system-ui,sans-serif;max-width:560px">${icerik}</div>`;
@@ -853,7 +854,8 @@ export async function kirilmaUyarisi(db: SupabaseClient, kaynak: string, sonHata
     .order("baslangic", { ascending: false })
     .limit(4);
   const satirlar = data ?? [];
-  const ucuncu = satirlar.length >= 3 && satirlar.slice(0, 3).every((r) => r.hata) && !satirlar[3]?.hata;
+  // Only thrown scans count; a finished scan with a partial-failure warning is not a failure
+  const ucuncu = satirlar.length >= 3 && satirlar.slice(0, 3).every((r) => taramaDustuMu(r.hata)) && !taramaDustuMu(satirlar[3]?.hata);
   if (!ucuncu) return;
 
   const metin =

@@ -124,7 +124,7 @@ export const BOS_KISISEL: KisiselBilgiler = {
 export const KARIYER_ACIK = process.env.NEXT_PUBLIC_KARIYER_ACIK !== "false";
 export const ONIZLEME_ANAHTARI = "kariyer-onizleme";
 
-export type Kaynak = "iskur" | "ilangov" | "kariyerkapisi" | "kamuilan" | "yerelyonetim" | "iskurkamu" | "adalet" | "osym" | "linkedin" | "jooble" | "careerjet" | "isbul" | "eleman" | "kariyer" | "indeed" | "eposta";
+export type Kaynak = "iskur" | "ilangov" | "kariyerkapisi" | "kamuilan" | "yerelyonetim" | "iskurkamu" | "iskurkurumdisi" | "adalet" | "osym" | "pomem" | "linkedin" | "jooble" | "careerjet" | "isbul" | "eleman" | "kariyer" | "indeed" | "eposta";
 export type Karar = "bildir" | "ozet" | "listele" | "ele";
 
 /** Arayüzde ve e-postada görünen kaynak adı */
@@ -135,8 +135,10 @@ export const KAYNAK_ETIKETI: Record<string, string> = {
   kamuilan: "Kamu İlan",
   yerelyonetim: "Yerel Yönetimler",
   iskurkamu: "İŞKUR Kamu İlanları",
+  iskurkurumdisi: "İŞKUR Kurum Dışı Kamu İşçi",
   adalet: "Adalet Bakanlığı",
   osym: "ÖSYM",
+  pomem: "Polis Akademisi (POMEM)",
   linkedin: "LinkedIn",
   jooble: "Jooble",
   careerjet: "Careerjet",
@@ -157,6 +159,25 @@ export const OZEL_SEKTOR_KAYNAKLARI: readonly string[] = ["linkedin", "jooble", 
 
 /** First line of the description of an İŞKUR ad found through the "Kamu" filter (worker/kaynaklar/iskur.ts) */
 export const ISKUR_KAMU_ISARETI = "İşyeri türü: Kamu";
+
+/**
+ * First line of the description of an ad from İŞKUR's "Kurum Dışı Kamu İşçi Alım İlanları"
+ * section (worker/kaynaklar/iskurkamu.ts): employers outside the public-worker regulation
+ * (municipal companies, foundations) that take applications themselves
+ */
+export const ISKUR_KURUM_DISI_NOTU =
+  "[Kurum dışı kamu işçi ilanı (belediye şirketi, vakıf vb.): başvuru İŞKUR e-Şube'den değil, doğrudan ilanı veren kuruma yapılır.]";
+
+/**
+ * Prefix of kariyer_taramalar.hata on a scan that finished but had a partial failure (one
+ * province or detail request failed, a model error). Such a scan counts as done for the
+ * source's interval, the breakage alert and the site's source panel; only a thrown scan
+ * (no prefix) is a failure. Written by worker/ana.ts.
+ */
+export const TARAMA_UYARISI = "UYARI: ";
+
+/** The scan row's hata stands for a failed scan (not empty, not a partial-failure warning) */
+export const taramaDustuMu = (hata: string | null | undefined): boolean => !!hata && !hata.startsWith(TARAMA_UYARISI);
 
 export function kamuIlaniMi(ilan: { kaynak: string; aciklama?: string | null }): boolean {
   if (OZEL_SEKTOR_KAYNAKLARI.includes(ilan.kaynak)) return false;
@@ -570,7 +591,7 @@ export function ayniDuyuruMu(a: DuyuruBilgisi, b: DuyuruBilgisi): boolean {
  * where she can apply and read first. Kariyer Kapısı takes the application itself;
  * İŞKUR Kamu opens a bare PDF; Kamu İlan has no address per ad and opens its home page.
  */
-const SITE_SIRASI = ["kariyerkapisi", "ilangov", "yerelyonetim", "adalet", "osym", "iskur", "iskurkamu", "kamuilan"];
+const SITE_SIRASI = ["kariyerkapisi", "ilangov", "yerelyonetim", "adalet", "osym", "pomem", "iskur", "iskurkamu", "iskurkurumdisi", "kamuilan"];
 
 /** The copy to open, by site; undefined when none has an address */
 export function acilacakKopya<T extends { kaynak: string; url?: string | null }>(kopyalar: T[]): T | undefined {
@@ -644,19 +665,27 @@ export interface FiltreProfili {
   onlisans?: boolean;
 }
 
+// Associate-degree spellings on the folded text (sadelestir): "Ön-Lisans", "Ön Lisans",
+// "önlisans", "ÖN LİSANS", "ON LISANS", "Meslek Yüksek Okulu", "Meslek Yüksekokulu", "MYO".
+// The lower-cased patterns below missed the hyphen, the split "Yüksek Okulu" and MYO, and
+// mixed ads were dropped as bachelor's-only (audit 13.12.2026).
+const ONLISANS_SADE = /\bon ?lisans|\bmeslek yuksek ?okul|\bmyo\b/;
+
 /** True when the profile text says the person holds an associate degree */
 export function onlisansProfiliMi(profil: Pick<KariyerProfili, "ozet" | "guclu">): boolean {
-  return /ön ?lisans|onlisans/i.test([profil.ozet, ...profil.guclu].join(" "));
+  return ONLISANS_SADE.test(sadelestir([profil.ozet, ...profil.guclu].join(" ")));
 }
 
 // Associate degree, high school or their KPSS score types (P93 önlisans, P94 ortaöğretim):
 // if any of these appears, at least one post may accept her, so the model reads it.
+// The associate-degree spellings are also tried on the folded text (ONLISANS_SADE).
 const ONLISANS_KABUL = /ön ?lisans|onlisans|p ?93\b|meslek yüksekokul|iki yıllık|2 yıllık|ortaöğretim|ortaogretim|\blise\b|lise mezun|p ?94\b|ilköğretim/;
-// Bachelor's-only signals. The lookbehinds keep "önlisans mezunu" from matching "lisans mezunu".
+// Bachelor's-only signals. The lookbehind keeps "önlisans", "ön lisans" and "ön-lisans mezunu"
+// from matching "lisans mezunu".
 // "lisans düzeyinde eğitim veren" and the loose KPSS…P3 form (covers "KPSSP3" and "KPSS (B) … P3")
 // were added 12.11.2026: a 162-post sözleşmeli kütüphaneci ad (lisans only) slipped through.
 const YALNIZ_LISANS =
-  /(?<!ön ?)(?<!ön)lisans (?:düzeyinde |programından |programlarından |bölümünden |bölümlerinden )?mezun|fakülte(?:si|lerin)?[^.\n]{0,40}mezun|dört yıllık|4 yıllık|lisans düzeyinde eğitim veren|kpss[^.\n]{0,40}p ?3\b|\bp ?3 puan|kpss p ?(?:[1-4][0-9])\b/;
+  /(?<!ön[\s\-‐‑–]?)lisans (?:düzeyinde |programından |programlarından |bölümünden |bölümlerinden )?mezun|fakülte(?:si|lerin)?[^.\n]{0,40}mezun|dört yıllık|4 yıllık|lisans düzeyinde eğitim veren|kpss[^.\n]{0,40}p ?3\b|\bp ?3 puan|kpss p ?(?:[1-4][0-9])\b/;
 
 /**
  * Mechanical education check for an associate-degree holder: the job is dropped
@@ -671,7 +700,7 @@ export function egitimEngeli(ilan: Pick<HamIlan, "baslik" | "aciklama"> & Partia
   // Whitespace collapsed: PDF text breaks lines mid-phrase ("Lisans düzeyinde\neğitim veren"
   // slipped past the patterns, 09.12.2026)
   const metin = `${ilan.baslik}\n${ilan.aciklama ?? ""}`.toLocaleLowerCase("tr").replace(/\s+/g, " ");
-  if (!YALNIZ_LISANS.test(metin) || ONLISANS_KABUL.test(metin)) return null;
+  if (!YALNIZ_LISANS.test(metin) || ONLISANS_KABUL.test(metin) || ONLISANS_SADE.test(sadelestir(metin))) return null;
   // A text known to be partial may have lost exactly the önlisans post; the model decides
   if (metinEksikMi(ilan)) return null;
   return "ilan yalnızca lisans (dört yıllık) mezunu istiyor, önlisans geçmiyor";
@@ -702,7 +731,7 @@ const KASITLI_ATLAMA = /\((?:form|liste), okunmadı(?::[^)]*)?\)|sonuç\/aday li
 /** Attachment states (worker/kaynaklar/ekler.ts EkKaydi.durum) that leave nothing out */
 const TAM_OKUNAN_EK = new Set(["okundu", "gorselOkundu"]);
 /** Sources whose collector stores ham.ekSurumu once it reads attachments */
-const EK_OKUYAN_KAYNAKLAR = new Set<string>(["ilangov", "adalet", "yerelyonetim", "kariyerkapisi", "kamuilan", "iskurkamu", "osym"]);
+const EK_OKUYAN_KAYNAKLAR = new Set<string>(["ilangov", "adalet", "yerelyonetim", "kariyerkapisi", "kamuilan", "iskurkamu", "iskurkurumdisi", "osym", "pomem"]);
 
 /**
  * True when the stored ad text is known not to be the whole announcement: a cut marker,
@@ -752,6 +781,54 @@ const AKADEMIK = /ogretim (uyesi|uyeleri|elemani|elemanlari|gorevlisi|gorevliler
 /** What may stand next to academic titles in an academic-only call; anything else is another post, and the ad goes on */
 const AKADEMIK_DOLGU =
   /\b(ve|ile|alim|alimi|alimina|ilan|ilani|ilanlari|duyuru|duyurusu|kadro|kadrolari|kadrosu|kadrolarina|icin|universitesi|universitesinden|rektorlugu|rektorlugunden|sayili|yili|yeni|ek|norm|alacak|alinacak|\d+)\b/g;
+
+// An intake that names how it ranks applicants: "2024 KPSS (B) Sonuçlarına Göre Memur Alımı",
+// "KPSS Puan Sırasına Göre Sözleşmeli Personel Alım İlanı". The collectors' bare "sonuç" and
+// "puan sırasına göre" rules dropped such ads without a trace (audit 13.12.2026).
+const SIRALAMA_OLCUSU = /\bsonuc(?:u|lari)?n?a gore\b|\b(?:puan|basari) sira(?:lama)?sina gore\b/g;
+const ALIM_KELIMESI = /\balim|\balin|\balacak|\bistihdam|\bpersonel temin/;
+// What a results or follow-up notice says besides the ranking phrase: "Sonuç Duyurusu",
+// "Sınav Sonuçları", "Asil ve Yedek Listesi", "Mülakat Sonucu", "Kesin Sonuç", "Atamaya Hak
+// Kazananlar", call-ups, objections, documents, cancellations. Also lists ("Nihai Liste",
+// "Başarılı Adaylar", "Kabul Edilen"), exam dates and places ("Mülakat Tarihleri", "Sözlü
+// Sınav Duyurusu"), appointments ("Atama İşlemleri", "Göreve Başlaması", "Alınan Personel",
+// "Yerleştirilen Adaylar", "İşe Alım Belgeleri"). Not a bare "sözlü sınav"/"mülakat": an
+// intake names its exam ("… Puan Sırasına Göre Sözlü Sınav ile Personel Alımı"); "ekli
+// liste" is an intake's table.
+const TAKIP_IZI = new RegExp(
+  [
+    /\bsonuc|kazan|\basil\b|\byedek\b|listesi|basari sira|\bcagri|cagrilan|cagirilan|\bdavet|katilacak|girecek|\bitiraz|evrak/.source,
+    /istenile(?:cek|n) belge|sinavi?na iliskin|\bkura\b|yerlesen|yerlestirme|\btercih|kayit islem|kesin kayit|\biptal|duzeltme|ertele/.source,
+    /(?<!ekli )\bliste\b|basarili aday|kabul edil|\bnihai\b|(?:mulakat|sozlu sinav|\bsinav) (?:tarih|yer|giris|sonuc|duyuru|takvim|program)/.source,
+    /\batama (?:islem|sonuc|liste)|\batan(?:an|mis)\b|\balinan\b|goreve basla|yerlestiril|ise alim belge/.source,
+  ].join("|")
+);
+
+const sapkasizKatla = (metin: string) => sadelestir(metin.replace(/[âÂ]/g, "a").replace(/[îÎ]/g, "i").replace(/[ûÛ]/g, "u"));
+
+/**
+ * Folded text without its ranking phrase ("KPSS sonuçlarına göre", "puan sırasına göre"):
+ * what a title says besides how an intake ranks applicants (worker/kaynaklar/ekler.ts
+ * kisiselListeMi, ekSinifi)
+ */
+export function siralamaOlcusuz(metin: string): string {
+  return sapkasizKatla(metin).replace(SIRALAMA_OLCUSU, " ").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * True when a title (or slug, or file name) is an intake whose only "sonuç" / "puan sırası"
+ * is the basis it ranks applicants by. Shared by the collectors' follow-up checks
+ * (yerelyonetim, kamuilan, iskurkamu, adalet, ilangov, kariyerkapisi) and the attachment
+ * classes (worker/kaynaklar/ekler.ts), so such an ad is stored and its files are read.
+ * Genuine result notices stay follow-ups: any result, list, call-up or document word
+ * outside the ranking phrase keeps this false.
+ */
+export function sonucaGoreAlimMi(baslik: string): boolean {
+  const s = sapkasizKatla(baslik);
+  if (!new RegExp(SIRALAMA_OLCUSU.source).test(s)) return false;
+  const kalan = s.replace(SIRALAMA_OLCUSU, " ");
+  return ALIM_KELIMESI.test(kalan) && !TAKIP_IZI.test(kalan);
+}
 
 /** Why the announcement is not an opening for her, from its title alone; null = read it */
 export function duyuruEngeli(

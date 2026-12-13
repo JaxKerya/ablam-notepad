@@ -26,10 +26,20 @@
 // Attachments (measured 10.12.2026, 34 live rows): every row has one PDF and no
 // embedded files; .docx/.rtf and spreadsheet rows are read too in case they appear. Links inside
 // the PDFs (portals, regulations, forms) are not followed.
+//
+// The same reader serves a second section, "Kurum Dışı Kamu İşçi Alım İlanları"
+// (/ilanlar/kurumdisi-kamu-isci-alim-ilanlari/, source "iskurkurumdisi"): hirings of
+// employers outside the public-worker regulation (municipal companies, SYDV
+// foundations and the like) that İŞKUR publishes for announcement only; the
+// application goes straight to the employer and the ads are not on e-Şube or Kamu
+// İlan. Same map, province pages and /medya/ files (measured 13.12.2026: 59 ads in 23
+// provinces). Owner decision 13.12.2026: municipal companies are included. These ads
+// are local, so the province is stored as the city and only the profile's provinces
+// are requested (the city filter would drop the others anyway).
 
 import { createHash } from "node:crypto";
-import type { HamIlan } from "../../lib/kariyer";
-import { sadelestir } from "../../lib/kariyer";
+import type { HamIlan, Kaynak } from "../../lib/kariyer";
+import { ISKUR_KURUM_DISI_NOTU, konumdakiIller, sadelestir } from "../../lib/kariyer";
 import { belgeOku, belgeTuru } from "./belge";
 import { EK_TAVANI, aciklamaKur, type EkKaydi } from "./ekler";
 import type { Page } from "playwright-core";
@@ -38,7 +48,38 @@ import { tarayiciAc } from "./iskur";
 import { sonucDuyurusuMu } from "./kamuilan";
 
 const KOK = "https://www.iskur.gov.tr";
-const SAYFA = `${KOK}/ilanlar/kamu-memur-alim-ilanlari/`;
+
+/** One announcement section of www.iskur.gov.tr read by this collector */
+export interface IskurBolumu {
+  /** Landing page of the section (the province map) */
+  sayfa: string;
+  kaynak: Kaynak;
+  /** Prefix of the log lines */
+  etiket: string;
+  /**
+   * Local hirings: the province is the work location (stored as sehir) and only the
+   * profile's provinces are requested. Off for the central institutions, which are all
+   * filed under Ankara although they hire nationwide.
+   */
+  yerel: boolean;
+  /** First line of every stored description */
+  not?: string;
+}
+
+export const ISKUR_KAMU_BOLUMU: IskurBolumu = {
+  sayfa: `${KOK}/ilanlar/kamu-memur-alim-ilanlari/`,
+  kaynak: "iskurkamu",
+  etiket: "İŞKUR Kamu",
+  yerel: false,
+};
+
+export const ISKUR_KURUM_DISI_BOLUMU: IskurBolumu = {
+  sayfa: `${KOK}/ilanlar/kurumdisi-kamu-isci-alim-ilanlari/`,
+  kaynak: "iskurkurumdisi",
+  etiket: "İŞKUR Kurum Dışı",
+  yerel: true,
+  not: ISKUR_KURUM_DISI_NOTU,
+};
 
 /** Province pages requested per run: every province (19 had announcements on 12.11.2026) */
 const EN_COK_IL = 81;
@@ -50,9 +91,23 @@ const EN_COK_IL = 81;
  * the last such word.
  */
 const KURUM_SONU =
-  /^.*(?:Bakanlığı|Başkanlığı|Komutanlığı|Müdürlüğü|Rektörlüğü|Üniversitesi|Belediyesi|Valiliği|Kaymakamlığı|Kurumu|Kurulu|Ajansı|A\.Ş\.)(?=\s|$)/;
+  /^.*(?:Bakanlığı|Başkanlığı|Komutanlığı|Müdürlüğü|Rektörlüğü|Üniversitesi|Belediyesi|Valiliği|Kaymakamlığı|Kurumu|Kurulu|Ajansı|Vakfı|A\.Ş\.)(?=\s|$)/;
+
+/** What a scan returns; uyari goes on the scan record (worker/ana.ts KaynakSonucu) */
+export interface IskurKamuSonucu {
+  ilanlar: HamIlan[];
+  gorulen: number;
+  /** Province pages that failed while others were read ("2/19 il düştü: …") */
+  uyari?: string;
+  /** The row's deadline for known ads: a later one extends the stored date (worker/takip.ts) */
+  sonGunler: { kaynakId: string; sonBasvuru: string }[];
+}
 
 export interface IskurKamuSecenekleri {
+  /** Section to read; the "Kamu Memur Alım İlanları" section when left out */
+  bolum?: IskurBolumu;
+  /** Profile cities; only used by a local section (empty = every province) */
+  sehirler?: string[];
   bilinenKimlikler?: Set<string>;
   /** Stored ads read again because their file could not be read (worker/yenidenoku.ts) */
   tekrar?: ReadonlySet<string>;
@@ -71,6 +126,8 @@ interface Il {
 
 interface Satir {
   il: string;
+  /** Every province page that listed the announcement (the first is il) */
+  iller: string[];
   baslik: string;
   /** Site-relative path of the announcement file, when the row has one */
   dosya: string | null;
@@ -177,7 +234,7 @@ export function satirlariAyikla(html: string, il: string, sayfaAdresi: string): 
     const baslik = metneCevir(hucreler[1]).replace(/\s+/g, " ").trim();
     if (!baslik) continue;
     const yol = varliklariCoz(m[1].match(/data-file-url="([^"]*)"/)?.[1] ?? "").trim();
-    satirlar.push({ il, baslik, dosya: yol || null, bit: sonTarih(metneCevir(hucreler[0])), sayfaAdresi });
+    satirlar.push({ il, iller: [il], baslik, dosya: yol || null, bit: sonTarih(metneCevir(hucreler[0])), sayfaAdresi });
   }
   return satirlar;
 }
@@ -194,8 +251,8 @@ export function iskurKamuKimligi(s: Pick<Satir, "dosya" | "baslik" | "bit">): st
   return createHash("sha1").update(ham).digest("hex").slice(0, 20);
 }
 
-export async function iskurKamuTara(secenekler: IskurKamuSecenekleri): Promise<{ ilanlar: HamIlan[]; gorulen: number }> {
-  const { bilinenKimlikler = new Set<string>(), detaySiniri = 15 } = secenekler;
+export async function iskurKamuTara(secenekler: IskurKamuSecenekleri): Promise<IskurKamuSonucu> {
+  const { bolum = ISKUR_KAMU_BOLUMU, sehirler = [], bilinenKimlikler = new Set<string>(), detaySiniri = 15 } = secenekler;
   const bugun = secenekler.bugun ?? new Date();
   const log = secenekler.log ?? (() => {});
 
@@ -204,42 +261,75 @@ export async function iskurKamuTara(secenekler: IskurKamuSecenekleri): Promise<{
   const tarayici = await tarayiciAc();
   try {
     const sayfa = await (await tarayici.newContext({ locale: "tr-TR" })).newPage();
-    return await tara(sayfa, { bilinenKimlikler, tekrar: secenekler.tekrar ?? new Set(), detaySiniri, bugun, log });
+    return await tara(sayfa, { bolum, sehirler, bilinenKimlikler, tekrar: secenekler.tekrar ?? new Set(), detaySiniri, bugun, log });
   } finally {
     await tarayici.close().catch(() => {});
   }
 }
 
+/** The "Kurum Dışı Kamu İşçi Alım İlanları" section; see the header */
+export function iskurKurumDisiTara(secenekler: Omit<IskurKamuSecenekleri, "bolum">): Promise<IskurKamuSonucu> {
+  return iskurKamuTara({ ...secenekler, bolum: ISKUR_KURUM_DISI_BOLUMU });
+}
+
 async function tara(
   sayfa: Page,
-  { bilinenKimlikler, tekrar, detaySiniri, bugun, log }: { bilinenKimlikler: Set<string>; tekrar: ReadonlySet<string>; detaySiniri: number; bugun: Date; log: (m: string) => void }
-): Promise<{ ilanlar: HamIlan[]; gorulen: number }> {
+  {
+    bolum,
+    sehirler,
+    bilinenKimlikler,
+    tekrar,
+    detaySiniri,
+    bugun,
+    log,
+  }: { bolum: IskurBolumu; sehirler: string[]; bilinenKimlikler: Set<string>; tekrar: ReadonlySet<string>; detaySiniri: number; bugun: Date; log: (m: string) => void }
+): Promise<IskurKamuSonucu> {
+  const SAYFA = bolum.sayfa;
+  const ETIKET = bolum.etiket;
   const anaHtml = await htmlAl(sayfa, SAYFA);
   reddiDenetle(anaHtml);
   // The map is always rendered, so no province markup at all means the page changed;
   // every counter at zero is a legitimate empty state
   if (!/data-iladi="/.test(anaHtml)) throw new Error("il haritası bulunamadı (sayfa yapısı değişmiş olabilir)");
-  const iller = illeriAyikla(anaHtml);
-  if (iller.length > EN_COK_IL) log(`İŞKUR Kamu: ${iller.length} ilde ilan var, ilk ${EN_COK_IL} il taranıyor`);
+  let iller = illeriAyikla(anaHtml);
+  // Ads on the whole map: when the profile's provinces have none, this is what the scan saw
+  // (0 there is a normal state, not the "page structure changed" alert of worker/ana.ts)
+  const haritadaki = iller.reduce((t, il) => t + il.sayi, 0);
+  // A local section: the provinces outside the profile would only be dropped by the city
+  // filter after their files were downloaded. A profile with no province name (only
+  // districts, or none at all) keeps every province.
+  const istenen = new Set(bolum.yerel ? sehirler.flatMap(konumdakiIller) : []);
+  if (istenen.size) {
+    const tumu = iller.length;
+    iller = iller.filter((il) => konumdakiIller(il.ad).some((k) => istenen.has(k)));
+    log(`${ETIKET}: ${tumu} ilde ilan var, profil illerinden ${iller.length} il taranıyor`);
+  }
+  if (iller.length > EN_COK_IL) log(`${ETIKET}: ${iller.length} ilde ilan var, ilk ${EN_COK_IL} il taranıyor`);
 
   // The same announcement can be listed under more than one province
   const satirlar = new Map<string, Satir>();
   let ilHatasi = 0;
-  for (const il of iller.slice(0, EN_COK_IL)) {
+  /** "Ankara (reason)" per failed province page, for the scan record */
+  const dusenIller: string[] = [];
+  const taranan = iller.slice(0, EN_COK_IL);
+  for (const il of taranan) {
     const adres = `${SAYFA}?idId=${encodeURIComponent(il.kimlik)}&il=${encodeURIComponent(il.ad)}`;
     try {
       await nazikBekle();
       const html = await htmlAl(sayfa, adres);
       reddiDenetle(html);
       const bulunan = satirlariAyikla(html, il.ad, adres);
-      if (!bulunan.length) log(`İŞKUR Kamu: ${il.ad} sayacı ${il.sayi} ama tabloda satır yok`);
+      if (!bulunan.length) log(`${ETIKET}: ${il.ad} sayacı ${il.sayi} ama tabloda satır yok`);
       for (const s of bulunan) {
         const kimlik = iskurKamuKimligi(s);
-        if (!satirlar.has(kimlik)) satirlar.set(kimlik, s);
+        const onceki = satirlar.get(kimlik);
+        if (!onceki) satirlar.set(kimlik, s);
+        else if (!onceki.iller.includes(il.ad)) onceki.iller.push(il.ad);
       }
     } catch (e) {
       ilHatasi++;
-      log(`İŞKUR Kamu: ${il.ad} sayfası okunamadı: ${(e as Error).message}`);
+      dusenIller.push(`${il.ad} (${(e as Error).message.split("\n")[0].slice(0, 120)})`);
+      log(`${ETIKET}: ${il.ad} sayfası okunamadı: ${(e as Error).message}`);
     }
   }
   // Counters said there are announcements but not one row was read: a broken
@@ -253,8 +343,10 @@ async function tara(
   // New ads first: a retried file the firewall refuses must not cost the run a new one
   const sirali = [...aktif.filter(([k]) => !tekrar.has(k)), ...aktif.filter(([k]) => tekrar.has(k))];
   if (aktif.length < suresiGecmemis.length) {
-    log(`İŞKUR Kamu: ${suresiGecmemis.length - aktif.length} sonuç/aday listesi duyurusu atlandı (dosyası indirilmedi)`);
+    log(`${ETIKET}: ${suresiGecmemis.length - aktif.length} sonuç/aday listesi duyurusu atlandı (dosyası indirilmedi)`);
   }
+
+  const sonGunler = aktif.flatMap(([k, s]) => (bilinenKimlikler.has(k) && s.bit ? [{ kaynakId: k, sonBasvuru: s.bit.toISOString() }] : []));
 
   const ilanlar: HamIlan[] = [];
   let pdfHatasi = 0;
@@ -283,31 +375,31 @@ async function tara(
           // and the file would never be fetched again; leave it (and the rest,
           // rather than keep knocking on a WAF that said no) to the next run.
           // A refused retry ends the retries only; the scan itself succeeded.
-          if (tekrar.has(kimlik)) log(`İŞKUR Kamu: yeniden denenen dosya reddedildi (${kisaBaslik})`);
+          if (tekrar.has(kimlik)) log(`${ETIKET}: yeniden denenen dosya reddedildi (${kisaBaslik})`);
           else reddedilen++;
           break;
         }
         if (indirilen.durum === "dosyaDegil") {
           pdfHatasi++;
           not = INDIRILEMEDI_NOTU;
-          log(`İŞKUR Kamu: dosya yerine başka içerik geldi (${kisaBaslik})`);
+          log(`${ETIKET}: dosya yerine başka içerik geldi (${kisaBaslik})`);
         } else if (indirilen.durum === "buyuk") {
           // Over the memory guard: said so, not passed off as a scan
           pdfHatasi++;
           not = TAVAN_NOTU;
-          log(`GUVENLIK_TAVANI İŞKUR Kamu: ${kisaBaslik} dosyası ${EN_BUYUK_BAYT} bayt tavanını aştı, okunmadı`);
+          log(`GUVENLIK_TAVANI ${ETIKET}: ${kisaBaslik} dosyası ${EN_BUYUK_BAYT} bayt tavanını aştı, okunmadı`);
           kayit = { ...kayit, durum: "buyuk", neden: "100 MB üstü" };
         } else if (indirilen.durum === "tamam") {
           // A scan (no text, or only a header line) is read from its page images by
           // Claude inside belgeOku; a partly read scan comes back as "taranmis" with what
           // was read and a visible "okunamadı" marker, and the record brings a retry
-          const sonuc = await belgeOku(indirilen.bayt, { rol: "ana", etiket: `İŞKUR Kamu (${s.baslik.slice(0, 50)})`, log, gorselIzinli: true });
+          const sonuc = await belgeOku(indirilen.bayt, { rol: "ana", etiket: `${ETIKET} (${s.baslik.slice(0, 50)})`, log, gorselIzinli: true });
           metin = sonuc.metin;
           kayit = { ...kayit, tur: sonuc.tur, durum: sonuc.durum, karakter: metin.length, ...(sonuc.neden ? { neden: sonuc.neden } : {}) };
           const taranmis = sonuc.durum === "taranmis" || sonuc.durum === "buyuk";
           if (taranmis) taranmisSayisi++;
           if (!metin) {
-            log(`İŞKUR Kamu: ilan dosyası okunamadı (${kisaBaslik}): ${sonuc.neden ?? sonuc.durum}`);
+            log(`${ETIKET}: ilan dosyası okunamadı (${kisaBaslik}): ${sonuc.neden ?? sonuc.durum}`);
             if (taranmis) {
               not = TARANMIS_PDF_NOTU;
             } else {
@@ -318,29 +410,32 @@ async function tara(
       } catch (e) {
         pdfHatasi++;
         not = INDIRILEMEDI_NOTU;
-        log(`İŞKUR Kamu: dosya okunamadı (${kisaBaslik}): ${(e as Error).message}`);
+        log(`${ETIKET}: dosya okunamadı (${kisaBaslik}): ${(e as Error).message}`);
       }
     }
 
     // The title repeats the deadline at its end; sonBasvuru already carries it
     const baslik = s.baslik.replace(/\s+\d{2}\.\d{2}\.\d{4}$/, "").trim() || s.baslik;
     const kurum = baslik.match(KURUM_SONU)?.[0].trim();
+    const govde = aciklamaKur([{ metin: metin || not, oncelik: 20, tavan: EK_TAVANI.ilan }]);
     ilanlar.push({
-      kaynak: "iskurkamu",
+      kaynak: bolum.kaynak,
       kaynakId: kimlik,
       baslik,
       sirket: kurum && kurum.length < baslik.length ? kurum : undefined,
       // Central institutions are all filed under Ankara although they hire
       // nationwide, so the province is not a reliable work location; left empty
-      // ("unknown") like Kamu İlan and kept in ham
-      sehir: undefined,
+      // ("unknown") like Kamu İlan and kept in ham. A local section's provinces are
+      // the work location ("Ankara / İstanbul" when listed under both).
+      sehir: bolum.yerel ? s.iller.join(" / ") : undefined,
       // The announcement file is kept whole (was 24k, then 60k); the class cap is the
       // technical safety ceiling, past which a cut says "[… N karakter kısaltıldı]"
-      aciklama: aciklamaKur([{ metin: metin || not, oncelik: 20, tavan: EK_TAVANI.ilan }]),
+      aciklama: bolum.not ? `${bolum.not}\n\n${govde}` : govde,
       url: dosyaAdresi ?? s.sayfaAdresi,
       sonBasvuru: s.bit?.toISOString(),
       ham: {
         il: s.il,
+        ...(s.iller.length > 1 ? { iller: s.iller } : {}),
         baslik: s.baslik,
         dosya: s.dosya,
         pdf: Boolean(metin),
@@ -353,9 +448,13 @@ async function tara(
   if (reddedilen) {
     // Nothing new got through: a blocked source must not look like a successful scan
     if (!ilanlar.length) throw new Error("ilan PDF'i reddedildi (iskur.gov.tr güvenlik duvarı 'Request Rejected' döndü)");
-    log("İŞKUR Kamu: bir PDF isteği reddedildi, kalan ilanlar sonraki taramaya bırakıldı");
+    log(`${ETIKET}: bir PDF isteği reddedildi, kalan ilanlar sonraki taramaya bırakıldı`);
   }
-  if (taranmisSayisi) log(`İŞKUR Kamu: ${taranmisSayisi} ilanın PDF'i taranmış görüntü, metni okunamadı`);
-  if (pdfHatasi) log(`İŞKUR Kamu: ${pdfHatasi} ilanın PDF'i okunamadı, yalnız başlıkla değerlendirilecek`);
-  return { ilanlar, gorulen: aktif.length };
+  if (taranmisSayisi) log(`${ETIKET}: ${taranmisSayisi} ilanın PDF'i taranmış görüntü, metni okunamadı`);
+  if (pdfHatasi) log(`${ETIKET}: ${pdfHatasi} ilanın PDF'i okunamadı, yalnız başlıkla değerlendirilecek`);
+  // Some province pages failed while others were read: not silent any more. A scan with a
+  // warning is tried again within 2 hours instead of 6 (worker/ana.ts yakinZamandaTarandiMi).
+  const uyari = dusenIller.length ? `${dusenIller.length}/${taranan.length} il düştü: ${dusenIller.join(", ")}` : undefined;
+  const gorulen = iller.length ? aktif.length : haritadaki;
+  return { ilanlar, gorulen, sonGunler, ...(uyari ? { uyari } : {}) };
 }
