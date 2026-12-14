@@ -35,6 +35,11 @@ export interface KayitliIlan {
   takipBilinir: boolean;
   /** Kamu İlan: notices put in front of the text when the ad was stored (ham.duyuruNotu) */
   duyuruNotu: number;
+  /**
+   * The deadline has passed (kept for a while: an extension is often published on or after
+   * the old deadline, 1170 İçişleri 4/B 11 -> 18.12.2026). Only an extension may target it.
+   */
+  suresiGecti?: boolean;
 }
 
 /** A notice linked to a stored ad; worker/takip.ts takipleriUygula applies it */
@@ -117,24 +122,55 @@ export function baslikOrtusmesi(duyuru: string, ilan: string, kurum = ""): Ortus
 }
 
 /**
+ * Institution key for matching: ilan.gov.tr names the same ministry "T.C. İÇİŞLERİ
+ * BAKANLIĞI" on one ad and "İÇİŞLERİ BAKANLIĞI" on its extension notice.
+ */
+export function kurumAnahtari(kurum: string): string {
+  return sadelestir(kurum).replace(/^(?:t c|tc) /, "");
+}
+
+/** Candidates a notice of this kind may target: an ad past its deadline only for an extension */
+export function takipAdaylari(adaylar: KayitliIlan[], tur?: TakipTuru | null): KayitliIlan[] {
+  return tur === "uzatma" ? adaylar : adaylar.filter((a) => !a.suresiGecti);
+}
+
+/**
+ * A notice title that names nothing but the notice and the institution ("SÜRE UZATIM
+ * İLANI", "Süre Uzatımı İlanı ( İçişleri Bakanlığı )"). It has no position in it, so it is
+ * never stored as an ad of its own: it is only linked to the ad it refers to.
+ */
+export function yalinDuyuruMu(baslik: string, kurum = ""): boolean {
+  return takipTuru(baslik) !== null && anlamliKelimeler(baslik, kurum).length < 2;
+}
+
+/**
  * The stored ad a notice refers to, or null when it cannot be told safely.
  * guclu: the titles agree closely (the only case a cancellation may close the ad). Every
  * significant word of the ad must be in the notice: "İtfaiye Eri Alımı İptal İlanı" covers
  * only part of "İtfaiye Eri ve Zabıta Memuru Alımı", so it adds a note but does not close it.
  */
 export function takipHedefi(
-  duyuru: { kurum: string; baslik: string; tarih?: string | null },
+  duyuru: { kurum: string; baslik: string; tarih?: string | null; tur?: TakipTuru | null },
   adaylar: KayitliIlan[]
 ): { hedef: KayitliIlan; guclu: boolean } | null {
-  const kurum = sadelestir(duyuru.kurum);
+  const kurum = kurumAnahtari(duyuru.kurum);
   if (!kurum) return null;
   const gun = duyuru.tarih?.slice(0, 10);
-  // A notice cannot refer to an ad published after it
-  const ayni = adaylar.filter((a) => sadelestir(a.kurum) === kurum && (!gun || !a.yayin || a.yayin.slice(0, 10) <= gun));
+  // A notice cannot refer to an ad published after it. Uniqueness is decided over all the
+  // institution's stored ads, expired ones included; only then is a winner this kind of
+  // notice may not target (takipAdaylari) dropped
+  // A correction or cancellation published after an ad's deadline is not about that ad: an
+  // expired earlier round with the same title must not tie with the open one
+  const eskidi = (a: KayitliIlan) => duyuru.tur !== "uzatma" && a.suresiGecti && !!gun && !!a.sonBasvuru && a.sonBasvuru.slice(0, 10) < gun;
+  const ayni = adaylar.filter(
+    (a) => kurumAnahtari(a.kurum) === kurum && (!gun || !a.yayin || a.yayin.slice(0, 10) <= gun) && !eskidi(a)
+  );
+  const izinli = new Set(takipAdaylari(ayni, duyuru.tur));
   if (!ayni.length) return null;
   if (anlamliKelimeler(duyuru.baslik, duyuru.kurum).length < 2) {
-    // A bare "DÜZELTME İLANI": only when the institution has one stored open ad
-    return ayni.length === 1 ? { hedef: ayni[0], guclu: false } : null;
+    // A bare "DÜZELTME İLANI": only when the institution has one stored ad, and it is
+    // open. An expired one is reached only through metinHedefi, which checks its dates.
+    return ayni.length === 1 && !ayni[0].suresiGecti && izinli.has(ayni[0]) ? { hedef: ayni[0], guclu: false } : null;
   }
   const puan = (o: Ortusme) => o.duyuruPayi + o.ilanPayi;
   const uyan = ayni
@@ -146,7 +182,124 @@ export function takipHedefi(
   // counts; two rounds of the same institution with the same title are not decided here
   if (uyan.length > 1 && puan(uyan[0].o) - puan(uyan[1].o) < 0.15) return null;
   const { a, o } = uyan[0];
+  if (!izinli.has(a)) return null;
   return { hedef: a, guclu: o.duyuruPayi >= 0.8 && o.ilanPayi >= 1 };
+}
+
+const AYLAR = ["ocak", "subat", "mart", "nisan", "mayis", "haziran", "temmuz", "agustos", "eylul", "ekim", "kasim", "aralik"];
+const AY = `(${AYLAR.join("|")})`;
+
+const gunYap = (g: string, a: number, y: string): string | null => {
+  const gun = Number(g);
+  if (!(a >= 1 && a <= 12 && gun >= 1 && gun <= 31)) return null;
+  return `${y}-${String(a).padStart(2, "0")}-${String(gun).padStart(2, "0")}`;
+};
+const ayNo = (ad: string) => AYLAR.indexOf(ad) + 1;
+
+export interface MetinTarihleri {
+  /** Start days of the date ranges ("07-11 Aralık 2026" -> 2026-12-07) */
+  baslangic: Set<string>;
+  /** End days of the date ranges, and lone dates: the only ones an old deadline can be */
+  bitis: Set<string>;
+  /** The new deadline of an extension ("18 Aralık 2026 … kadar uzatılmıştır"), if stated */
+  uzatma?: string;
+}
+
+/**
+ * Dates in a notice's own text. Attachments are left out (ilan.gov.tr puts the whole
+ * original announcement after "## Ek:", full of unrelated dates). The text is folded with
+ * sadelestir, so "07.12.2026 - 11.12.2026" reads "07 12 2026 11 12 2026".
+ */
+export function metinTarihleri(metin: string): MetinTarihleri {
+  // The notice's own text ends where the first attachment starts; a text that is only an
+  // attachment gives no dates (its dates are the original announcement's, exam days and all)
+  const govde = metin.split(/(?:^|\n)#{1,3} Ek\b/)[0];
+  const s = sadelestir(govde);
+  const baslangic = new Set<string>();
+  const bitis = new Set<string>();
+  const bulunan: { gun: string; bas: number; son: number }[] = [];
+  const kapsanan: [number, number][] = [];
+  const tara = (re: RegExp, f: (m: RegExpExecArray) => [string | null, string | null]) => {
+    for (const m of s.matchAll(re)) {
+      const e = m as RegExpExecArray;
+      const [a, b] = [e.index, e.index + e[0].length];
+      if (kapsanan.some(([x, y]) => a < y && b > x)) continue;
+      kapsanan.push([a, b]);
+      const [bas, son] = f(e);
+      if (bas) baslangic.add(bas);
+      if (son) {
+        bitis.add(son);
+        bulunan.push({ gun: son, bas: a, son: b });
+      }
+    }
+  };
+  // Ranges first, so their start day is never taken for a lone date. "X tarihinden Y
+  // tarihine kadar uzatılmıştır" is no range: X is the old deadline, so "tarihinden" does
+  // not join two dates here
+  tara(new RegExp(`\\b(\\d{1,2}) ${AY} (\\d{1,2}) ${AY} (\\d{4})\\b`, "g"), (m) => [gunYap(m[1], ayNo(m[2]), m[5]), gunYap(m[3], ayNo(m[4]), m[5])]);
+  tara(new RegExp(`\\b(\\d{1,2}) (\\d{1,2}) ${AY} (\\d{4})\\b`, "g"), (m) => [gunYap(m[1], ayNo(m[3]), m[4]), gunYap(m[2], ayNo(m[3]), m[4])]);
+  tara(/\b(\d{1,2}) (\d{1,2}) (\d{4}) (?:ile |ve )?(\d{1,2}) (\d{1,2}) (\d{4})\b/g, (m) => [
+    gunYap(m[1], Number(m[2]), m[3]),
+    gunYap(m[4], Number(m[5]), m[6]),
+  ]);
+  tara(new RegExp(`\\b(\\d{1,2}) ${AY} (\\d{4})\\b`, "g"), (m) => [null, gunYap(m[1], ayNo(m[2]), m[3])]);
+  tara(/\b(\d{1,2}) (\d{1,2}) (\d{4})\b/g, (m) => [null, gunYap(m[1], Number(m[2]), m[3])]);
+  // The new deadline: the last date followed, before any other date and within a short
+  // clause, by "… (tarihine) kadar uzatıl…", "… tarihine uzatıl…" or "… olarak uzatıl…".
+  // Only when no such date exists, in a text about an extension: a date "olarak
+  // belirlenmiş/değiştirilmiş/güncellenmiş" right after "son başvuru (tarihi)" or "başvuru
+  // süresi" (an exam day "olarak belirlenmiştir" is not a deadline)
+  bulunan.sort((a, b) => a.bas - b.bas);
+  const kuyruk = (i: number) => s.slice(bulunan[i].son, Math.min(bulunan[i].son + 60, bulunan[i + 1]?.bas ?? Infinity));
+  let uzatma: string | undefined;
+  bulunan.forEach((b, i) => {
+    if (/kadar uzatil|(?:tarihine|gunune) uzatil|olarak uzatil/.test(kuyruk(i))) uzatma = b.gun;
+  });
+  if (!uzatma && /uzat/.test(s)) {
+    bulunan.forEach((b, i) => {
+      const once = s.slice(Math.max(0, b.bas - 40), b.bas);
+      if (/olarak (?:belirlen|degistiril|guncellen)/.test(kuyruk(i)) && /(?:son basvuru(?: tarihi)?|basvuru suresi)(?: (?:ise|de|da|olan|yeni))? $/.test(once)) uzatma = b.gun;
+    });
+  }
+  if (uzatma) bitis.delete(uzatma);
+  return { baslangic, bitis, ...(uzatma ? { uzatma } : {}) };
+}
+
+/** "alim" ~ "alimi" (worker/kaynaklar/takip.ts kelimeUyar) for a word of the ad's title inside the notice text */
+const metindeGecer = (kelimeler: string[], metin: string) => {
+  const metinKelimeleri = new Set(sadelestir(metin).split(" "));
+  return kelimeler.filter((k) => !/\d/.test(k)).some((k) => [...metinKelimeleri].some((m) => kelimeUyar(k, m)));
+};
+
+/**
+ * The stored ad a bare extension notice ("SÜRE UZATIM İLANI", whose title names nothing)
+ * refers to, read from the notice's text. Extensions only: a correction or cancellation
+ * names exam and publication days that could be any ad's deadline. The text must state the
+ * new deadline; the ad must be of the same institution, published before the notice, end
+ * on a day the text names as an end date (not the new one) and earlier than the new one,
+ * and share a word of its title with the text. Exactly one of the institution's stored ads
+ * (expired ones included) may qualify.
+ * "07-11 Aralık 2026 tarihleri arasında başvuruları alınacak olan 4/B sözleşmeli personel
+ * alım ilanının başvuru süresi 18 Aralık 2026 … uzatılmıştır" -> the ad ending 2026-12-11.
+ */
+export function metinHedefi(
+  duyuru: { kurum: string; metin: string; tarih?: string | null; tur: TakipTuru },
+  adaylar: KayitliIlan[]
+): KayitliIlan | null {
+  if (duyuru.tur !== "uzatma") return null;
+  const kurum = kurumAnahtari(duyuru.kurum);
+  if (!kurum || !duyuru.metin) return null;
+  const { bitis, uzatma } = metinTarihleri(duyuru.metin);
+  if (!bitis.size || !uzatma) return null;
+  const govde = duyuru.metin.split(/(?:^|\n)#{1,3} Ek\b/)[0];
+  const gun = duyuru.tarih?.slice(0, 10);
+  const uyan = adaylar.filter((a) => {
+    const son = a.sonBasvuru?.slice(0, 10);
+    if (!son || !bitis.has(son) || son >= uzatma || kurumAnahtari(a.kurum) !== kurum) return false;
+    if (gun && a.yayin && a.yayin.slice(0, 10) > gun) return false;
+    return metindeGecer(anlamliKelimeler(a.baslik, a.kurum), govde);
+  });
+  return uyan.length === 1 ? uyan[0] : null;
 }
 
 const TUR_ACIKLAMASI: Record<TakipTuru, string> = {

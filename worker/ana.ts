@@ -28,7 +28,7 @@ import { BOS_PROFIL, onlisansProfiliMi, profilBosMu, profilDogrula, sehirleriDog
 import { iskurTara } from "./kaynaklar/iskur";
 import { ilangovTara } from "./kaynaklar/ilangov";
 import { kariyerKapisiTara } from "./kaynaklar/kariyerkapisi";
-import { kamuIlanTara } from "./kaynaklar/kamuilan";
+import { KAMU_ILAN_ANA_SAYFA, kamuIlanTara } from "./kaynaklar/kamuilan";
 import { yerelYonetimTara } from "./kaynaklar/yerelyonetim";
 import { adaletTara } from "./kaynaklar/adalet";
 import { osymTara } from "./kaynaklar/osym";
@@ -38,6 +38,7 @@ import { bosOzet, cikarimSayaciniSifirla, ilanlariDegerlendir, yarimKalanlariTam
 import { bildirimleriGonder, gelistiriciyeUyar, kirilmaUyarisi, sessizSifirUyarisi } from "./bildir";
 import { kpssDuyurulariniIsle, kpssSonuclariniIsle } from "./kpss/yukle";
 import { tekrarOkunacaklar, tekrarOkunanlariYaz } from "./yenidenoku";
+import { belgeAdresleriniYaz, eskiBelgeleriSil, type BelgeAdresi } from "./kaynaklar/belgedepo";
 import { bagliDuyurulariOku, kayitlilariOku, sonGunleriUzat, takipleriUygula, type SonGun } from "./takip";
 import type { KayitliIlan, TakipBaglantisi } from "./kaynaklar/takip";
 
@@ -113,6 +114,8 @@ interface KaynakSonucu {
   sonGunler?: SonGun[];
   /** Later notices (correction, extension, cancellation) linked to stored ads */
   takipler?: TakipBaglantisi[];
+  /** Stored ads whose url now points at the copy of their PDF (worker/kaynaklar/belgedepo.ts) */
+  belgeler?: BelgeAdresi[];
 }
 
 interface KaynakTanimi {
@@ -375,6 +378,13 @@ async function kaynagiKos(db: Db, k: KaynakTanimi, profil: KariyerProfili, filtr
     }
     if (sonuc.takipler?.length) {
       await takipleriUygula(db, k.ad, sonuc.takipler, log).catch((h) => log(`${k.etiket}: duyurular bağlanamadı: ${(h as Error).message}`));
+    }
+    if (sonuc.belgeler?.length) {
+      await belgeAdresleriniYaz(db, k.ad, sonuc.belgeler, log).catch((h) => log(`${k.etiket}: PDF bağlantıları yazılamadı: ${(h as Error).message}`));
+    }
+    // Copies of long-expired ads' PDFs leave the bucket
+    if (k.ad === "kamuilan") {
+      await eskiBelgeleriSil(db, k.ad, KAMU_ILAN_ANA_SAYFA, log).catch((h) => log(`${k.etiket}: eski PDF kopyaları silinemedi: ${(h as Error).message}`));
     }
 
     const ozet = await ilanlariDegerlendir(db, yeniIlanlar, profil, filtre, log);

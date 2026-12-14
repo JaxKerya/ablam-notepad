@@ -32,7 +32,18 @@ import { EK_ONCELIGI, EK_TAVANI, aciklamaKur, ekAdresi, ekleriOku, ekSinifi, kis
 import { gomuluBelgeAdresleri, metneCevir, nazikBekle, varliklariCoz } from "./http";
 import { tarayiciAc } from "./iskur";
 import { sonBasvuruBul as metindenSonBasvuru } from "./tarih";
-import { takipHedefi, takipTuru, tamIptalMi, type KayitliIlan, type TakipBaglantisi } from "./takip";
+import { dahaGecTarih } from "../takip";
+import {
+  kurumAnahtari,
+  metinHedefi,
+  metinTarihleri,
+  takipHedefi,
+  takipTuru,
+  tamIptalMi,
+  yalinDuyuruMu,
+  type KayitliIlan,
+  type TakipBaglantisi,
+} from "./takip";
 
 const SITE = "https://www.ilan.gov.tr";
 const PERSONEL_ALIMI = 5;
@@ -54,6 +65,11 @@ const gereksizMi = (baslik: string) => {
   // Alım İlanı" also holds idari posts, which lib/kariyer.ts duyuruEngeli lets through on purpose
   return /ogretim (uyesi|elemani|gorevlisi)|arastirma gorevlisi|akademik personel/.test(s) && !DIGER_KADRO.test(s);
 };
+
+/** Notices whose page was read and matched no stored ad; not read again while the worker runs */
+const metniDenenen = new Set<string>();
+/** Notice pages read per run only to find the ad a bare-titled notice refers to */
+const METIN_SINIRI = 3;
 
 export interface IlangovSecenekleri {
   /** Profildeki şehirler; boşsa bütün iller */
@@ -328,7 +344,9 @@ async function tara(
   let atlanan = 0;
   for (const k of kayitlar.values()) {
     if (bilinenKimlikler.has(String(k.id))) continue;
-    if (gereksizMi(k.title)) {
+    // A bare extension/correction notice ("Süre Uzatımı İlanı ( İçişleri Bakanlığı )") names
+    // no position: it is only linked to the ad it refers to (below), never stored as one
+    if (gereksizMi(k.title) || yalinDuyuruMu(k.title, k.advertiserName ?? "")) {
       atlanan++;
       continue;
     }
@@ -355,42 +373,89 @@ async function tara(
     await nazikBekle();
   }
 
-  if (atlanan) log(`ilan.gov.tr: ${atlanan} iptal/düzeltme ya da akademik ilan atlandı`);
+  if (atlanan) log(`ilan.gov.tr: ${atlanan} iptal/düzeltme/süre uzatımı duyurusu ya da akademik ilan atlandı`);
 
   // Correction, extension and cancellation notices of an institution with a stored open
   // ad (same advertiserName, strong title overlap; worker/kaynaklar/takip.ts): the notice's
-  // page is read and linked to that ad. "Zeyilname"/"süre uzatımı" titles are also stored
-  // as ads of their own, as before. A whole cancellation closes the ad only when the titles
-  // agree closely; an extension's deadline moves the ad's only when it is later.
+  // page is read and linked to that ad. "Zeyilname"/"süre uzatımı" titles that name a call
+  // are also stored as ads of their own, as before; bare ones are not (yalinDuyuruMu), and
+  // their page text names the call by its dates (metinHedefi). A whole cancellation closes
+  // the ad only when the titles agree closely; an extension's deadline moves the ad's only
+  // when it is later.
   const takipler: TakipBaglantisi[] = [];
+  let metinOkunan = 0;
+  // Institutions with a listed ad that is not stored yet (held back by detaySiniri or new
+  // this run): an extension of it is not given up on while it waits
+  const bekleyenKurumlar = new Set(
+    [...kayitlar.values()].filter((k) => !bilinenKimlikler.has(String(k.id)) && !gereksizMi(k.title)).map((k) => kurumAnahtari(k.advertiserName ?? ""))
+  );
   for (const k of kayitlilar.length ? kayitlar.values() : []) {
     if (takipler.length >= takipSiniri) break;
     const s = sadelestir(k.title);
     const tur = takipTuru(k.title);
-    if (!tur || !(duyuruMu(k.title) || /zeyilname|sure uzatim/.test(s)) || takipMi(k.title)) continue;
+    // Every title the loop above skips as a bare notice is a candidate here
+    if (!tur || !(duyuruMu(k.title) || yalinDuyuruMu(k.title, k.advertiserName ?? "") || /zeyilname|suresi? uzatim|uzatma ilan/.test(s)) || takipMi(k.title)) continue;
     const id = String(k.id);
     if (bagliDuyurular.has(id)) continue;
-    const eslesme = takipHedefi(
-      { kurum: k.advertiserName ?? "", baslik: k.title, tarih: k.publishStartDate },
-      kayitlilar.filter((a) => a.kaynakId !== id)
-    );
-    if (!eslesme || eslesme.hedef.takip.includes(id) || takipler.some((t) => t.hedefKaynakId === eslesme.hedef.kaynakId)) continue;
+    const adaylar = kayitlilar.filter((a) => a.kaynakId !== id);
+    const kurum = k.advertiserName ?? "";
+    let eslesme = takipHedefi({ kurum, baslik: k.title, tarih: k.publishStartDate, tur }, adaylar);
     let detay: Detay | null = null;
-    try {
-      await nazikBekle();
-      detay = await detayAl(tarayiciSayfasi, k, log);
-    } catch (e) {
-      log(`ilan.gov.tr duyuru detayı okunamadı (${id}): ${(e as Error).message}`);
+    const detayOku = async () => {
+      try {
+        await nazikBekle();
+        detay = await detayAl(tarayiciSayfasi, k, log);
+      } catch (e) {
+        log(`ilan.gov.tr duyuru detayı okunamadı (${id}): ${(e as Error).message}`);
+      }
+    };
+    // A bare extension title the institution's several stored ads leave open: its page
+    // text names the call by its dates (metinHedefi). At most METIN_SINIRI pages per run;
+    // a page that was read is not read again while the worker runs unless the notice was
+    // only held back this run.
+    let metinOkundu = false;
+    if (!eslesme && tur === "uzatma" && yalinDuyuruMu(k.title, kurum) && !metniDenenen.has(id) && metinOkunan < METIN_SINIRI) {
+      metinOkunan++;
+      await detayOku();
+      const metin = (detay as Detay | null)?.aciklama ?? "";
+      metinOkundu = Boolean(metin);
+      const hedef = metinHedefi({ kurum, metin, tarih: k.publishStartDate, tur }, adaylar);
+      if (hedef) eslesme = { hedef, guclu: false };
+    }
+    // Given up on for the life of the worker: the page was read and nothing can change by
+    // the next run
+    const birak = (okundu = metinOkundu) => {
+      if (okundu && !bekleyenKurumlar.has(kurumAnahtari(kurum))) metniDenenen.add(id);
+    };
+    if (!eslesme || eslesme.hedef.takip.includes(id)) {
+      birak();
+      continue;
+    }
+    const { hedef } = eslesme;
+    if (takipler.some((t) => t.hedefKaynakId === hedef.kaynakId)) continue;
+    // An expired target already rejected for this notice: its page is not read again
+    if (hedef.suresiGecti && metniDenenen.has(id)) continue;
+    if (!detay) await detayOku();
+    const d = detay as Detay | null;
+    // The page's structured deadline field, else the date the text extends the deadline
+    // to. Not a deadline found in the text by sonBasvuruBul: in a notice that is usually
+    // the old one ("11.12.2026 olarak ilan edilen … 18.12.2026 tarihine kadar uzatılmıştır")
+    const alanSon = d?.ham.sonBasvuruKaynagi === "filtre" ? d.sonBasvuru : undefined;
+    const yeniSon = tur === "uzatma" ? (alanSon ?? metinTarihleri(d?.aciklama ?? "").uzatma) : undefined;
+    // An expired ad is linked only when the notice moves its deadline later
+    if (hedef.suresiGecti && !dahaGecTarih(hedef.sonBasvuru, yeniSon)) {
+      birak(Boolean(d?.aciklama));
+      continue;
     }
     takipler.push({
-      hedefKaynakId: eslesme.hedef.kaynakId,
+      hedefKaynakId: hedef.kaynakId,
       duyuruKimligi: id,
       baslik: k.title.trim(),
       tur,
       tamIptal: eslesme.guclu && tamIptalMi(k.title),
-      metin: detay?.aciklama ?? "",
+      metin: d?.aciklama ?? "",
       ...(k.publishStartDate ? { tarih: k.publishStartDate.slice(0, 10) } : {}),
-      ...(tur === "uzatma" && detay?.sonBasvuru ? { sonBasvuru: detay.sonBasvuru } : {}),
+      ...(yeniSon ? { sonBasvuru: yeniSon } : {}),
     });
   }
   return { ilanlar, gorulen: kayitlar.size, takipler };

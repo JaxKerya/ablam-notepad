@@ -13,7 +13,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { baskaCagriKarisabilir, duyuruGruplari, OZEL_KAYNAK_LISTESI, type DuyuruBilgisi, type Kaynak } from "../lib/kariyer";
 import { kaynakTarihi } from "./degerlendir";
-import { takipNotu, type KayitliIlan, type TakipBaglantisi } from "./kaynaklar/takip";
+import { takipNotu, yalinDuyuruMu, type KayitliIlan, type TakipBaglantisi } from "./kaynaklar/takip";
 
 /** A deadline the source's list row gives for an ad (known ids included) */
 export interface SonGun {
@@ -110,16 +110,30 @@ export function takipBirlestir(eski: unknown, yeni: unknown): TakipKaydi[] | und
   return [...kayitlar, ...takipKayitlari(yeni).filter((k) => !bilinen.has(k.kimlik))];
 }
 
-/** The source's stored open ads, for matching notices to them; best effort */
+/**
+ * An ad whose deadline passed up to this many days ago is still a target, for an extension
+ * only (worker/kaynaklar/takip.ts takipAdaylari): the notice often comes on or after the old
+ * deadline, when the ad had already left the open list (İçişleri 1170 4/B, 11 -> 18.12.2026).
+ */
+const UZATMA_GERI_GUN = 30;
+
+const gunOnce = (gun: string, fark: number) => {
+  const t = new Date(`${gun}T00:00:00Z`);
+  t.setUTCDate(t.getUTCDate() - fark);
+  return t.toISOString().slice(0, 10);
+};
+
+/** The source's stored open ads (and recently expired ones, flagged), for matching notices to them; best effort */
 export async function kayitlilariOku(db: SupabaseClient, kaynak: Kaynak): Promise<KayitliIlan[]> {
   if (!TAKIP_KAYNAKLARI.has(kaynak)) return [];
+  const bugun = bugunTr();
   const { data, error } = await db
     .from("kariyer_ilanlar")
     .select("kaynak_id, sirket, baslik, url, yayin_tarihi, son_basvuru, gorulme, takip:ham->takip, duyuruNotu:ham->duyuruNotu")
     .eq("kaynak", kaynak)
     .not("kaynak_id", "is", null)
     .is("kaldirildi", null)
-    .or(`son_basvuru.is.null,son_basvuru.gte.${bugunTr()}`)
+    .or(`son_basvuru.is.null,son_basvuru.gte.${gunOnce(bugun, UZATMA_GERI_GUN)}`)
     .gte("gorulme", new Date(Date.now() - 90 * 86_400_000).toISOString())
     .order("gorulme", { ascending: false })
     .limit(1000);
@@ -135,6 +149,7 @@ export async function kayitlilariOku(db: SupabaseClient, kaynak: Kaynak): Promis
     takip: takipKayitlari({ takip: r.takip }).map((k) => k.kimlik),
     takipBilinir: Array.isArray(r.takip),
     duyuruNotu: Number(r.duyuruNotu) || 0,
+    suresiGecti: typeof r.son_basvuru === "string" && r.son_basvuru.slice(0, 10) < bugun,
   }));
 }
 
@@ -230,6 +245,41 @@ export async function kopyalariKapat(
   return kapatilan;
 }
 
+/**
+ * A linked notice that was stored as an ad of its own before it could be linked (an
+ * extension notice titled only "SÜRE UZATIM İLANI" became a card with the notice's own
+ * listing dates, 14.12.2026): that record is marked removed, its content now stands in
+ * front of the ad it refers to. Only a record whose title names nothing (yalinDuyuruMu,
+ * the titles the collectors no longer store); a zeyilname that names its call stays an ad
+ * of its own, as ilan.gov.tr stores it on purpose. Left alone when she gave feedback on
+ * it or applied.
+ */
+export async function duyuruKaydiniKapat(
+  db: SupabaseClient,
+  kaynak: Kaynak,
+  duyuruKimligi: string,
+  hedefId: string,
+  hedefBaslik: string,
+  log: (m: string) => void
+): Promise<boolean> {
+  const { data: d, error } = await db
+    .from("kariyer_ilanlar")
+    .select("id, baslik, sirket")
+    .eq("kaynak", kaynak)
+    .eq("kaynak_id", duyuruKimligi)
+    .is("kaldirildi", null)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!d || d.id === hedefId || !yalinDuyuruMu(d.baslik, d.sirket ?? "")) return false;
+  const { data: e, error: h0 } = await db.from("kariyer_eslesmeler").select("geri_bildirim, basvuru_durumu").eq("ilan_id", d.id).maybeSingle();
+  if (h0) throw new Error(h0.message);
+  if (e?.geri_bildirim || e?.basvuru_durumu) return false;
+  const { error: h } = await db.from("kariyer_ilanlar").update({ kaldirildi: new Date().toISOString() }).eq("id", d.id).is("kaldirildi", null);
+  if (h) throw new Error(h.message);
+  log(`  ayrı kaydedilmiş duyuru kaldırıldı: ${d.baslik.slice(0, 60)} (asıl ilan: ${hedefBaslik.slice(0, 60)})`);
+  return true;
+}
+
 /** Writes linked notices into their stored ads; returns how many were linked */
 export async function takipleriUygula(
   db: SupabaseClient,
@@ -274,6 +324,11 @@ export async function takipleriUygula(
         (sonBasvuru ? `; son başvuru ${r.son_basvuru} -> ${sonBasvuru}` : "") +
         (kapat ? "; ilan iptal edildi, kaldırıldı olarak işaretlendi" : "")
     );
+    try {
+      await duyuruKaydiniKapat(db, kaynak, b.duyuruKimligi, r.id, r.baslik, log);
+    } catch (e) {
+      log(`  ayrı kaydedilmiş duyuru kapatılamadı ("${b.baslik.slice(0, 50)}"): ${(e as Error).message}`);
+    }
     if (kapat) {
       try {
         await kopyalariKapat(db, { id: r.id, kaynak, baslik: r.baslik, sirket: r.sirket, son_basvuru: sonBasvuru ?? r.son_basvuru }, b, not, log);
@@ -285,6 +340,10 @@ export async function takipleriUygula(
     // re-read text, yenidenoku.ts): one she applied to or turned down keeps its score.
     // A removed ad is hidden everywhere, so a re-score would be a wasted paid call.
     if (kapat || r.kaldirildi) continue;
+    // Still past its deadline (an extension of an expired ad whose new date was not later):
+    // hidden like any expired ad, so not worth a paid re-score
+    const gecerliSon = (sonBasvuru ?? r.son_basvuru)?.slice(0, 10);
+    if (gecerliSon && gecerliSon < bugunTr()) continue;
     const { data: e } = await db.from("kariyer_eslesmeler").select("olcum, geri_bildirim, basvuru_durumu").eq("ilan_id", r.id).maybeSingle();
     if (!e || e.geri_bildirim === "ilgilenmedim" || e.basvuru_durumu) continue;
     const { error: h2 } = await db

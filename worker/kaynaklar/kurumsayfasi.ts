@@ -25,12 +25,20 @@
 // its name in the text before the link). A plain curl got a "challenge" page (HTTP 404,
 // <div id="challenge">, meta refresh) after a cookie-setting self-redirect; Node's fetch
 // got the page directly. Where the check is served, the page stays unread.
+//
+// A page whose HTML is only a script shell (TCDD's Vue site, 14.12.2026: "doesn't work
+// properly without JavaScript", the notice comes from its own /api/v1/notice-content) is
+// opened once in the headless browser the İŞKUR collector uses (tarayiciylaCiz) and the
+// rendered page goes through the same checks. Only after a plain 200 shell: never after an
+// access check, a redirect loop or a challenge; the browser keeps its own identity, goes
+// only to official hosts, and loads no images, fonts or trackers.
 
 import { metinYetersizMi, metniToparla } from "./belge";
 import type { Bolum, EkAdayi } from "./ekler";
 import { getirYonlendirmeden, gomuluBelgeAdresleri, metneCevir, varliklariCoz } from "./http";
 import { ILAN_MODEL_SINIRI } from "../../lib/kariyer-prompts";
 import { sadelestir } from "../../lib/kariyer";
+import { tarayiciAc } from "./iskur";
 
 /**
  * Official public hosts: *.gov.tr plus universities, municipalities, schools, the armed
@@ -413,8 +421,119 @@ export async function kurumSayfasiOku(
     return bos(`sayfa indirilemedi: ${(e as Error).message.slice(0, 120)}`, son.href);
   }
   const ayiklanan = sayfayiAyikla(html, son, { oncelik: ayar.oncelik, ilan: ayar.ilan });
+  // A script shell answered with a plain 200 (sayfayiAyikla reports marked access checks
+  // first; a shell carrying a bot-defence script or a challenge's wording is not rendered)
+  if (ayiklanan.durum === "okunamadi" && ayiklanan.neden === BETIK_NEDENI) {
+    if (cevap.status !== 200) return bos(`HTTP ${cevap.status}, sayfada okunur metin yok`, son.href);
+    if (KORUMA_IZI.test(html)) return bos("erişim/bot denetimi sayfası döndü, aşılmadı", son.href);
+    const cizim = await tarayiciylaCiz(son);
+    if ("neden" in cizim) return bos(`${BETIK_NEDENI}; ${cizim.neden}`, son.href);
+    const ikinci = sayfayiAyikla(cizim.html, cizim.url, { oncelik: ayar.oncelik, ilan: ayar.ilan });
+    if (ikinci.durum === "okunamadi") return bos(`tarayıcıyla açıldı ama ${ikinci.neden ?? "okunamadı"}`, cizim.url.href);
+    ayar.log(`${ayar.etiket}: kurum sayfası betikle yükleniyor, tarayıcıyla okundu (${cizim.url.hostname}, ${ikinci.karakter} karakter, ${ikinci.ekler.length} belge)`);
+    return ikinci;
+  }
   if (ayiklanan.durum === "okunamadi") return bos(ayiklanan.neden ?? "bilinmiyor", son.href);
   return ayiklanan;
+}
+
+const BETIK_NEDENI = "sayfada okunur metin yok (içerik betikle yükleniyor olabilir)";
+/** Time for a rendered page's text to arrive and settle */
+const CIZIM_SURESI_MS = 25_000;
+/** Hard ceiling for one render, launch to close: a page that freezes its renderer is cut off */
+const CIZIM_TAVANI_MS = 70_000;
+/** Not loaded while rendering: nothing in them is text */
+const ATLANAN_KAYNAK = new Set(["image", "media", "font"]);
+const IZLEYICI = /(?:^|\.)(?:google-analytics\.com|googletagmanager\.com|doubleclick\.net|yandex\.(?:ru|com\.tr)|hotjar\.com|facebook\.(?:net|com))$/i;
+/**
+ * Bot defences and challenges, in a shell's HTML or among the requests a render makes:
+ * F5 TSPD, Cloudflare, Imperva/Incapsula, AWS WAF, DataDome, PerimeterX, DDoS-Guard,
+ * Sucuri, reCAPTCHA, hCaptcha, Turnstile. A page that serves one stays unread.
+ */
+const KORUMA_IZI =
+  /\/TSPD\/|bobcmn|_cf_chl_opt|\/cdn-cgi\/challenge-platform|cf-turnstile|challenge-error-text|_Incapsula_Resource|Incapsula incident|awswaf|captcha-delivery|ddos-guard|sucuri|enable JavaScript and cookies|support ID is|grecaptcha|recaptcha\/api|hcaptcha/i;
+const KORUMA_HOSTU = /(?:^|\.)(?:challenges\.cloudflare\.com|recaptcha\.net|hcaptcha\.com|captcha-delivery\.com|perimeterx\.net|px-cdn\.net|px-cloud\.net)$/i;
+const KORUMA_YOLU = /\/recaptcha\/|\/cdn-cgi\/challenge-platform|\/TSPD\/|_Incapsula_Resource/i;
+
+/**
+ * Renders a page in the headless browser and returns its HTML and address, or why it could
+ * not. The plain fetch already resolved the address (son), so the browser must get the page
+ * in one main-frame request answered 200, with no redirect or reload (a challenge sets a
+ * cookie and reloads), never request a bot-defence or CAPTCHA resource, and load nothing
+ * from a non-official host as a frame. Waits until the page's own requests are done and its
+ * letter count holds (not for the network to go quiet: TCDD's analytics never does).
+ */
+async function tarayiciylaCiz(url: URL): Promise<{ html: string; url: URL } | { neden: string }> {
+  let tarayici: Awaited<ReturnType<typeof tarayiciAc>> | undefined;
+  let tavan: ReturnType<typeof setTimeout> | undefined;
+  try {
+    tarayici = await tarayiciAc();
+    const t = tarayici;
+    tavan = setTimeout(() => void t.close().catch(() => {}), CIZIM_TAVANI_MS);
+    const baglam = await tarayici.newContext({ locale: "tr-TR", acceptDownloads: false, serviceWorkers: "block" });
+    const sayfa = await baglam.newPage();
+    // A popup is not followed
+    baglam.on("page", (p) => {
+      if (p !== sayfa) void p.close().catch(() => {});
+    });
+    let koruma = false;
+    const belgeler: import("playwright-core").Request[] = [];
+    let bekleyen = 0;
+    await baglam.route("**/*", (r) => {
+      const istek = r.request();
+      let adres: URL;
+      try {
+        adres = new URL(istek.url());
+      } catch {
+        return r.abort();
+      }
+      if (KORUMA_HOSTU.test(adres.hostname) || KORUMA_YOLU.test(adres.pathname)) {
+        koruma = true;
+        return r.abort();
+      }
+      if (ATLANAN_KAYNAK.has(istek.resourceType()) || IZLEYICI.test(adres.hostname)) return r.abort();
+      // No frame of any kind from a non-official host
+      if (istek.isNavigationRequest() && !resmiAdres(istek.url())) return r.abort();
+      return r.continue();
+    });
+    sayfa.on("request", (q) => {
+      try {
+        if (q.isNavigationRequest() && q.frame() === sayfa.mainFrame()) belgeler.push(q);
+      } catch {
+        // a request without a frame yet is not the main document
+      }
+      if (q.resourceType() === "xhr" || q.resourceType() === "fetch") bekleyen++;
+    });
+    const bitti = (q: import("playwright-core").Request) => {
+      if (q.resourceType() === "xhr" || q.resourceType() === "fetch") bekleyen = Math.max(0, bekleyen - 1);
+    };
+    sayfa.on("requestfinished", bitti);
+    sayfa.on("requestfailed", bitti);
+    const ilk = await sayfa.goto(url.href, { waitUntil: "commit", timeout: 30_000 });
+    if (!ilk || ilk.status() !== 200) return { neden: `tarayıcıda HTTP ${ilk?.status() ?? "yanıt yok"}` };
+    const bas = Date.now();
+    let onceki = -1;
+    while (Date.now() - bas < CIZIM_SURESI_MS && !koruma) {
+      await sayfa.waitForTimeout(1000);
+      const harf = await sayfa.evaluate(() => (document.body?.innerText.match(/\p{L}/gu) ?? []).length).catch(() => 0);
+      if (harf >= EN_AZ_HARF && harf === onceki && bekleyen === 0) break;
+      onceki = harf;
+    }
+    if (koruma) return { neden: "sayfa bot denetimi/CAPTCHA yüklüyor, aşılmadı" };
+    if (belgeler.length !== 1 || belgeler[0].redirectedFrom()) {
+      return { neden: "sayfa tarayıcıda yönlendirildi ya da yeniden yüklendi (erişim denetimi olabilir), aşılmadı" };
+    }
+    const son = resmiAdres(sayfa.url());
+    if (!son || son.origin + son.pathname !== url.origin + url.pathname) return { neden: "tarayıcıda başka bir adrese gidildi, okunmadı" };
+    const html = await sayfa.content();
+    if (KORUMA_IZI.test(html)) return { neden: "sayfa bot denetimi/CAPTCHA içeriyor, aşılmadı" };
+    return { html, url: son };
+  } catch (e) {
+    return { neden: `tarayıcıyla açılamadı: ${(e as Error).message.split("\n")[0].slice(0, 120)}` };
+  } finally {
+    clearTimeout(tavan);
+    await tarayici?.close().catch(() => {});
+  }
 }
 
 /**
@@ -445,7 +564,7 @@ export function sayfayiAyikla(html: string, url: URL, secenek: { oncelik?: numbe
   const metin = metniToparla(metneCevir(bolge, { gomuluBelgeNotu: !gomuluHepsi }));
   const harf = (metin.match(/\p{L}/gu) ?? []).length;
   if (!ekler.length) {
-    if (harf < EN_AZ_HARF) return okunamadi("sayfada okunur metin yok (içerik betikle yükleniyor olabilir)");
+    if (harf < EN_AZ_HARF) return okunamadi(BETIK_NEDENI);
     if (GIRIS_SAYFASI.test(bolge) && harf < ILAN_EN_AZ_HARF * 4) return okunamadi("sayfa giriş istiyor (e-Devlet/oturum), ilan metni yok");
     if (harf < ILAN_EN_AZ_HARF || metinYetersizMi(metin)) return okunamadi(`sayfada ilan metni yok (${harf} harf)`);
   }

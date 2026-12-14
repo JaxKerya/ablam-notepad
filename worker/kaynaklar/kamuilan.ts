@@ -34,11 +34,24 @@ import { createHash } from "node:crypto";
 import type { HamIlan } from "../../lib/kariyer";
 import { sadelestir, sonucaGoreAlimMi } from "../../lib/kariyer";
 import { belgeOku, katla, type BelgeSonucu } from "./belge";
+import { belgeAdresiMi, belgeSakla, depoAcikMi, type BelgeAdresi } from "./belgedepo";
 import { EK_TAVANI, aciklamaKur, kisiselListeMi, type Bolum, type EkKaydi } from "./ekler";
 import { getir, metneCevir, nazikBekle } from "./http";
-import { takipHedefi, takipTuru, tamIptalMi as tumIlaniIptalMi, type KayitliIlan, type TakipBaglantisi } from "./takip";
+import {
+  metinHedefi,
+  metinTarihleri,
+  takipAdaylari,
+  takipHedefi,
+  takipTuru,
+  tamIptalMi as tumIlaniIptalMi,
+  yalinDuyuruMu,
+  type KayitliIlan,
+  type TakipBaglantisi,
+} from "./takip";
 
-const SITE = "https://kamuilan.sbb.gov.tr/";
+/** Also the url of an ad whose PDF has no copy in the bucket (worker/kaynaklar/belgedepo.ts) */
+export const KAMU_ILAN_ANA_SAYFA = "https://kamuilan.sbb.gov.tr/";
+const SITE = KAMU_ILAN_ANA_SAYFA;
 
 // Notices about an earlier announcement, not announcements: "İPTAL İLANI",
 // "KADRO İPTAL İLANI", "DÜZELTME İLANI" and the site's own typo "DÜLETME
@@ -46,7 +59,10 @@ const SITE = "https://kamuilan.sbb.gov.tr/";
 // characters with no position in them, so they were being downloaded and scored
 // as if they were job ads. The pattern needs the word İLANI right after, so a
 // real ad that merely mentions a correction in a longer title is kept.
-const DUYURU_BASLIGI = /(?:^|\s)(?:iptal|düzeltme|dületme)\s+ilan[ıi](?:\s|$)/;
+// Extensions ("SÜRE UZATIM İLANI") and "ZEYİLNAME" too: 14.12.2026 an extension of İçişleri's
+// 1170 4/B call was stored as an ad, scored on its three lines and shown with the notice's
+// own listing dates as the deadline.
+const DUYURU_BASLIGI = /(?:^|\s)(?:(?:iptal|düzeltme|dületme|uzatım[ıi]?|uzatma)\s+ilan[ıi]|zeyilname(?:si)?)(?:\s|$)/;
 
 export function duyuruMu(baslik: string): boolean {
   return DUYURU_BASLIGI.test(baslik.toLocaleLowerCase("tr"));
@@ -196,6 +212,17 @@ function cerezBasligi(cevap: Awaited<ReturnType<typeof getir>>): string {
     .join("; ");
 }
 
+/** Notices whose text was read and matched no stored ad; not read again while the worker runs */
+const metniDenenen = new Set<string>();
+/** Notice texts read per run only to find the ad a bare-titled notice refers to */
+const METIN_SINIRI = 5;
+/** PDF downloads per run for stored open ads that have no copy in the bucket yet (worker/kaynaklar/belgedepo.ts) */
+const BELGE_DOLDURMA_SINIRI = 15;
+/** Ads whose file could not be copied (not a PDF, too large, refused): not downloaded again while the worker runs */
+const kopyalanamayan = new Set<string>();
+/** The response types dosyaOku reads as a file */
+const DOSYA_TURU = /pdf|msword|officedocument|rtf|octet-stream/i;
+
 export async function kamuIlanTara(secenekler: KamuIlanSecenekleri) {
   const { bilinenKimlikler, detaySiniri = 15, takipSiniri = 5 } = secenekler;
   const bugun = secenekler.bugun ?? new Date();
@@ -211,13 +238,16 @@ export async function kamuIlanTara(secenekler: KamuIlanSecenekleri) {
   if (sonucDegil.length < suresiGecmemis.length) {
     log(`Kamu İlan: ${suresiGecmemis.length - sonucDegil.length} sonuç/aday listesi duyurusu atlandı (dosyası indirilmedi)`);
   }
-  const duyuruDegil = sonucDegil.filter((o) => !duyuruMu(o.baslik));
+  // Also any title that is only a notice word ("SÜRE UZATIMI", "İLAN SÜRESİ UZATIMI")
+  const duyuruDegil = sonucDegil.filter((o) => !duyuruMu(o.baslik) && !yalinDuyuruMu(o.baslik, o.kurum));
   const atlanan = sonucDegil.length - duyuruDegil.length;
   if (atlanan) log(`Kamu İlan: ${atlanan} iptal/düzeltme duyurusu atlandı`);
 
   // Notices are taken from the whole list: one whose own date window has passed
-  // still applies to an announcement that is open
-  const duyurular = liste.filter((o) => duyuruMu(o.baslik) && !sonucDuyurusuMu(o.baslik));
+  // still applies to an announcement that is open. Extensions are left out: they refer to
+  // an earlier announcement, never to one stored now, and change nothing a new ad needs
+  // (the follow-up loop below links them to their ad)
+  const duyurular = liste.filter((o) => duyuruMu(o.baslik) && !sonucDuyurusuMu(o.baslik) && takipTuru(o.baslik) !== "uzatma");
   const kurumDuyurulari = (o: ListeOgesi) => duyurular.filter((d) => sadelestir(d.kurum) === sadelestir(o.kurum));
   const iptalEden = (o: ListeOgesi) => kurumDuyurulari(o).find((d) => tamIptalMi(d.baslik) && ayniTarihler(d, o));
   const aktif = duyuruDegil.filter((o) => !iptalEden(o));
@@ -232,15 +262,19 @@ export async function kamuIlanTara(secenekler: KamuIlanSecenekleri) {
   // a scan: "ana" treats a header-only text layer as one, "duyuru" accepts the short
   // notices (a real cancellation can be 245 characters). null: nothing came back
   // (an HTML page with HTTP 200, an HTTP error such as 404, which getir throws, or a timeout).
-  const dosyaOku = async (o: ListeOgesi, rol: "ana" | "duyuru"): Promise<BelgeSonucu | null> => {
+  // sakla: receives a copy of the file's bytes before they are read (belgedepo.ts keeps
+  // the PDF so that "İlanı aç" can open it)
+  const dosyaOku = async (o: ListeOgesi, rol: "ana" | "duyuru", sakla?: (veri: ArrayBuffer) => void): Promise<BelgeSonucu | null> => {
     const adres = `${SITE}ilanDetay.aspx?kod=${o.kod}`;
     try {
       await nazikBekle();
       const cevap = await getir(adres, { headers: { cookie: cerez, referer: SITE } });
       const tur = cevap.headers.get("content-type") ?? "";
-      if (/pdf|msword|officedocument|rtf|octet-stream/i.test(tur)) {
+      if (DOSYA_TURU.test(tur)) {
         const etiket = `Kamu İlan${rol === "duyuru" ? " duyurusu" : ""} (${o.kurum})`;
-        return await belgeOku(await cevap.arrayBuffer(), { rol, etiket, log, gorselIzinli: true });
+        const veri = await cevap.arrayBuffer();
+        sakla?.(veri.slice(0));
+        return await belgeOku(veri, { rol, etiket, log, gorselIzinli: true });
       }
       await cevap.arrayBuffer(); // HTML page: the session expired or the markup changed
       log(`Kamu İlan: PDF yerine başka içerik geldi (${o.kurum}, ${tur || "tür yok"}): ${adres}`);
@@ -262,17 +296,30 @@ export async function kamuIlanTara(secenekler: KamuIlanSecenekleri) {
   });
 
   const ilanlar: HamIlan[] = [];
+  // Stored ads whose url now points at the copy of their PDF (ana.ts writes them)
+  const belgeler: BelgeAdresi[] = [];
   let taranmisSayisi = 0;
   let notluSayisi = 0;
+  // Two list rows with the same institution, title and start day share an id (only one
+  // can be stored): the second is not downloaded, so its PDF never replaces the first's
+  const islenen = new Set<string>();
   for (const o of aktif) {
     const kimlik = kamuIlanKimligi(o);
-    if (bilinenKimlikler.has(kimlik)) continue;
+    if (bilinenKimlikler.has(kimlik) || islenen.has(kimlik)) continue;
     if (ilanlar.length >= detaySiniri) break;
+    islenen.add(kimlik);
 
     // A scan (no text, or only a header line) is read from its page images by Claude
     // inside belgeOku; when that fails in part, belgeOku passes on what it read with a
     // visible "okunamadı" marker, and the record's "taranmis" status brings a retry
-    const dosya = await dosyaOku(o, "ana");
+    let bayt: ArrayBuffer | null = null;
+    const dosya = await dosyaOku(o, "ana", (b) => {
+      bayt = b;
+    });
+    // The PDF's copy in the bucket is the ad's link; the home page when it cannot be stored
+    const belgeUrl = bayt ? await belgeSakla(kimlik, bayt, log) : null;
+    // A re-read ad (yenidenoku.ts) is already stored: its row gets the address too
+    if (belgeUrl) belgeler.push({ kaynakId: kimlik, url: belgeUrl });
     const metin = dosya?.metin ?? "";
     const taranmis = dosya?.durum === "taranmis" || dosya?.durum === "buyuk";
     if (dosya && !metin) log(`Kamu İlan: ilan dosyası okunamadı (${o.kurum}): ${dosya.neden ?? dosya.durum}`);
@@ -308,7 +355,7 @@ export async function kamuIlanTara(secenekler: KamuIlanSecenekleri) {
       // leaving it empty means "unknown", so the city filter does not drop it
       sehir: undefined,
       aciklama: aciklama || undefined,
-      url: SITE,
+      url: belgeUrl ?? SITE,
       yayinTarihi: o.bas?.toISOString(),
       sonBasvuru: o.bit?.toISOString(),
       // The `kod` link is session-bound, so the file record carries no URL
@@ -331,9 +378,18 @@ export async function kamuIlanTara(secenekler: KamuIlanSecenekleri) {
   // institution has one stored open ad, and a whole cancellation closes an ad only when
   // its date range is the ad's own (the rule used above for new ads).
   const takipler: TakipBaglantisi[] = [];
+  let metinOkunan = 0;
+  // Institutions with an announcement in the list that is not stored yet (held back by
+  // detaySiniri or new this run): an extension of it is not given up on while it waits
+  const bekleyenKurumlar = new Set(aktif.filter((o) => !bilinenKimlikler.has(kamuIlanKimligi(o))).map((o) => sadelestir(o.kurum)));
   const kayitli = (secenekler.kayitlilar ?? []).filter((a) => bilinenKimlikler.has(a.kaynakId));
   const takipDuyurulari = kayitli.length
-    ? liste.filter((o) => !sonucDuyurusuMu(o.baslik) && takipTuru(o.baslik) && (duyuruMu(o.baslik) || /zeyilname|sure uzatim/.test(sadelestir(o.baslik))))
+    ? liste.filter(
+        (o) =>
+          !sonucDuyurusuMu(o.baslik) &&
+          takipTuru(o.baslik) &&
+          (duyuruMu(o.baslik) || yalinDuyuruMu(o.baslik, o.kurum) || /zeyilname|suresi? uzatim/.test(sadelestir(o.baslik)))
+      )
     : [];
   for (const d of takipDuyurulari) {
     if (takipler.length >= takipSiniri) break;
@@ -343,35 +399,97 @@ export async function kamuIlanTara(secenekler: KamuIlanSecenekleri) {
     if (secenekler.bagliDuyurular?.has(dk)) continue;
     const gun = gunu(d.bas);
     // Matched against every stored ad, so an ad that already carries the notice still
-    // counts for the one-stored-ad rule; it is only not linked twice
-    const adaylar = kayitli.filter((a) => a.kaynakId !== dk);
+    // counts for the one-stored-ad rule; it is only not linked twice. An ad past its
+    // deadline is a candidate for an extension only.
+    const tumAdaylar = kayitli.filter((a) => a.kaynakId !== dk);
+    const adaylar = takipAdaylari(tumAdaylar, tur);
     const kurum = sadelestir(d.kurum);
     const tarihi = tumIlaniIptalMi(d.baslik) && gun
       ? adaylar.filter((a) => sadelestir(a.kurum) === kurum && a.yayin === gun && a.sonBasvuru === gunu(d.bit))
       : [];
-    const hedef = tarihi.length === 1 ? tarihi[0] : takipHedefi({ kurum: d.kurum, baslik: d.baslik, tarih: gun || null }, adaylar)?.hedef;
+    let hedef = tarihi.length === 1 ? tarihi[0] : takipHedefi({ kurum: d.kurum, baslik: d.baslik, tarih: gun || null, tur }, tumAdaylar)?.hedef;
+    // An extension whose title names nothing ("SÜRE UZATIM İLANI") of an institution with
+    // several stored ads: its text names the announcement by its dates (worker/kaynaklar/
+    // takip.ts metinHedefi). At most METIN_SINIRI texts per run; a notice whose text was
+    // read is not read again while the worker runs unless it was only held back this run.
+    let metinOkundu = false;
+    if (!hedef && tur === "uzatma" && !metniDenenen.has(dk) && metinOkunan < METIN_SINIRI) {
+      if (!duyuruMetinleri.has(d.kod)) {
+        metinOkunan++;
+        duyuruMetinleri.set(d.kod, (await dosyaOku(d, "duyuru"))?.metin ?? "");
+      }
+      metinOkundu = Boolean(duyuruMetinleri.get(d.kod));
+      hedef = metinHedefi({ kurum: d.kurum, metin: duyuruMetinleri.get(d.kod) ?? "", tarih: gun || null, tur }, tumAdaylar) ?? undefined;
+    }
+    // Given up on for the life of the worker: the text was read (or downloaded for a
+    // rejected expired target) and nothing can change by the next run
+    const birak = (okundu = metinOkundu) => {
+      if (okundu && !bekleyenKurumlar.has(kurum)) metniDenenen.add(dk);
+    };
     // One notice per ad and run; the next run sees the rest (the ad stays a candidate, so
     // the one-stored-ad rule still sees the institution's other ads)
-    if (!hedef || hedef.takip.includes(dk) || ilkKayittaEklendi(hedef, gun)) continue;
-    if (takipler.some((t) => t.hedefKaynakId === hedef.kaynakId)) continue;
+    if (!hedef || hedef.takip.includes(dk) || ilkKayittaEklendi(hedef, gun)) {
+      birak();
+      continue;
+    }
+    const secilen = hedef;
+    if (takipler.some((t) => t.hedefKaynakId === secilen.kaynakId)) continue;
+    // An expired target already rejected for this notice: its file is not downloaded again
+    if (secilen.suresiGecti && metniDenenen.has(dk)) continue;
     if (!duyuruMetinleri.has(d.kod)) duyuruMetinleri.set(d.kod, (await dosyaOku(d, "duyuru"))?.metin ?? "");
+    const metin = duyuruMetinleri.get(d.kod) ?? "";
+    // The new deadline as the notice states it. Not the list row's end: that is the
+    // notice's own listing window (24.12.2026 for an extension to 18.12.2026)
+    const yeniSon = tur === "uzatma" ? metinTarihleri(metin).uzatma : undefined;
+    // An expired ad is linked only when the notice moves its deadline later
+    if (secilen.suresiGecti && !(yeniSon && secilen.sonBasvuru && yeniSon > secilen.sonBasvuru.slice(0, 10))) {
+      birak(Boolean(metin));
+      continue;
+    }
     takipler.push({
-      hedefKaynakId: hedef.kaynakId,
+      hedefKaynakId: secilen.kaynakId,
       duyuruKimligi: dk,
       baslik: d.baslik,
       tur,
       tamIptal: tarihi.length === 1,
-      metin: duyuruMetinleri.get(d.kod) ?? "",
+      metin,
       ...(gun ? { tarih: gun } : {}),
-      // An extension's own list row ends on the new deadline; takipleriUygula applies it
-      // only when later than the stored date (dahaGecTarih)
-      ...(tur === "uzatma" && d.bit ? { sonBasvuru: d.bit.toISOString() } : {}),
+      // takipleriUygula applies it only when later than the stored date (dahaGecTarih)
+      ...(yeniSon ? { sonBasvuru: yeniSon } : {}),
     });
+  }
+  // Stored ads still in the list with no copy of their PDF yet (stored before 14.12.2026, or
+  // the upload failed): their file is downloaded again, at most BELGE_DOLDURMA_SINIRI per run
+  if (depoAcikMi()) {
+    const eksik = new Set(kayitli.filter((a) => !belgeAdresiMi(a.url)).map((a) => a.kaynakId));
+    // Handled this run (new ads, and both rows of a shared id): tried once
+    const ele = new Set([...belgeler.map((b) => b.kaynakId), ...islenen]);
+    let denenen = 0;
+    for (const o of aktif) {
+      if (denenen >= BELGE_DOLDURMA_SINIRI || !depoAcikMi()) break;
+      const kimlik = kamuIlanKimligi(o);
+      if (!eksik.has(kimlik) || ele.has(kimlik) || kopyalanamayan.has(kimlik)) continue;
+      ele.add(kimlik);
+      denenen++;
+      let url: string | null = null;
+      try {
+        await nazikBekle();
+        const cevap = await getir(`${SITE}ilanDetay.aspx?kod=${o.kod}`, { headers: { cookie: cerez, referer: SITE } });
+        const veri = await cevap.arrayBuffer();
+        // belgeSakla keeps only real PDFs (by their first bytes), whatever the type says
+        if (DOSYA_TURU.test(cevap.headers.get("content-type") ?? "")) url = await belgeSakla(kimlik, veri, log);
+      } catch (e) {
+        log(`Kamu İlan: PDF kopyası için indirilemedi (${o.kurum}): ${(e as Error).message}`);
+      }
+      if (url) belgeler.push({ kaynakId: kimlik, url });
+      // A missing bucket is retried after its back-off; any other failure is not retried
+      else if (depoAcikMi()) kopyalanamayan.add(kimlik);
+    }
   }
   if (notluSayisi) log(`Kamu İlan: ${notluSayisi} ilanın açıklamasına kurumun iptal/düzeltme duyurusu eklendi`);
   if (taranmisSayisi) log(`Kamu İlan: ${taranmisSayisi} ilanın PDF'i taranmış görüntü, metni okunamadı`);
   if (pdfHatasi) log(`Kamu İlan: ${pdfHatasi} ilanın PDF'i okunamadı, yalnız başlıkla değerlendirilecek`);
-  return { ilanlar, gorulen: aktif.length, sonGunler, takipler };
+  return { ilanlar, gorulen: aktif.length, sonGunler, takipler, belgeler };
 }
 
 /**
