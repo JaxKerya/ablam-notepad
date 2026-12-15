@@ -1,6 +1,6 @@
 // Ablam Kariyer: per-announcement extraction (step 4 of the deep-reading plan, 12.12.2026).
 //
-// Opus reads the whole announcement once (all site copies together, see grupMetni) and
+// The extraction model (CIKARIM_MODELI) reads the whole announcement once (all site copies together, see grupMetni) and
 // returns its posts and conditions as structured data, every item with a verbatim quote.
 // It judges nobody: the extraction is profile-free, stored by a hash of the text it read
 // (db/kariyer-cikarim.sql) and reused until that text changes. The scorer then gets the
@@ -18,7 +18,12 @@ import { yasHesapla, type KisiselBilgiler } from "./kariyer";
  * are not reused (the version is part of the hash).
  */
 export const CIKARIM_SURUMU = 1;
-export const CIKARIM_MODELI = "anthropic/claude-opus-5.5";
+/**
+ * Sonnet since 15.12.2026 (was Opus). Compared on 8 stored announcements (1-12 posts): the
+ * same posts, counts and code-check lines as Opus at 51% of the cost and about half the
+ * time. Not yet measured on the 50+ post intakes. Stored Opus extractions stay in use.
+ */
+export const CIKARIM_MODELI = "anthropic/claude-sonnet-5.5";
 
 const SART_TURU = ["ogrenim", "bolum", "kpss", "yas", "cinsiyet", "boyKilo", "ehliyet", "saglik", "askerlik", "sertifika", "deneyim", "ikamet", "yabanciDil", "guvenlik", "diger"] as const;
 const OGRENIM = ["ilkogretim", "ortaogretim", "onlisans", "lisans", "yuksekLisans", "belirtilmemis"] as const;

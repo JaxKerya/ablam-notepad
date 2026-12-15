@@ -7,7 +7,7 @@
 
 import { unzipSync, strFromU8 } from "fflate";
 import { extractText, getDocumentProxy } from "unpdf";
-import { anthropicAcikMi, anthropicPdfOku } from "../../lib/ai-anthropic";
+import { AnthropicYoluHatasi, claudePdfOku, claudeYoluAcikMi } from "../../lib/ai-anthropic";
 import { varliklariCoz } from "./http";
 
 /** First line of a text Claude transcribed from a scanned PDF; tells the scorer and the reader where it came from */
@@ -65,6 +65,22 @@ const GORSEL_PARCA_SAYFA = 30;
  */
 const GORSEL_EN_COK_CAGRI = 100;
 
+/**
+ * Reason on a file's record when the reading route failed, not the file (no credit, a
+ * rejected key, 429, 5xx, network). On 14-15.12.2026 the plan credit ran out and every
+ * scan of that day was stored as "taranmış görüntü", told apart from a truly unreadable
+ * file by nothing; worker/yenidenoku.ts now reads such a file again within hours and does
+ * not count the try.
+ */
+export const OKUMA_SERVISI_NEDENI = "okuma servisi hatası";
+/** When the route last failed in this process; 0 after a read that went through */
+let sonServisArizasi = 0;
+export const sonGorselServisArizasi = () => sonServisArizasi;
+/** Filled by gorselPdfOkuAyrintili for its caller: set when a call failed because of the route */
+export interface GorselIzi {
+  servisArizasi?: boolean;
+}
+
 /** "3. sayfa" / "3-17. sayfalar" */
 const sayfaAraligi = (a: number, b: number) => (a === b ? `${a}. sayfa` : `${a}-${b}. sayfalar`);
 
@@ -86,25 +102,27 @@ export interface GorselOkuma {
  * A file too large for one call (over GORSEL_EN_BUYUK_BAYT or GORSEL_PARCA_SAYFA pages),
  * or one whose transcript hit the output ceiling, is split into page ranges with pdf.js
  * (extractPages, bundled in unpdf) and read range by range, in order; a range still over
- * the size limit is halved until it fits. Returns null when the Anthropic route is off or
+ * the size limit is halved until it fits. Returns null when no Claude route is set up or
  * no range could be read: the caller then falls back to the text layer or its
- * "scanned, unreadable" note. Only the user's own model credit is spent.
+ * "scanned, unreadable" note. The plan credit is spent first (direct Anthropic API); when
+ * that route is down the same call goes to OpenRouter (lib/ai-anthropic.ts claudePdfOku).
  */
 export async function gorselPdfOkuAyrintili(
   veri: ArrayBuffer | Uint8Array,
   log: (m: string) => void,
   etiket: string,
   /** Shorter transcripts are treated as failed reads; a cancellation notice is legitimately short */
-  enAzKarakter = 200
+  enAzKarakter = 200,
+  iz?: GorselIzi
 ): Promise<GorselOkuma | null> {
-  if (!anthropicAcikMi()) return null;
+  if (!claudeYoluAcikMi()) return null;
   const model = process.env.AI_PDF_MODEL?.trim() || process.env.AI_GRADE_MODEL?.trim() || "anthropic/claude-opus-5.5";
   const bayt = veri instanceof Uint8Array ? veri : new Uint8Array(veri);
 
   /** One Claude call; null when it failed (already logged) */
   const cagir = async (pdf: Uint8Array, talimat: string, ne: string): Promise<{ metin: string; kesik: boolean } | null> => {
     try {
-      const { metin, maliyetUsd, kesik } = await anthropicPdfOku({
+      const { metin, maliyetUsd, kesik } = await claudePdfOku({
         model,
         pdf,
         talimat,
@@ -114,9 +132,16 @@ export async function gorselPdfOkuAyrintili(
         timeoutMs: GORSEL_ZAMAN_ASIMI_MS,
       });
       const temiz = metniToparla(metin);
+      sonServisArizasi = 0;
       log(`${etiket}: taranmış PDF ${ne} görüntüden okundu (${temiz.length} karakter, $${maliyetUsd.toFixed(4)})${kesik ? `, ${GORSEL_CIKTI_TOKEN} çıktı token sınırında kesildi` : ""}`);
       return { metin: temiz, kesik };
     } catch (e) {
+      // The route failed (after the fallback too), not this file: a timeout or a refused
+      // request is about the file and is not marked
+      if (e instanceof AnthropicYoluHatasi && (e.yedeklenir || e.kalici)) {
+        sonServisArizasi = Date.now();
+        if (iz) iz.servisArizasi = true;
+      }
       log(`${etiket}: taranmış PDF ${ne} okunamadı: ${(e as Error).message}`);
       return null;
     }
@@ -366,21 +391,26 @@ export async function belgeOku(
       }
       const katman = metniToparla(sayfalar.join("\n"));
       if (!katmanHatasi && !taranmisMi(sayfalar, secenek.rol)) return { durum: "okundu", tur, metin: katman, sayfa };
+      const iz: GorselIzi = {};
       if (secenek.gorselIzinli) {
         // A short scanned annex or notice is legitimate; only the announcement itself must be long
-        const okunan = await gorselPdfOkuAyrintili(bayt, secenek.log, secenek.etiket, secenek.rol === "ana" ? 200 : 30);
+        const okunan = await gorselPdfOkuAyrintili(bayt, secenek.log, secenek.etiket, secenek.rol === "ana" ? 200 : 30, iz);
         if (okunan && !okunan.eksik) return { durum: "gorselOkundu", tur, metin: okunan.metin, sayfa };
         // Some pages failed for a passing reason: what was read goes on (gaps marked "okunamadı")
         // and "taranmis" has the file read again on a later run
-        if (okunan) return { durum: "taranmis", tur, metin: okunan.metin, sayfa, neden: "taranmış görüntü, bazı sayfalar okunamadı" };
+        if (okunan) {
+          const neden = iz.servisArizasi ? `${OKUMA_SERVISI_NEDENI}, bazı sayfalar okunamadı` : "taranmış görüntü, bazı sayfalar okunamadı";
+          return { durum: "taranmis", tur, metin: okunan.metin, sayfa, neden };
+        }
       }
       // Never throw away text we have: the fragment goes on, marked as incomplete
       const metin = /\p{L}/u.test(katman) ? `${KISMI_METIN_NOTU}\n${katman}` : "";
-      if (katmanHatasi && !metin) return { durum: "bos", tur, metin: "", sayfa, neden: katmanHatasi };
+      // (a file lost to the reading route is not judged here: it falls through to "taranmis")
+      if (katmanHatasi && !metin && !iz.servisArizasi) return { durum: "bos", tur, metin: "", sayfa, neden: katmanHatasi };
       // Over the vision size and not splittable (pdf.js cannot open it): retrying cannot help
       return katmanHatasi && bayt.byteLength > GORSEL_EN_BUYUK_BAYT
         ? { durum: "buyuk", tur, metin, sayfa, neden: `taranmış görüntü, ${mbYaz(bayt.byteLength)}, bölünemedi (görsel okuma tavanı üstü)` }
-        : { durum: "taranmis", tur, metin, sayfa, neden: "taranmış görüntü" };
+        : { durum: "taranmis", tur, metin, sayfa, neden: iz.servisArizasi ? OKUMA_SERVISI_NEDENI : "taranmış görüntü" };
     }
     if (tur === "docx" || tur === "rtf" || tur === "xlsx" || tur === "ods" || tur === "odt") {
       const okuyucu = { docx: docxMetni, rtf: rtfMetni, xlsx: xlsxMetni, ods: odsMetni, odt: odtMetni }[tur];

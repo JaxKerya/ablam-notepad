@@ -12,7 +12,7 @@
 
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { baskaCagriKarisabilir, duyuruGruplari, OZEL_KAYNAK_LISTESI, type DuyuruBilgisi, type Kaynak } from "../lib/kariyer";
-import { kaynakTarihi } from "./degerlendir";
+import { kaynakTarihi, tumSatirlar } from "./degerlendir";
 import { takipNotu, yalinDuyuruMu, type KayitliIlan, type TakipBaglantisi } from "./kaynaklar/takip";
 
 /** A deadline the source's list row gives for an ad (known ids included) */
@@ -48,20 +48,38 @@ export async function sonGunleriUzat(db: SupabaseClient, kaynak: Kaynak, sonGunl
   for (let i = 0; i < kimlikler.length; i += 100) {
     const { data, error } = await db
       .from("kariyer_ilanlar")
-      .select("id, kaynak_id, baslik, son_basvuru")
+      .select("id, kaynak_id, baslik, son_basvuru, bit:ham->>bitTarih")
       .eq("kaynak", kaynak)
       .in("kaynak_id", kimlikler.slice(i, i + 100));
     if (error) throw new Error(`son başvuru tarihleri okunamadı: ${error.message}`);
-    for (const r of (data ?? []) as { id: string; kaynak_id: string; baslik: string; son_basvuru: string | null }[]) {
-      const gun = dahaGecTarih(r.son_basvuru, yeni.get(r.kaynak_id));
-      if (!gun) continue;
-      const { error: h } = await db.from("kariyer_ilanlar").update({ son_basvuru: gun }).eq("id", r.id);
+    for (const r of (data ?? []) as { id: string; kaynak_id: string; baslik: string; son_basvuru: string | null; bit: string | null }[]) {
+      const gelen = yeni.get(r.kaynak_id);
+      const gun = dahaGecTarih(r.son_basvuru, gelen);
+      // Kariyer Kapısı's closing hour lives in ham.bitTarih (lib/kariyer.ts sonBasvuruAni):
+      // it is written together with an extension, and alone when only the hour changed
+      const saatYaz = kaynak === "kariyerkapisi" && !!gelen && gelen !== r.bit && gelen.slice(0, 10) === (gun ?? r.son_basvuru?.slice(0, 10));
+      if (!gun && !saatYaz) continue;
+      let ham: Record<string, unknown> | null = null;
+      if (saatYaz) {
+        const { data: tam, error: o } = await db.from("kariyer_ilanlar").select("ham").eq("id", r.id).single();
+        if (o) log(`  son başvuru saati okunamadı (${r.baslik.slice(0, 60)}): ${o.message}`);
+        else ham = { ...((tam?.ham as Record<string, unknown> | null) ?? {}), bitTarih: gelen };
+      }
+      if (!gun && !ham) continue;
+      const { error: h } = await db
+        .from("kariyer_ilanlar")
+        .update({ ...(gun ? { son_basvuru: gun } : {}), ...(ham ? { ham } : {}) })
+        .eq("id", r.id);
       if (h) {
         log(`  son başvuru güncellenemedi (${r.baslik.slice(0, 60)}): ${h.message}`);
         continue;
       }
-      uzatilan++;
-      log(`  son başvuru uzatıldı: ${r.baslik.slice(0, 70)} (${r.son_basvuru} -> ${gun})`);
+      if (gun) {
+        uzatilan++;
+        log(`  son başvuru uzatıldı: ${r.baslik.slice(0, 70)} (${r.son_basvuru} -> ${gun})`);
+      } else {
+        log(`  son başvuru saati güncellendi: ${r.baslik.slice(0, 70)} (${r.bit ?? "-"} -> ${gelen})`);
+      }
     }
   }
   if (uzatilan) log(`${kaynak}: ${uzatilan} ilanın son başvuru tarihi uzatıldı`);
@@ -127,18 +145,27 @@ const gunOnce = (gun: string, fark: number) => {
 export async function kayitlilariOku(db: SupabaseClient, kaynak: Kaynak): Promise<KayitliIlan[]> {
   if (!TAKIP_KAYNAKLARI.has(kaynak)) return [];
   const bugun = bugunTr();
-  const { data, error } = await db
-    .from("kariyer_ilanlar")
-    .select("kaynak_id, sirket, baslik, url, yayin_tarihi, son_basvuru, gorulme, takip:ham->takip, duyuruNotu:ham->duyuruNotu")
-    .eq("kaynak", kaynak)
-    .not("kaynak_id", "is", null)
-    .is("kaldirildi", null)
-    .or(`son_basvuru.is.null,son_basvuru.gte.${gunOnce(bugun, UZATMA_GERI_GUN)}`)
-    .gte("gorulme", new Date(Date.now() - 90 * 86_400_000).toISOString())
-    .order("gorulme", { ascending: false })
-    .limit(1000);
-  if (error) throw new Error(`kayıtlı ilanlar okunamadı: ${error.message}`);
-  return ((data ?? []) as Record<string, unknown>[]).map((r) => ({
+  // In pages: PostgREST cuts a response at 1000 rows (worker/degerlendir.ts tumSatirlar)
+  const sonGunEsigi = gunOnce(bugun, UZATMA_GERI_GUN);
+  const gorulmeEsigi = new Date(Date.now() - 90 * 86_400_000).toISOString();
+  let satirlar: Record<string, unknown>[];
+  try {
+    satirlar = await tumSatirlar<Record<string, unknown>>(() =>
+      db
+        .from("kariyer_ilanlar")
+        .select("kaynak_id, sirket, baslik, url, yayin_tarihi, son_basvuru, gorulme, takip:ham->takip, duyuruNotu:ham->duyuruNotu", { count: "exact" })
+        .eq("kaynak", kaynak)
+        .not("kaynak_id", "is", null)
+        .is("kaldirildi", null)
+        .or(`son_basvuru.is.null,son_basvuru.gte.${sonGunEsigi}`)
+        .gte("gorulme", gorulmeEsigi)
+        .order("gorulme", { ascending: false })
+        .order("id", { ascending: true })
+    );
+  } catch (e) {
+    throw new Error(`kayıtlı ilanlar okunamadı: ${(e as Error).message}`);
+  }
+  return satirlar.map((r) => ({
     kaynakId: String(r.kaynak_id),
     kurum: typeof r.sirket === "string" ? r.sirket : "",
     baslik: typeof r.baslik === "string" ? r.baslik : "",
@@ -162,18 +189,23 @@ export async function kayitlilariOku(db: SupabaseClient, kaynak: Kaynak): Promis
  */
 export async function bagliDuyurulariOku(db: SupabaseClient, kaynak: Kaynak): Promise<Set<string>> {
   if (!TAKIP_KAYNAKLARI.has(kaynak)) return new Set();
-  const { data, error } = await db
-    .from("kariyer_ilanlar")
-    .select("takip:ham->takip")
-    .eq("kaynak", kaynak)
-    .not("ham->takip", "is", null)
-    .gte("gorulme", new Date(Date.now() - 180 * 86_400_000).toISOString())
-    .order("gorulme", { ascending: false })
-    .limit(5000);
-  if (error) throw new Error(`bağlı duyurular okunamadı: ${error.message}`);
-  return new Set(
-    ((data ?? []) as { takip: unknown }[]).flatMap((r) => takipKayitlari({ takip: r.takip }).filter((k) => k.tur).map((k) => k.kimlik))
-  );
+  // In pages, ordered by id: the result is a set (worker/degerlendir.ts tumSatirlar)
+  const gorulmeEsigi = new Date(Date.now() - 180 * 86_400_000).toISOString();
+  let satirlar: { takip: unknown }[];
+  try {
+    satirlar = await tumSatirlar<{ takip: unknown }>(() =>
+      db
+        .from("kariyer_ilanlar")
+        .select("takip:ham->takip", { count: "exact" })
+        .eq("kaynak", kaynak)
+        .not("ham->takip", "is", null)
+        .gte("gorulme", gorulmeEsigi)
+        .order("id", { ascending: true })
+    );
+  } catch (e) {
+    throw new Error(`bağlı duyurular okunamadı: ${(e as Error).message}`);
+  }
+  return new Set(satirlar.flatMap((r) => takipKayitlari({ takip: r.takip }).filter((k) => k.tur).map((k) => k.kimlik)));
 }
 
 /**

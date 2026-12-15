@@ -23,6 +23,12 @@
 // (ilanTipi 2, kaynaklar/kurumsayfasi.ts). Such ads stored before hold only the
 // "İlan metni kurum sitesinde: <link>" line; they are read once more (kurumSayfasiBekliyor)
 // even when their daily tries are spent.
+//
+// Since 15.12.2026 a file lost to the reading route itself (no credit, a rejected key, 429,
+// 5xx; belge.ts OKUMA_SERVISI_NEDENI) is told apart from an unreadable one: it is read
+// again within hours, not the next day, and the try is not counted. On 14-15.12.2026 the
+// plan credit ran out and 17 scans were left to the daily retry; six of them closed the
+// same day without ever being read.
 
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
@@ -35,7 +41,9 @@ import {
   type HamIlan,
   type Kaynak,
 } from "../lib/kariyer";
+import { claudeYoluAcikMi } from "../lib/ai-anthropic";
 import { kaynakTarihi } from "./degerlendir";
+import { OKUMA_SERVISI_NEDENI, sonGorselServisArizasi } from "./kaynaklar/belge";
 import { dahaGecTarih, takipBirlestir, takipKimlikleri, takipNotlari } from "./takip";
 
 /**
@@ -56,6 +64,21 @@ const EN_COK_DENEME = 7;
  * the backlog of texts cut under the old limits clears within a day of hourly runs
  */
 const EN_COK_ILAN = 15;
+/** Hours before a file lost to the reading route is tried again (the file itself was never judged) */
+const SERVIS_ARA_SAAT = 2;
+/**
+ * While the route failed within the last SERVIS_YOKLAMA_SAAT hours, only this many such
+ * files per source and run probe it: an outage of days must not download every file from
+ * the sites again every two hours
+ */
+const SERVIS_YOKLAMA = 2;
+const SERVIS_YOKLAMA_SAAT = 6;
+/**
+ * Uncounted tries per ad. Past it the ad is an ordinary unread one again (daily, counted):
+ * an ad the source no longer lists, or a file the firewall keeps refusing, must not be
+ * picked every two hours until its deadline, nor hold the probe places for good
+ */
+const EN_COK_SERVIS_DENEMESI = 12;
 /**
  * Reading rules the stored texts were made under. 2 = 12.12.2026: 60k model window, 150k
  * stored, per-class caps 60k/40k/40k/12k/8k, table-aware HTML and DOCX text. 3 = 12.12.2026
@@ -121,6 +144,22 @@ function yeniKuralOkurMu(e: { durum?: string; sinif?: string; neden?: string } |
   // İŞKUR Kamu skipped spreadsheet files by extension ("desteklenmeyen uzantı")
   return e.sinif === "form" || e.sinif === "mevzuat" || /uzant/.test(e.neden ?? "");
 }
+
+type EkIzi = { durum?: unknown; neden?: unknown; url?: unknown; ad?: unknown } | null;
+/** Records of the ad's files that were lost to the reading route, not to the file itself */
+function servisArizaliEkler(ham: unknown): NonNullable<EkIzi>[] {
+  const ekler = (ham as { ekler?: unknown } | null | undefined)?.ekler;
+  if (!Array.isArray(ekler)) return [];
+  return (ekler as EkIzi[]).filter(
+    (k): k is NonNullable<EkIzi> => k?.durum === "taranmis" && typeof k.neden === "string" && k.neden.startsWith(OKUMA_SERVISI_NEDENI)
+  );
+}
+/** True when a file of the ad was lost to the reading route, not to the file itself */
+export const servisArizaliMi = (ham: unknown): boolean => servisArizaliEkler(ham).length > 0;
+
+/** Files of each source still waiting for the reading route after its last pass (worker/ana.ts keeps the scan's warning on) */
+const bekleyenServis = new Map<Kaynak, number>();
+export const servisBekleyen = (kaynak: Kaynak): number => bekleyenServis.get(kaynak) ?? 0;
 
 interface TekrarSatiri {
   id: string;
@@ -193,7 +232,7 @@ export function eskiKuralliMi(kaynak: Kaynak, aciklama: string | null | undefine
 const pozisyonSayisi = (ham: unknown) => Number((ham as { pozisyonSayisi?: unknown } | null)?.pozisyonSayisi) || 0;
 
 const denemeler = (ham: TekrarSatiri["ham"]) =>
-  (ham?.yenidenOkuma ?? {}) as { sayi?: number; son?: string; surum?: number; surumSayi?: number; disSayfaSayi?: number };
+  (ham?.yenidenOkuma ?? {}) as { sayi?: number; son?: string; surum?: number; surumSayi?: number; disSayfaSayi?: number; servisSayi?: number };
 
 /**
  * Kariyer Kapısı external-link ad (ilanTipi 2) stored before the collector read the
@@ -217,6 +256,8 @@ const surumuEski = (kaynak: Kaynak, r: TekrarSatiri) => {
 
 /** Last time a source had nothing left to retry: the texts are not downloaded again every hour just to check */
 const sonBakis = new Map<Kaynak, number>();
+/** Last look for files lost to the reading route: at most one query per source every SERVIS_ARA_SAAT */
+const sonServisBakisi = new Map<Kaynak, number>();
 
 /**
  * Open ads of the source due for another try today, by kaynak_id; nearest deadline
@@ -227,7 +268,13 @@ export async function tekrarOkunacaklar(db: SupabaseClient, kaynak: Kaynak, filt
   const hedef = new Map<string, TekrarSatiri>();
   const simdi = Date.now();
   const esik = simdi - ARA_SAAT * SAAT;
-  if (!KAYNAKLAR.has(kaynak) || (sonBakis.get(kaynak) ?? 0) > esik) return hedef;
+  const servisEsigi = simdi - SERVIS_ARA_SAAT * SAAT;
+  if (!KAYNAKLAR.has(kaynak)) return hedef;
+  // Within a day of a pass that left nothing to retry, only files lost to the reading
+  // route are looked for, and only while a route is set up
+  const yalnizServis = (sonBakis.get(kaynak) ?? 0) > esik;
+  if (yalnizServis && (!claudeYoluAcikMi() || (sonServisBakisi.get(kaynak) ?? 0) > servisEsigi)) return hedef;
+  sonServisBakisi.set(kaynak, simdi);
 
   const bugun = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Istanbul" }).format(new Date(simdi));
   let sorgu = db
@@ -238,6 +285,9 @@ export async function tekrarOkunacaklar(db: SupabaseClient, kaynak: Kaynak, filt
   // Rows left from the old private-sector term searches are never listed by the Kamu
   // search again and are not scored; they would only take this source's retry places
   if (kaynak === "iskur") sorgu = sorgu.like("aciklama", `${ISKUR_KAMU_ISARETI}%`);
+  // A pass for the reading route only: the database returns just the flagged ads, not every
+  // open ad's whole text (the transfer sonBakis exists to avoid)
+  if (yalnizServis) sorgu = sorgu.like("ham->>ekler", `%${OKUMA_SERVISI_NEDENI}%`);
   const { data, error } = await sorgu
     .not("kaynak_id", "is", null)
     .is("kaldirildi", null)
@@ -248,19 +298,29 @@ export async function tekrarOkunacaklar(db: SupabaseClient, kaynak: Kaynak, filt
   if (error) throw new Error(`metinsiz ilanlar okunamadı: ${error.message}`);
 
   const sonGunSiniri = gunEkle(bugun, SON_GUN_PENCERESI);
+  // The route, not the file, failed: tried again within hours and whatever the count says.
+  // The stored ad's last try is its last download; before any retry that is when it was stored
+  const servisAdayi = (r: TekrarSatiri) => servisArizaliMi(r.ham) && (denemeler(r.ham).servisSayi ?? 0) < EN_COK_SERVIS_DENEMESI;
+  const servisIcin = (r: TekrarSatiri) => claudeYoluAcikMi() && servisAdayi(r) && new Date(denemeler(r.ham).son ?? r.gorulme).getTime() < servisEsigi;
   const metinIcin = (r: TekrarSatiri) => {
     const d = denemeler(r.ham);
+    if (servisIcin(r)) return true;
     return (
+      !yalnizServis &&
       new Date(d.son ?? r.gorulme).getTime() < esik &&
       (((d.sayi ?? 0) < EN_COK_DENEME && metniEksikMi(kaynak, r.aciklama, r.ham)) || surumuEski(kaynak, r) || kurumSayfasiBekliyor(kaynak, r))
     );
   };
   // Due within two days and not looked at today: the deadline may have been extended
   const sonGunIcin = (r: TekrarSatiri) =>
+    !yalnizServis &&
     SON_GUN_KAYNAKLARI.has(kaynak) &&
     !!r.son_basvuru &&
     r.son_basvuru <= sonGunSiniri &&
     new Date(String(r.ham?.sonGunBakisi ?? 0)).getTime() < esik;
+  // A route that failed a moment ago is probed with a few files, not with all of them
+  const yoklama = simdi - sonGorselServisArizasi() < SERVIS_YOKLAMA_SAAT * SAAT;
+  let servisSirasi = 0;
   const uygun = ((data ?? []) as TekrarSatiri[])
     .filter(
       (r) =>
@@ -272,14 +332,26 @@ export async function tekrarOkunacaklar(db: SupabaseClient, kaynak: Kaynak, filt
     // then texts read under older rules, then the deadline checks
     .map((r, sira) => ({ r, sira, eksik: metniEksikMi(kaynak, r.aciklama, r.ham), metin: metinIcin(r) }))
     .sort((a, b) => Number(b.metin) - Number(a.metin) || Number(b.eksik) - Number(a.eksik) || a.sira - b.sira)
-    .map(({ r, eksik, metin }) => ({ ...r, surumIcin: metin && !eksik, sonGunIcin: !metin }));
-  if (uygun.length <= EN_COK_ILAN) sonBakis.set(kaynak, simdi);
+    .map(({ r, eksik, metin }) => ({ ...r, surumIcin: metin && !eksik, sonGunIcin: !metin }))
+    .filter((r) => !yoklama || !servisIcin(r) || servisSirasi++ < SERVIS_YOKLAMA);
+  if (!yalnizServis && uygun.length <= EN_COK_ILAN) sonBakis.set(kaynak, simdi);
+  // Flagged ads this pass leaves waiting (not due yet, past the probe places or the run's limit)
+  const secilen = new Set(uygun.slice(0, EN_COK_ILAN).map((r) => r.id));
+  bekleyenServis.set(
+    kaynak,
+    ((data ?? []) as TekrarSatiri[]).filter(
+      (r) => servisAdayi(r) && !secilen.has(r.id) && !duyuruEngeli({ kaynak, baslik: r.baslik, ham: r.ham as HamIlan["ham"] }, filtre)
+    ).length
+  );
 
   for (const r of uygun.slice(0, EN_COK_ILAN)) {
     const d = denemeler(r.ham);
     const yenidenOkuma = {
       ...d,
-      sayi: (d.sayi ?? 0) + 1,
+      // A try the reading route swallowed is not one of the file's EN_COK_DENEME tries;
+      // it is counted apart (EN_COK_SERVIS_DENEMESI)
+      sayi: (d.sayi ?? 0) + (servisIcin(r) ? 0 : 1),
+      ...(servisIcin(r) ? { servisSayi: (d.servisSayi ?? 0) + 1 } : {}),
       son: new Date(simdi).toISOString(),
       ...(surumuEski(kaynak, r) ? { surumSayi: (d.surumSayi ?? 0) + 1 } : {}),
       ...(kurumSayfasiBekliyor(kaynak, r) ? { disSayfaSayi: (d.disSayfaSayi ?? 0) + 1 } : {}),
@@ -348,12 +420,38 @@ export async function tekrarOkunanlariYaz(
       // a link that is not official or a follow-up notice is then not tried again, and an
       // old ad leaves the one-off institution-page queue (kurumSayfasiBekliyor)
       const disSayfa = yalnizNot ? (i.ham as { disSayfa?: unknown } | undefined)?.disSayfa : undefined;
-      const hamYaz = surumYaz || disSayfa !== undefined;
+      // The route answered this time and the file still gave no text: the file is the
+      // problem now, so its record replaces the one that blamed the route (and the daily,
+      // counted retries take over)
+      // Only when each flagged file was really fetched and read again: a detail page that
+      // timed out (no records at all) or a download that failed says nothing about the file
+      const yeniEkler = (i.ham as { ekler?: unknown } | undefined)?.ekler;
+      const ekKimligi = (e: NonNullable<EkIzi>) => String(e.url ?? e.ad ?? "");
+      const servisBitti =
+        servisArizaliMi(r.ham) &&
+        Array.isArray(yeniEkler) &&
+        !servisArizaliMi(i.ham) &&
+        servisArizaliEkler(r.ham).every((e) => (yeniEkler as EkIzi[]).some((y) => !!y && ekKimligi(y) === ekKimligi(e) && y.durum !== "indirilemedi"));
+      // The mirror case: this try of an unflagged ad was swallowed by the route. The record
+      // says so from now on (read again within hours) and the try counted above is given back
+      const servisBasladi = !servisArizaliMi(r.ham) && Array.isArray(yeniEkler) && servisArizaliMi(i.ham);
+      const geriVerilen = servisBasladi ? { ...denemeler(r.ham), sayi: Math.max(0, (denemeler(r.ham).sayi ?? 1) - 1) } : null;
+      const hamYaz = surumYaz || disSayfa !== undefined || servisBitti || servisBasladi;
       if (hamYaz || sonBasvuru) {
         const { error: h } = await db
           .from("kariyer_ilanlar")
           .update({
-            ...(hamYaz ? { ham: { ...(r.ham ?? {}), ...(surumYaz ? { yenidenOkuma } : {}), ...(disSayfa !== undefined ? { disSayfa } : {}) } } : {}),
+            ...(hamYaz
+              ? {
+                  ham: {
+                    ...(r.ham ?? {}),
+                    ...(surumYaz ? { yenidenOkuma } : {}),
+                    ...(geriVerilen ? { yenidenOkuma: { ...geriVerilen, ...(surumYaz ? { surum: OKUMA_SURUMU } : {}) } } : {}),
+                    ...(disSayfa !== undefined ? { disSayfa } : {}),
+                    ...(servisBitti || servisBasladi ? { ekler: yeniEkler } : {}),
+                  },
+                }
+              : {}),
             ...(sonBasvuru ? { son_basvuru: sonBasvuru } : {}),
           })
           .eq("id", r.id);
@@ -377,6 +475,10 @@ export async function tekrarOkunanlariYaz(
         // No text at all = the detail page never opened, so the title may be made from the
         // address (Yerel Yönetimler) and the institution and city missing
         ...(eski ? {} : { baslik: i.baslik, ...(i.sirket ? { sirket: i.sirket } : {}), ...(i.sehir ? { sehir: i.sehir } : {}) }),
+        // Kurum Dışı: the position is known only once the form is read ("… A.Ş. — Kütüphaneci")
+        ...(eski && i.kaynak === "iskurkurumdisi" && i.baslik !== r.baslik
+          ? { baslik: i.baslik, ...(i.sirket ? { sirket: i.sirket } : {}) }
+          : {}),
       })
       .eq("id", r.id);
     if (error) {

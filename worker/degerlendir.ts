@@ -23,8 +23,8 @@
 // result is written to every copy, so no copy is judged on the part its own site carried.
 
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { chatJsonOlculu } from "../lib/ai";
-import { anthropicAcikMi, anthropicSemaliJson, AnthropicYoluHatasi } from "../lib/ai-anthropic";
+import { chatJsonOlculu, type AiOlcum } from "../lib/ai";
+import { AnthropicYoluHatasi, claudeSemaliJson, claudeYoluAcikMi } from "../lib/ai-anthropic";
 import {
   CIKARIM_MODELI,
   CIKARIM_SEMASI,
@@ -54,6 +54,7 @@ import {
   profilBosMu,
   riskDogrula,
   riskliPuan,
+  sadelestir,
   sertFiltre,
   yasHesapla,
   type FiltreProfili,
@@ -105,6 +106,30 @@ const YENI_ILAN_PAYI = (() => {
   return process.env.YENI_ILAN_PAYI && Number.isFinite(p) && p >= 0 && p <= 0.9 ? p : 0.25;
 })();
 
+const SAYFA_BOYU = 1000;
+/**
+ * Every row of a query, read in pages: PostgREST cuts a response at 1000 rows whatever
+ * .limit() says, and reports nothing. `kur` builds the query anew for each page; it must
+ * select with { count: "exact" } and order by a unique key, or pages can skip or repeat
+ * rows. A short read throws: a partial list is the fault this exists to prevent.
+ */
+export async function tumSatirlar<T>(
+  kur: () => { range(bas: number, son: number): PromiseLike<{ data: unknown; count: number | null; error: { message: string } | null }> },
+  enCokSatir = 50_000
+): Promise<T[]> {
+  const hepsi: T[] = [];
+  for (;;) {
+    const { data, count, error } = await kur().range(hepsi.length, hepsi.length + SAYFA_BOYU - 1);
+    if (error) throw new Error(error.message);
+    if (count === null) throw new Error('tumSatirlar: the query must select with { count: "exact" }');
+    const sayfa = (Array.isArray(data) ? data : []) as T[];
+    hepsi.push(...sayfa);
+    if (hepsi.length >= count) return hepsi;
+    if (!sayfa.length) throw new Error(`liste yarım kaldı: ${hepsi.length}/${count} satır`);
+    if (hepsi.length >= enCokSatir) throw new Error(`${enCokSatir} satır tavanı aşıldı`);
+  }
+}
+
 /**
  * Bugün (UTC) harcanan model ücreti: bugün yazılan satırların maliyetUsd + oncekiMaliyetUsd
  * değeri. Önceki günlerin ücreti satırda gecmisMaliyetUsd'ye taşınır (gecmiseYaz) ve
@@ -113,19 +138,22 @@ const YENI_ILAN_PAYI = (() => {
  */
 async function bugunkuHarcama(db: SupabaseClient): Promise<number> {
   const gun = new Date().toISOString().slice(0, 10);
-  const { data, error } = await db
-    .from("kariyer_eslesmeler")
-    .select("maliyetUsd:olcum->maliyetUsd, onceki:olcum->oncekiMaliyetUsd")
-    .gte("degerlendirildi", `${gun}T00:00:00Z`)
-    .limit(2000);
-  // Okunamıyorsa "sıfır harcandı" değil "bilinmiyor": tavan dolu say, toplama sürsün
-  if (error) return Number.POSITIVE_INFINITY;
+  let satirlar: { maliyetUsd?: unknown; onceki?: unknown }[];
+  try {
+    satirlar = await tumSatirlar<{ maliyetUsd?: unknown; onceki?: unknown }>(() =>
+      db
+        .from("kariyer_eslesmeler")
+        .select("maliyetUsd:olcum->maliyetUsd, onceki:olcum->oncekiMaliyetUsd", { count: "exact" })
+        .gte("degerlendirildi", `${gun}T00:00:00Z`)
+        .order("ilan_id", { ascending: true })
+    );
+  } catch {
+    // Okunamıyorsa "sıfır harcandı" değil "bilinmiyor": tavan dolu say, toplama sürsün
+    return Number.POSITIVE_INFINITY;
+  }
   // oncekiMaliyetUsd: calls of an earlier pass spent today (a second pass, a re-score of a
   // row first scored today); what earlier days spent sits in gecmisMaliyetUsd
-  return (data ?? []).reduce(
-    (t, r) => t + (Number((r as { maliyetUsd?: unknown }).maliyetUsd) || 0) + (Number((r as { onceki?: unknown }).onceki) || 0),
-    0
-  );
+  return satirlar.reduce((t, r) => t + (Number(r.maliyetUsd) || 0) + (Number(r.onceki) || 0), 0);
 }
 
 /**
@@ -426,9 +454,52 @@ const cikarimUzunHatalar = new Map<string, { n: number; zaman: number }>();
  * Statuses the same request gets again (bad request, too large, unprocessable): the text,
  * not the route. A lasting error (kalici: no credit, a rejected key) is the route and wins
  */
-const KALICI_DURUM = /^Anthropic (400|413|422)\b/;
+const KALICI_DURUM = /^(?:Anthropic|OpenRouter) (400|413|422)\b/;
 /** The ANTHROPIC_API_KEY-missing line is written once per process */
 let anahtarYokYazildi = false;
+
+/**
+ * The extraction gate (15.12.2026). An ad with no stored extraction is first scored on its
+ * text alone (the scorer of before 12.12.2026); the extraction model reads it only when that score leaves
+ * something to settle. Measured on 377 extractions ($85.82, 13-14.12.2026): 67% of the
+ * money went to ads that ended at 0-10 (academic staff, tradesmen, lisans-only intakes),
+ * 92% to ads at 0-24, and 6 ads reached 50+.
+ *
+ * It runs when the text-only score is at least CIKARIM_PUAN_ESIGI (a high score is
+ * confirmed or corrected post by post), when the announcement already held a verdict
+ * above "listele" (a changed text must not drop it on the scorer's word alone), or when
+ * the text is long and names a post level she can hold: a multi-post intake is where the
+ * scorer alone may miss the one open post. A text-only low score on a short ad stands.
+ * Nothing is hidden: the ad keeps that score. The rule that fired and the text-only score
+ * are kept in olcum.cikarim (kapi, onPuan) so the gate can be measured.
+ */
+const CIKARIM_PUAN_ESIGI = (() => {
+  const n = Number(process.env.CIKARIM_PUAN_ESIGI);
+  return Number.isFinite(n) && n >= 0 && n <= 100 && process.env.CIKARIM_PUAN_ESIGI?.trim() ? n : 15;
+})();
+const CIKARIM_UZUN_METIN = 15_000;
+/**
+ * Post levels up to önlisans, on sadelestir-folded text. Spellings as the ads write them:
+ * "ön lisans", "Önlis.", "M.Y.O.", "orta öğretim/öğrenim", "meslek lisesi", "iki yıllık",
+ * "KPSSP93" (no word break before the P), "KPSS P 94"
+ */
+const ALT_OGRENIM =
+  /\bon ?lisans|\bon ?lis\b|\bmeslek yuksek ?okul|\bmyo\b|\bm y o\b|\borta ?ogre[nt]im|\blise|\bilk ?ogre[nt]im|\bilkokul|\bortaokul|\b(?:iki|2) yillik|(?:\b|kpss)p ?9[34]\b/;
+type CikarimKurali = "puan" | "onceki" | "uzun" | "yok";
+function cikarimKurali(onPuan: number, metin: string, oncedenGuclu: boolean): CikarimKurali {
+  if (onPuan >= CIKARIM_PUAN_ESIGI) return "puan";
+  if (oncedenGuclu) return "onceki";
+  // NFC first: a decomposed "ö" would fold to "o " and split the word
+  return metin.length >= CIKARIM_UZUN_METIN && ALT_OGRENIM.test(sadelestir(metin.normalize("NFC"))) ? "uzun" : "yok";
+}
+
+type MetinCevabi = { veri: ModelCevabi; olcum: AiOlcum; ham: string };
+/**
+ * Text-only answers that were paid for but whose row could not be written yet (the
+ * extraction they called for was not available): reused by text + prompt for a day, so
+ * the next run neither pays the call again nor loses its cost
+ */
+const metinCevapBellegi = new Map<string, { cevap: MetinCevabi; zaman: number }>();
 
 /** The extraction's cost is now on a written row: a later reuse of it is free */
 function cikarimOdendi(ozet: string) {
@@ -451,27 +522,36 @@ interface CikarimSonucu {
    * the text: a re-score scored without it keeps its flag and is done again later
    */
   gecici?: boolean;
+  /** No extraction because the gate found none was needed (cikarimKurali) or the ad has no text */
+  atlandi?: boolean;
 }
 
 const tabloYokMu = (e: { code?: string; message: string }) =>
   e.code === "PGRST205" || e.code === "42P01" || /does not exist|schema cache/i.test(e.message);
 
 /**
- * The announcement's extraction (lib/kariyer-cikarim.ts): the stored one for this exact
- * text, else one Opus call (stored when the table exists). A failure returns veri null:
- * the ad is then scored on its text alone, as before.
+ * A re-score that needs a fresh extraction cannot get one now: the route is paused or the
+ * run's share is used up. Asked before the text-only score is paid for (see puanlaVeKaydet)
  */
-async function cikarimAl(
+function cikarimBekletir(): boolean {
+  if (!claudeYoluAcikMi()) return false;
+  if (Date.now() < cikarimAraSonu) {
+    ertelenenYeniden++;
+    return true;
+  }
+  return cikarimYenidenSayaci >= CIKARIM_YENIDEN_SINIRI;
+}
+
+/**
+ * The announcement's extraction (lib/kariyer-cikarim.ts) that this process or the table
+ * already holds for this exact text; no model call. A remembered failure counts (veri null)
+ */
+async function kayitliCikarim(
   db: SupabaseClient,
   metin: string,
   ilanIdler: string[],
-  log: (m: string) => void,
-  /**
-   * A re-score: counts against CIKARIM_YENIDEN_SINIRI. null comes back when the run's share
-   * is used up or the extraction route is down; the caller then leaves the flag for next run
-   */
-  yeniden: boolean
-): Promise<CikarimSonucu | null> {
+  log: (m: string) => void
+): Promise<CikarimSonucu | undefined> {
   const ozet = cikarimOzeti(metin);
   const bellek = cikarimBellegi.get(ozet);
   if (bellek && (bellek.veri || Date.now() - bellek.zaman < CIKARIM_YENIDEN_MS)) {
@@ -492,8 +572,27 @@ async function cikarimAl(
       return { veri: data.cikarim, maliyetUsd: 0, model: String(data.model ?? ""), sn: 0, onbellek: true, ozet };
     }
   }
-  if (!anthropicAcikMi()) {
-    if (!anahtarYokYazildi) log("ANTHROPIC_API_KEY yok: çıkarım kapalı, ilanlar yalnız metniyle puanlanıyor");
+  return undefined;
+}
+
+/**
+ * One extraction call for a text that has no stored extraction (stored when the table exists).
+ * A failure returns veri null: the ad then keeps the score it got on its text alone.
+ */
+async function yeniCikarim(
+  db: SupabaseClient,
+  metin: string,
+  ilanIdler: string[],
+  log: (m: string) => void,
+  /**
+   * A re-score: counts against CIKARIM_YENIDEN_SINIRI. null comes back when the run's share
+   * is used up or the extraction route is down; the caller then leaves the flag for next run
+   */
+  yeniden: boolean
+): Promise<CikarimSonucu | null> {
+  const ozet = cikarimOzeti(metin);
+  if (!claudeYoluAcikMi()) {
+    if (!anahtarYokYazildi) log("ANTHROPIC_API_KEY ve OpenRouter yedeği yok: çıkarım kapalı, ilanlar yalnız metniyle puanlanıyor");
     anahtarYokYazildi = true;
     return { veri: null, maliyetUsd: 0, model: "", sn: 0, onbellek: false, ozet };
   }
@@ -510,7 +609,7 @@ async function cikarimAl(
   }
   const t0 = Date.now();
   try {
-    const r = await anthropicSemaliJson<IlanCikarimi>({
+    const r = await claudeSemaliJson<IlanCikarimi>({
       model: CIKARIM_MODELI,
       sistem: CIKARIM_SISTEMI,
       kullanici: metin,
@@ -758,10 +857,25 @@ function damgaKarari(u: GrupUyesi, karar: string, duyuru: { gucluGitti: boolean;
   const bekleyenDamga = typeof o.yukseldiDamga === "string" ? o.yukseldiDamga : null;
   const damga = onceki?.bildirildi ?? bekleyenDamga;
   const gecmis = Number(o.gecmisMaliyetUsd) || 0;
+  // When the row first got a visible verdict: the site's "Yeni" and "… bulundu" read it
+  // (app/kariyer/page.tsx bulunma). Set for a new row and for a hidden ("ele") row that
+  // turns visible, kept across re-scores, also across an "ele" verdict in between. An ad
+  // may be scored long after it was stored (daily cap, route down), so its storage time
+  // alone would never show it as new. Rows visible before 15.12.2026 have none and fall
+  // back to the storage time: a re-scored old ad is still not new. `gorulduydu` remembers
+  // such a row through an "ele" verdict, so that it is not stamped as new when it returns.
+  // A mail stamp proves the same for a row that fell to "ele" before the field existed
+  // (only "bildir"/"ozet" rows are ever mailed).
+  const eskiIlk = typeof o.ilk === "string" ? o.ilk : null;
+  const gorulduydu =
+    o.gorulduydu === true || (!!onceki && !eskiIlk && (onceki.karar !== "ele" || !!damga || o.gucluGitti === true));
+  const ilk = eskiIlk ?? (karar === "ele" || gorulduydu ? null : new Date().toISOString());
   const kalici = {
     ...(gucluGittiMi(u) ? { gucluGitti: true } : {}),
     ...(gecmis ? { gecmisMaliyetUsd: gecmis } : {}),
     ...(Array.isArray(o.farkliKopyalar) ? { farkliKopyalar: o.farkliKopyalar } : {}),
+    ...(ilk ? { ilk } : {}),
+    ...(gorulduydu ? { gorulduydu: true } : {}),
   };
   if (damga && !duyuru.gucluGitti && !duyuru.reddedildi && karar === "bildir") {
     return { bildirildi: null, olcum: { ...kalici, yukseldi: true, yukseldiDamga: damga } };
@@ -910,14 +1024,116 @@ async function puanlaVeKaydet(
   // and the stored extraction, whichever of them starts the scoring
   const sirali = [...uyeler].sort((a, b) => a.id.localeCompare(b.id));
   const ilanMesaji = kopyalar.length ? grupMetni(sirali.map((u) => u.ham)) : ilanMetni(ham);
-  const cikarimHam = await cikarimAl(db, ilanMesaji, sirali.map((u) => u.id), log, !!onceki && !secenek.odendi);
-  if (!cikarimHam) {
-    // This run's share of re-score extractions is used up, or the extraction route is
-    // down: the flag stays, next run goes on
-    ozet.cikarimBekleyen++;
-    return;
+  const grupIdleri = sirali.map((u) => u.id);
+  const yeniden = !!onceki && !secenek.odendi;
+  const puanla = async (mesaj: string) => {
+    const cevap = await chatJsonOlculu<ModelCevabi>({
+      mesajlar: [
+        { role: "system", content: sistem },
+        { role: "user", content: mesaj },
+      ],
+      // The ad goes whole (up to the 1,000,000-character safety ceiling, ~690k tokens), so
+      // room for v2's long JSON after thinking, and time to read it: lib/ai.ts defaults
+      // (8000 / 240 s) serve other features and stay; the largest output measured was 1,607
+      // tokens, the largest input 41,948 tokens before the cut was lifted (12.12.2026)
+      maxTokens: 8000,
+      timeoutMs: 900_000,
+      rol: "degerlendirme",
+    });
+    // Puan yoksa/sayı değilse bu bir cevap değil, hata: "ele" diye kalıcılaşmasın,
+    // yarım kalan olarak yeniden denensin (denetim: {} cevabı puan 0 olmuştu)
+    if (typeof cevap.veri.puan !== "number" || !Number.isFinite(cevap.veri.puan)) {
+      throw new Error(`model puan vermedi (${JSON.stringify(cevap.veri).slice(0, 80)})`);
+    }
+    ozet.maliyetUsd += cevap.olcum.maliyetUsd ?? 0;
+    baglam.kalanUsd -= cevap.olcum.maliyetUsd ?? 0;
+    return cevap;
+  };
+  // The collectors' fixed first lines (İŞKUR Kamu / Kurum Dışı) are not ad text: with a
+  // failed-download note behind them they passed 300 characters on a title-only ad.
+  // Copies: the longest text counts (a stub copy beside a full one is not "no text")
+  const metinUzunlugu = (a?: string) => (a ?? "").replace(ISKUR_KURUM_DISI_NOTU, "").replace(ISKUR_KAMU_ISARETI, "").trim().length;
+  const enUzun = Math.max(...uyeler.map((u) => metinUzunlugu(u.ham.aciklama)));
+  const atla = (): CikarimSonucu => ({ veri: null, maliyetUsd: 0, model: "", sn: 0, onbellek: false, ozet: cikarimOzeti(ilanMesaji), atlandi: true });
+
+  // The extraction gate (see cikarimKurali): a stored extraction is free and always
+  // used; otherwise the ad is scored on its text first and the extraction model reads it only if needed
+  let metinCevabi: MetinCevabi | null = null;
+  let cikarim: CikarimSonucu;
+  let cikarimKapisi: { onPuan: number; kural: CikarimKurali } | null = null;
+  const metinAnahtari = cikarimOzeti(`${sistem}\n${ilanMesaji}`);
+  const kayitli = await kayitliCikarim(db, ilanMesaji, grupIdleri, log);
+  if (kayitli) cikarim = kayitli;
+  // Nothing to extract from a title-only ad
+  else if (enUzun < KISA_ACIKLAMA) cikarim = atla();
+  else {
+    if (yeniden && cikarimBekletir()) {
+      // This run's share of re-score extractions is used up, or the extraction route is
+      // down: the flag stays, next run goes on (before the text-only call is paid for)
+      ozet.cikarimBekleyen++;
+      return;
+    }
+    const bekleyen = metinCevapBellegi.get(metinAnahtari);
+    if (bekleyen && Date.now() - bekleyen.zaman < CIKARIM_YENIDEN_MS) {
+      // Paid in an earlier run whose row was never written: counted now, not called again
+      metinCevabi = bekleyen.cevap;
+      ozet.maliyetUsd += metinCevabi.olcum.maliyetUsd ?? 0;
+      baglam.kalanUsd -= metinCevabi.olcum.maliyetUsd ?? 0;
+    } else {
+      try {
+        metinCevabi = await puanla(ilanMesaji);
+      } catch (e) {
+        ozet.hatalar.push(`model: ${ham.baslik} — ${(e as Error).message}`);
+        return;
+      }
+    }
+    const metinCagrisi = metinCevabi;
+    const onPuan = Math.max(0, Math.min(100, Math.round(metinCagrisi.veri.puan as number)));
+    if (kopyalar.length && metinCagrisi.veri.farkliDuyuru === true) {
+      // The copies are another call: this answer is thrown away below and the ad is scored
+      // alone, so the extraction model must not read the joined text first
+      cikarim = atla();
+    } else {
+      // The text-only answer already read the deadline ilan.gov.tr leaves out: copies found
+      // by that day are scored together now, before the extraction is paid for this copy's text alone
+      if (!ham.sonBasvuru && !secenek.bulunan && !secenek.grupsuz) {
+        const gun = makulTarih(metinCagrisi.veri.sonBasvuru);
+        const tarihli = gun ? { ...ham, sonBasvuru: gun } : null;
+        const bulunan = tarihli ? await kopyalariBul(db, ilanId, tarihli, filtre).catch(() => []) : [];
+        if (tarihli && bulunan.length) {
+          await db.from("kariyer_ilanlar").update({ son_basvuru: gun }).eq("id", ilanId);
+          log(`  son başvuru ${gun} okundu, ilan başka sitelerdeki kopyalarıyla puanlanıyor: ${ham.baslik.slice(0, 70)}`);
+          metinCevapBellegi.delete(metinAnahtari);
+          await puanlaVeKaydet(db, ilanId, tarihli, sistem, kapiSistem, filtre, ozet, log, baglam, oncekiMaliyetUsd + (metinCagrisi.olcum.maliyetUsd ?? 0), onceki, {
+            islenen,
+            bulunan,
+            odendi: true,
+            odenecekCikarimlar: secenek.odenecekCikarimlar,
+          });
+          return;
+        }
+      }
+      const oncedenGuclu = uyeler.some((u) => u.onceki?.karar === "bildir" || u.onceki?.karar === "ozet" || gucluGittiMi(u));
+      const kural = cikarimKurali(onPuan, ilanMesaji, oncedenGuclu);
+      cikarimKapisi = { onPuan, kural };
+      if (kural === "yok") {
+        log(`  metinle ${onPuan} puan, çıkarım gerekmedi: ${ham.baslik.slice(0, 70)}`);
+        cikarim = atla();
+      } else {
+        log(`  metinle ${onPuan} puan, çıkarım yapılıyor (${kural}): ${ham.baslik.slice(0, 70)}`);
+        const yeni = await yeniCikarim(db, ilanMesaji, grupIdleri, log, yeniden);
+        if (!yeni) {
+          // The row is not written (the flag stays); the paid answer waits for the next run
+          metinCevapBellegi.set(metinAnahtari, { cevap: metinCagrisi, zaman: Date.now() });
+          ozet.cikarimBekleyen++;
+          return;
+        }
+        cikarim = yeni;
+      }
+    }
   }
-  const cikarim = cikarimHam;
+  // A text-only answer that will not stand (an extraction is read beside the text next)
+  const onMaliyet = metinCevabi && cikarim.veri ? metinCevabi.olcum.maliyetUsd ?? 0 : 0;
   ozet.maliyetUsd += cikarim.maliyetUsd;
   baglam.kalanUsd -= cikarim.maliyetUsd;
   // It reads the deadline ilan.gov.tr leaves out: with that day the ad may be a copy of
@@ -930,7 +1146,7 @@ async function puanlaVeKaydet(
       await db.from("kariyer_ilanlar").update({ son_basvuru: gun }).eq("id", ilanId);
       log(`  son başvuru ${gun} okundu, ilan başka sitelerdeki kopyalarıyla puanlanıyor: ${ham.baslik.slice(0, 70)}`);
       // The cost travels with the next call from here
-      await puanlaVeKaydet(db, ilanId, tarihli, sistem, kapiSistem, filtre, ozet, log, baglam, oncekiMaliyetUsd + cikarim.maliyetUsd, onceki, {
+      await puanlaVeKaydet(db, ilanId, tarihli, sistem, kapiSistem, filtre, ozet, log, baglam, oncekiMaliyetUsd + cikarim.maliyetUsd + onMaliyet, onceki, {
         islenen,
         bulunan,
         odendi: true,
@@ -946,31 +1162,17 @@ async function puanlaVeKaydet(
     maliyetUsd: cikarim.maliyetUsd,
     sn: cikarim.sn,
     onbellek: cikarim.onbellek,
-    ...(cikarim.veri ? { kadro: cikarim.veri.kadrolar.length } : { hata: true }),
+    ...(cikarim.veri ? { kadro: cikarim.veri.kadrolar.length } : cikarim.atlandi ? { atlandi: true } : { hata: true }),
+    ...(cikarimKapisi ? { onPuan: cikarimKapisi.onPuan, kapi: cikarimKapisi.kural } : {}),
   };
 
   try {
-    const { veri, olcum: modelOlcumu } = await chatJsonOlculu<ModelCevabi>({
-      mesajlar: [
-        { role: "system", content: sistem },
-        { role: "user", content: puanlamaMesaji(ilanMesaji, cikarim.veri, log) },
-      ],
-      // The ad goes whole (up to the 1,000,000-character safety ceiling, ~690k tokens), so
-      // room for v2's long JSON after thinking, and time to read it: lib/ai.ts defaults
-      // (8000 / 240 s) serve other features and stay; the largest output measured was 1,607
-      // tokens, the largest input 41,948 tokens before the cut was lifted (12.12.2026)
-      maxTokens: 8000,
-      timeoutMs: 900_000,
-      rol: "degerlendirme",
-    });
-    // Puan yoksa/sayı değilse bu bir cevap değil, hata: "ele" diye kalıcılaşmasın,
-    // yarım kalan olarak yeniden denensin (denetim: {} cevabı puan 0 olmuştu)
-    if (typeof veri.puan !== "number" || !Number.isFinite(veri.puan)) {
-      throw new Error(`model puan vermedi (${JSON.stringify(veri).slice(0, 80)})`);
-    }
-    ozet.maliyetUsd += modelOlcumu.maliyetUsd ?? 0;
-    baglam.kalanUsd -= modelOlcumu.maliyetUsd ?? 0;
-    const olcum = { ...modelOlcumu, maliyetUsd: (modelOlcumu.maliyetUsd ?? 0) + cikarim.maliyetUsd, cikarim: cikarimOlcumu };
+    // The text-only answer stands when no extraction came to be read beside it (the gate
+    // found none was needed, or the call failed): the same message would be sent again
+    const { veri, olcum: modelOlcumu } =
+      metinCevabi && !cikarim.veri ? metinCevabi : await puanla(puanlamaMesaji(ilanMesaji, cikarim.veri, log));
+    if (typeof veri.puan !== "number") throw new Error("model puan vermedi");
+    const olcum = { ...modelOlcumu, maliyetUsd: (modelOlcumu.maliyetUsd ?? 0) + onMaliyet + cikarim.maliyetUsd, cikarim: cikarimOlcumu };
     const buCagri = olcum.maliyetUsd;
 
     // The model found the "copies" to be another call of the institution (different posts,
@@ -1014,11 +1216,7 @@ async function puanlaVeKaydet(
     // No (or almost no) ad text: cap below the notify threshold. A title-only "6 memur
     // alacak" scored 74 while its full text asked for a bachelor's (12.11.2026); the cap
     // was 80, which could have paged the user for such an ad. Also in the prompt.
-    // Copies: the longest text counts (a stub copy beside a full one is not "no text")
-    // The collectors' fixed first lines (İŞKUR Kamu / Kurum Dışı) are not ad text: with a
-    // failed-download note behind them they passed 300 characters on a title-only ad
-    const metinUzunlugu = (a?: string) => (a ?? "").replace(ISKUR_KURUM_DISI_NOTU, "").replace(ISKUR_KAMU_ISARETI, "").trim().length;
-    const enUzun = Math.max(...uyeler.map((u) => metinUzunlugu(u.ham.aciklama)));
+    // (enUzun: the longest copy's text, measured above)
     if (enUzun < KISA_ACIKLAMA && puan > ACIKLAMASIZ_TAVAN) puan = ACIKLAMASIZ_TAVAN;
     // Kırmızı bayrak puanı içine gizlenmez, tavan koyar: kritik ≤ 40, orta ≤ 74
     const risk = ILAN_GUVENILIRLIGI ? riskDogrula(veri.risk) : null;
@@ -1061,7 +1259,9 @@ async function puanlaVeKaydet(
             ...(grup ? { grup } : {}),
             // A flagged re-score scored without the extraction because the route was down
             // (a second pass, or a new copy that must not wait): scored now, done again later
-            ...(cikarim.gecici && u.onceki?.olcum?.yeniden === true ? { yeniden: true } : {}),
+            // Since 15.12.2026 also the paying row of a NEW ad: the gate asked for an extraction
+            // and the route was down, so its text-only score is not the last word
+            ...(cikarim.gecici && (u.onceki?.olcum?.yeniden === true || u.id === ilanId) ? { yeniden: true } : {}),
           },
           // bildirildi only changes for a lift or for a lift taken back (damgaKarari)
           ...("bildirildi" in damga ? { bildirildi: damga.bildirildi } : {}),
@@ -1070,13 +1270,20 @@ async function puanlaVeKaydet(
       );
       if (error) ozet.hatalar.push(`eşleşme: ${u.ham.baslik} — ${error.message}`);
       // The payer's row now carries the extraction's cost (and the earlier passes')
-      else if (u.id === ilanId) [cikarim.ozet, ...(secenek.odenecekCikarimlar ?? [])].forEach(cikarimOdendi);
+      else if (u.id === ilanId) {
+        [cikarim.ozet, ...(secenek.odenecekCikarimlar ?? [])].forEach(cikarimOdendi);
+        metinCevapBellegi.delete(metinAnahtari);
+      }
     }
     log(`  ${String(puan).padStart(3)}  ${karar.padEnd(7)}  ${ham.baslik} (${ham.sehir ?? "-"})${sonBasvuru ? ` son başvuru ${sonBasvuru}` : ""}${risk ? ` ⚠ ${risk}: ${uyarilar.join(", ")}` : ""}`);
   } catch (e) {
     // Model düşerse ilan kayıtlı kalıyor ama eşleşmesi yok; bir sonraki koşu
     // yarimKalanlariTamamla ile yeniden dener.
     ozet.hatalar.push(`model: ${ham.baslik} — ${(e as Error).message}`);
+    // The text-only call that the extraction replaced was paid and has no row yet: its cost waits
+    // with the extraction's, which the next run reads from memory
+    const bellek = onMaliyet ? cikarimBellegi.get(cikarim.ozet) : undefined;
+    if (bellek) bellek.odenmemisUsd += onMaliyet;
   }
 }
 

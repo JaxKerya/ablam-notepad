@@ -83,6 +83,16 @@ export const ISKUR_KURUM_DISI_BOLUMU: IskurBolumu = {
 
 /** Province pages requested per run: every province (19 had announcements on 12.11.2026) */
 const EN_COK_IL = 81;
+/**
+ * Pause before one more try when the site drops the connection (ERR_CONNECTION_RESET).
+ * On 15.12.2026 it reset nine province pages in a row; the page was left on the browser's
+ * error page, so every file request made from it failed too ("Failed to fetch") and the
+ * ads closing that day were not read. One pause and one retry, never a loop.
+ */
+const AG_MOLASI_MS = 45_000;
+/** Such pauses per run for file downloads */
+const EN_COK_AG_MOLASI = 2;
+const bekle = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * Institution names end in one of these words; the title carries institution
@@ -92,6 +102,109 @@ const EN_COK_IL = 81;
  */
 const KURUM_SONU =
   /^.*(?:Bakanlığı|Başkanlığı|Komutanlığı|Müdürlüğü|Rektörlüğü|Üniversitesi|Belediyesi|Valiliği|Kaymakamlığı|Kurumu|Kurulu|Ajansı|Vakfı|A\.Ş\.)(?=\s|$)/;
+
+/** File-name words that say nothing about the position (compared after sadelestir) */
+const DOSYA_DOLGUSU = new Set(
+  ("ilan ilani ilanlari form formu formlari kurum kurumdisi disi kamu alim alimi hk ek ustyazi yazi doc pdf scan tarama metni metin " +
+    "talep talebi iskur kep iletisi istihdam ocak subat mart nisan mayis haziran temmuz agustos eylul ekim kasim aralik " +
+    "duyuru duyurusu belge belgesi dosya dosyasi document tarihli sayili yeni son imzali resmi kurumu turkiye taranmis adsiz " +
+    "image img whatsapp camscanner microsoft word untitled").split(" ")
+);
+const kelimeler = (s: string) => sadelestir(s).split(" ").filter(Boolean);
+/** "Açık İş Sayısı" in any casing a scan transcript may give it */
+const ACIK_IS = /\s*a[çÇ][ıIiİ]k\s+[İiIı][şŞ]\s+say[ıIiİ]s[ıIiİ].*$/i;
+
+/** Positions named on the form's "Meslek Adı:" lines, in order, without ISCO codes */
+function formMeslekleri(metin: string): string[] {
+  const meslekler: string[] = [];
+  // The value is on the label's own line, in the same table cell or the next one ("Meslek Adı: | Mimar |");
+  // an empty field must not take the line below it
+  for (const m of metin.matchAll(/Meslek\s+Ad[ıiIİ]\s*:[ \t]*(?:\|[ \t]*)?([^\n|]{2,120})/gi)) {
+    const ad = m[1]
+      .replace(ACIK_IS, "")
+      .replace(/\[[^\]]*\]?/g, " ")
+      // The transcriber's own remark on a handwritten field
+      .replace(/\([^)]*(?:yazılmış|okun|belirsiz)[^)]*\)?/gi, " ")
+      .replace(/\(?\b\d{4}[.,]\s?\d{2}\b\)?\s*-?/g, " ")
+      .replace(/[*_`"]+/g, "")
+      // "1 adet Büro işçisi /Daimi": the count and the contract kind are not the position
+      .replace(/^\s*\d+\s*(?:adet|ki[şs]i)?\s+/i, "")
+      .replace(/\s*\/\s*(?:daimi|ge[çc]ici|s[üu]rekli)\s*$/i, "")
+      .replace(/\s+/g, " ")
+      .replace(/[\s,;:.\-–(]+$/, "")
+      .trim();
+    // A line the scan garbled (stray digits) or an empty form field is not a position
+    if (ad.length < 3 || ad.length > 70 || /\d/.test(ad) || !/\p{L}{3}/u.test(ad)) continue;
+    if (!meslekler.some((x) => sadelestir(x) === sadelestir(ad))) meslekler.push(ad);
+  }
+  return meslekler;
+}
+
+/** The position a file name states ("kuetuephaneci.pdf", "buero-personeli.pdf"); null when it only repeats the institution or says nothing */
+function dosyadanPozisyon(baslik: string, dosya: string): string | null {
+  let ad = dosya.split("/").pop() ?? "";
+  try {
+    ad = decodeURIComponent(ad);
+  } catch {
+    // a stray "%" in the name: taken as it is
+  }
+  // Umbraco writes ü and ö as "ue" and "oe" (ç, ğ, ş stay; ı may come out as i)
+  const parcalar = ad
+    .replace(/\.[a-z0-9]+$/i, "")
+    .replace(/ue/g, "ü")
+    .replace(/oe/g, "ö")
+    .split(/[-_\s.]+/)
+    .map((p) => p.replace(/\d+/g, ""))
+    .filter((p) => p.length >= 3);
+  const kamuAdi = parcalar.some((p) => sadelestir(p) === "kamu");
+  const kurum = kelimeler(baslik);
+  // "belediye" for the title's "Belediyesi" repeats the institution; "personeli" for its
+  // "Personel" does not ("buero-personeli.pdf" of "… Belediyesi Personel A.Ş.")
+  const kurumda = (k: string) => kurum.some((b) => b === k || (k.length >= 4 && b.startsWith(k)));
+  const kalan = parcalar.filter((p) => {
+    const k = sadelestir(p);
+    // Three-letter pieces are abbreviations ("bueyuek-mek-bak"), not a position
+    return k.length >= 4 && !DOSYA_DOLGUSU.has(k) && !(kamuAdi && k === "isci") && !kurumda(k);
+  });
+  if (!kalan.length || kalan.join("").length < 5) return null;
+  return kalan.map((p) => p[0].toLocaleUpperCase("tr") + p.slice(1)).join(" ");
+}
+
+/**
+ * Title and institution of a Kurum Dışı ad. The list row carries only the institution:
+ * six different ads were all "DÜZCE BELKA İNSAN KAYNAKLARI A.Ş." on 15.12.2026
+ * (kütüphaneci, büro personeli, mimar, …), told apart by nothing on the card and scored
+ * from the same words. The position is on the form's "Meslek Adı:" lines; when the file
+ * could not be read, often in its name. It goes in FRONT ("Kütüphaneci — DÜZCE BELKA …"):
+ * the card shows one truncated line and the institution again under it, so a position
+ * after a long company name would be cut off. Left out when the title names it already; a
+ * title of digits only gives way to the form's "Kurum Adı/Unvanı".
+ */
+export function kurumDisiBasligi(hamBaslik: string, metin: string, dosya: string | null): { baslik: string; kurum: string | null; eklendi: boolean } {
+  let kurum = hamBaslik;
+  if (!/\p{L}/u.test(kurum)) {
+    const formdaki = metin.match(/Kurum\s+Ad[ıiIİ]\s*(?:\/\s*[UÜuü]n[vw]an[ıiIİ])?\s*:[ \t]*(?:\|[ \t]*)?([^\n|]{3,120})/i)?.[1];
+    kurum = formdaki?.replace(/[*_`]+/g, "").replace(/\s+/g, " ").trim() || hamBaslik;
+  }
+  const baslikta = new Set(kelimeler(kurum));
+  // Named already when each of its words is in the title, or differs from a title word only
+  // in spelling ("MAKİNELERİ" for "MAKİNALARI"). A position that merely shares words with the
+  // company name ("İnsan Kaynakları Uzmanı" of "… İNSAN KAYNAKLARI A.Ş.") is still added
+  const yazimFarki = (k: string) => k.length >= 6 && [...baslikta].some((b) => b.length >= 6 && b.slice(0, 5) === k.slice(0, 5));
+  const basliktaVar = (m: string) => kelimeler(m).filter((x) => x.length >= 3).every((x) => baslikta.has(x) || yazimFarki(x));
+  const formdakiler = formMeslekleri(metin);
+  const yeni = formdakiler.filter((m) => !basliktaVar(m));
+  let pozisyon: string | null = null;
+  if (yeni.length) pozisyon = yeni.length <= 3 ? yeni.join(", ") : `${yeni.slice(0, 2).join(", ")} ve ${yeni.length - 2} meslek daha`;
+  // The file name speaks only when the form named no position (unread, or read without a
+  // "Meslek Adı" line: the title then stays what it was before the read), the title names
+  // none itself, and the title is a name at all (not "2026/3")
+  else if (!formdakiler.length && dosya && /\p{L}/u.test(kurum) && !/\(|\s[-–]\s*\p{L}/u.test(kurum)) pozisyon = dosyadanPozisyon(kurum, dosya);
+  if (!pozisyon) return { baslik: kurum, kurum: kurum === hamBaslik ? null : kurum, eklendi: false };
+  // The row's own title may end in its deadline or a stray dash ("… Ltd.Şti.-15.12.2026", "… A.Ş. -")
+  kurum = kurum.replace(/[\s\-–]*\d{2}\.\d{2}\.\d{4}$/, "").replace(/[\s\-–]+$/, "") || kurum;
+  return { baslik: `${pozisyon} — ${kurum}`, kurum, eklendi: true };
+}
 
 /** What a scan returns; uyari goes on the scan record (worker/ana.ts KaynakSonucu) */
 export interface IskurKamuSonucu {
@@ -312,25 +425,54 @@ async function tara(
   /** "Ankara (reason)" per failed province page, for the scan record */
   const dusenIller: string[] = [];
   const taranan = iller.slice(0, EN_COK_IL);
-  for (const il of taranan) {
+  const ilOku = async (il: Il) => {
     const adres = `${SAYFA}?idId=${encodeURIComponent(il.kimlik)}&il=${encodeURIComponent(il.ad)}`;
-    try {
-      await nazikBekle();
-      const html = await htmlAl(sayfa, adres);
-      reddiDenetle(html);
-      const bulunan = satirlariAyikla(html, il.ad, adres);
-      if (!bulunan.length) log(`${ETIKET}: ${il.ad} sayacı ${il.sayi} ama tabloda satır yok`);
-      for (const s of bulunan) {
-        const kimlik = iskurKamuKimligi(s);
-        const onceki = satirlar.get(kimlik);
-        if (!onceki) satirlar.set(kimlik, s);
-        else if (!onceki.iller.includes(il.ad)) onceki.iller.push(il.ad);
-      }
-    } catch (e) {
-      ilHatasi++;
-      dusenIller.push(`${il.ad} (${(e as Error).message.split("\n")[0].slice(0, 120)})`);
-      log(`${ETIKET}: ${il.ad} sayfası okunamadı: ${(e as Error).message}`);
+    await nazikBekle();
+    const html = await htmlAl(sayfa, adres);
+    reddiDenetle(html);
+    const bulunan = satirlariAyikla(html, il.ad, adres);
+    if (!bulunan.length) log(`${ETIKET}: ${il.ad} sayacı ${il.sayi} ama tabloda satır yok`);
+    for (const s of bulunan) {
+      const kimlik = iskurKamuKimligi(s);
+      const onceki = satirlar.get(kimlik);
+      if (!onceki) satirlar.set(kimlik, s);
+      else if (!onceki.iller.includes(il.ad)) onceki.iller.push(il.ad);
     }
+  };
+  const ilkTurdaDusen: { il: Il; hata: Error }[] = [];
+  for (const il of taranan) {
+    try {
+      await ilOku(il);
+    } catch (e) {
+      ilkTurdaDusen.push({ il, hata: e as Error });
+      log(`${ETIKET}: ${il.ad} sayfası okunamadı: ${(e as Error).message.split("\n")[0]}`);
+    }
+  }
+  // One more try after a pause for the pages a dropped connection cost; a firewall refusal
+  // ("Request Rejected") is not knocked on again
+  const yenidenDenenecek = ilkTurdaDusen.filter((d) => !/reddedildi/.test(d.hata.message));
+  if (yenidenDenenecek.length) {
+    log(`${ETIKET}: ${yenidenDenenecek.length} il sayfası okunamadı; ${AG_MOLASI_MS / 1000} sn sonra bir kez daha denenecek`);
+    await bekle(AG_MOLASI_MS);
+  }
+  for (const d of ilkTurdaDusen) {
+    let hata = d.hata;
+    if (yenidenDenenecek.includes(d)) {
+      try {
+        await ilOku(d.il);
+        continue;
+      } catch (e) {
+        hata = e as Error;
+      }
+    }
+    ilHatasi++;
+    dusenIller.push(`${d.il.ad} (${hata.message.split("\n")[0].slice(0, 120)})`);
+    if (hata !== d.hata) log(`${ETIKET}: ${d.il.ad} sayfası yine okunamadı: ${hata.message.split("\n")[0]}`);
+  }
+  // Files are requested from inside the page: after a failed navigation it sits on the
+  // browser's error page and every request from there fails
+  if (!sayfa.url().startsWith(KOK)) {
+    await htmlAl(sayfa, SAYFA).catch((e) => log(`${ETIKET}: liste sayfası yeniden açılamadı: ${(e as Error).message.split("\n")[0]}`));
   }
   // Counters said there are announcements but not one row was read: a broken
   // source must not look like a successful empty scan
@@ -340,8 +482,11 @@ async function tara(
 
   const suresiGecmemis = [...satirlar].filter(([, s]) => !s.bit || s.bit.getTime() >= bugun.getTime());
   const aktif = suresiGecmemis.filter(([, s]) => !sonucDuyurusuMu(s.baslik));
-  // New ads first: a retried file the firewall refuses must not cost the run a new one
-  const sirali = [...aktif.filter(([k]) => !tekrar.has(k)), ...aktif.filter(([k]) => tekrar.has(k))];
+  // New ads first: a retried file the firewall refuses must not cost the run a new one.
+  // Within each, nearest deadline first: the run's file limit used to fill in province order,
+  // so an ad closing today (Düzce, 15.12.2026) waited behind ones with a week to go
+  const sonGuneGore = (a: [string, Satir], b: [string, Satir]) => (a[1].bit?.getTime() ?? Infinity) - (b[1].bit?.getTime() ?? Infinity);
+  const sirali = [...aktif.filter(([k]) => !tekrar.has(k)).sort(sonGuneGore), ...aktif.filter(([k]) => tekrar.has(k)).sort(sonGuneGore)];
   if (aktif.length < suresiGecmemis.length) {
     log(`${ETIKET}: ${suresiGecmemis.length - aktif.length} sonuç/aday listesi duyurusu atlandı (dosyası indirilmedi)`);
   }
@@ -352,6 +497,7 @@ async function tara(
   let pdfHatasi = 0;
   let reddedilen = 0;
   let taranmisSayisi = 0;
+  let agMolasi = 0;
   for (const [kimlik, s] of sirali) {
     if (bilinenKimlikler.has(kimlik)) continue;
     if (ilanlar.length >= detaySiniri) break;
@@ -369,7 +515,16 @@ async function tara(
       kayit = { ad: "İlan dosyası", url: dosyaAdresi, sinif: "ilan", durum: "indirilemedi" };
       try {
         await nazikBekle();
-        const indirilen = await dosyaIndir(sayfa, dosyaAdresi);
+        const indirilen = await dosyaIndir(sayfa, dosyaAdresi).catch(async (e) => {
+          // A dropped connection: one pause, the list page opened again (the request needs
+          // the site's own page), one more try. The second failure is the file's
+          if (agMolasi >= EN_COK_AG_MOLASI) throw e;
+          agMolasi++;
+          log(`${ETIKET}: dosya isteği düştü (${kisaBaslik}); ${AG_MOLASI_MS / 1000} sn sonra bir kez daha denenecek`);
+          await bekle(AG_MOLASI_MS);
+          await htmlAl(sayfa, SAYFA).catch(() => {});
+          return dosyaIndir(sayfa, dosyaAdresi);
+        });
         if (indirilen.durum === "reddedildi") {
           // Emitting the announcement now would put its id among the known ones
           // and the file would never be fetched again; leave it (and the rest,
@@ -415,8 +570,13 @@ async function tara(
     }
 
     // The title repeats the deadline at its end; sonBasvuru already carries it
-    const baslik = s.baslik.replace(/\s+\d{2}\.\d{2}\.\d{4}$/, "").trim() || s.baslik;
-    const kurum = baslik.match(KURUM_SONU)?.[0].trim();
+    const hamBaslik = s.baslik.replace(/\s+\d{2}\.\d{2}\.\d{4}$/, "").trim() || s.baslik;
+    // Kurum Dışı rows name only the institution: the position comes from the form or the file name
+    const kurumDisi = bolum.kaynak === "iskurkurumdisi" ? kurumDisiBasligi(hamBaslik, metin, s.dosya) : null;
+    const baslik = kurumDisi?.baslik ?? hamBaslik;
+    const sonEk = hamBaslik.match(KURUM_SONU)?.[0].trim();
+    // With a position added, the row's own title is the institution
+    const kurum = sonEk && sonEk.length < hamBaslik.length ? sonEk : kurumDisi?.eklendi ? (kurumDisi.kurum ?? hamBaslik) : sonEk;
     const govde = aciklamaKur([{ metin: metin || not, oncelik: 20, tavan: EK_TAVANI.ilan }]);
     ilanlar.push({
       kaynak: bolum.kaynak,

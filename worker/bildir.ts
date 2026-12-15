@@ -18,6 +18,9 @@ import {
   baskaCagriKarisabilir,
   ekDogrula,
   duyuruGruplari,
+  erkenSon,
+  sonBasvuruAni,
+  sonSaati,
   ISKUR_KAMU_KOSULU,
   kalanGun,
   kaynakEtiketi,
@@ -100,12 +103,24 @@ interface EslesmeSatiri {
     url: string | null;
     kaynak: string;
     son_basvuru: string | null;
+    /** The deadline with its closing hour when known (lib/kariyer.ts sonBasvuruAni); the earliest of the copies once grouped */
+    son?: string | null;
   } | null;
   /** Other official sites carrying the same announcement (labels), filled by kopyalariAyikla */
   ayrica?: string[];
   /** Scoring measurement; `ek` holds prompt v2's practical fields */
   olcum?: { ek?: unknown } | null;
 }
+
+/** Embedded ad row -> the row with "son" (the deadline with Kariyer Kapısı's closing hour) */
+function ilanSatiri(ham: unknown): EslesmeSatiri["kariyer_ilanlar"] {
+  const satir = ((Array.isArray(ham) ? ham[0] : ham) ?? null) as (NonNullable<EslesmeSatiri["kariyer_ilanlar"]> & { bit?: string | null }) | null;
+  if (!satir) return null;
+  const { bit, ...ilan } = satir;
+  return { ...ilan, son: sonBasvuruAni(ilan.son_basvuru, bit) };
+}
+/** The deadline to print and to test against now: with the hour when one is known */
+const sonu = (i: EslesmeSatiri["kariyer_ilanlar"] | undefined): string | null => i?.son ?? i?.son_basvuru ?? null;
 
 /** Re-scored from "bakmaya değer" to a strong match after it was mailed (worker/degerlendir.ts) */
 const yukseldiMi = (e: EslesmeSatiri) => (e.olcum as { yukseldi?: unknown } | null | undefined)?.yukseldi === true;
@@ -161,7 +176,7 @@ const kisaTarih = (gun: string) =>
 /** Earliest deadline still ahead among the ads, as " · en yakın son gün 12 Ara"; empty when none has one */
 function enYakinSonGun(liste: EslesmeSatiri[]): string {
   const gunler = liste
-    .map((e) => e.kariyer_ilanlar?.son_basvuru?.slice(0, 10))
+    .map((e) => sonu(e.kariyer_ilanlar)?.slice(0, 10))
     .filter((g): g is string => !!g && (kalanGun(g) ?? -1) >= 0)
     .sort();
   return gunler.length ? ` · en yakın son gün ${kisaTarih(gunler[0])}` : "";
@@ -186,7 +201,7 @@ function ilanHtml(e: EslesmeSatiri): string {
       ${e.uyusan.length ? `<div style="margin-top:6px;font-size:13px;color:#166534">+ ${kacis(e.uyusan.join(", "))}</div>` : ""}
       ${e.uyusmayan.length ? `<div style="font-size:13px;color:#991b1b">− ${kacis(e.uyusmayan.join(", "))}</div>` : ""}
       ${e.uyarilar?.length ? `<div style="margin-top:6px;font-size:13px;font-weight:600;color:#b91c1c">⚠ Dikkat: ${kacis(e.uyarilar.join(", "))}</div>` : ""}
-      ${sonBasvuruSatiri(i.son_basvuru)}
+      ${sonBasvuruSatiri(sonu(i))}
       <div style="margin-top:6px;font-size:12px;color:#9ca3af">uygunluk ${e.puan}/100 · ${kacis(kaynakEtiketi(i.kaynak))}${e.ayrica?.length ? ` · ayrıca: ${kacis(e.ayrica.join(", "))}` : ""}</div>
     </div>`;
 }
@@ -211,7 +226,7 @@ function ilanMetin(e: EslesmeSatiri): string {
     ...ekSatirlari(e),
     kisaGerekce(e.gerekce),
     e.uyarilar?.length ? `DİKKAT: ${e.uyarilar.join(", ")}` : "",
-    sonBasvuruMetni(i.son_basvuru) ?? "",
+    sonBasvuruMetni(sonu(i)) ?? "",
     i.url ?? "",
     `uygunluk ${e.puan}/100${e.ayrica?.length ? ` · ayrıca: ${e.ayrica.join(", ")}` : ""}`,
   ]
@@ -228,7 +243,7 @@ const sarmala = (icerik: string) =>
 async function bekleyenler(db: SupabaseClient, karar: "bildir" | "ozet"): Promise<EslesmeSatiri[]> {
   const { data, error } = await db
     .from("kariyer_eslesmeler")
-    .select("ilan_id, puan, gerekce, uyusan, uyusmayan, risk, uyarilar, olcum, kariyer_ilanlar!inner(baslik, sirket, sehir, url, kaynak, son_basvuru)")
+    .select("ilan_id, puan, gerekce, uyusan, uyusmayan, risk, uyarilar, olcum, kariyer_ilanlar!inner(baslik, sirket, sehir, url, kaynak, son_basvuru, bit:ham->>bitTarih)")
     // A digest can wait up to a day; by then a Careerjet ad may be gone (dead link)
     .is("kariyer_ilanlar.kaldirildi", null)
     // Public-sector ads only: matches left over from the private job boards are never mailed
@@ -241,7 +256,7 @@ async function bekleyenler(db: SupabaseClient, karar: "bildir" | "ozet"): Promis
   if (error) throw new Error(`bekleyen eşleşmeler okunamadı: ${error.message}`);
   return (data ?? []).map((r) => ({
     ...r,
-    kariyer_ilanlar: (Array.isArray(r.kariyer_ilanlar) ? r.kariyer_ilanlar[0] : r.kariyer_ilanlar) ?? null,
+    kariyer_ilanlar: ilanSatiri(r.kariyer_ilanlar),
   })) as EslesmeSatiri[];
 }
 
@@ -276,6 +291,8 @@ async function isaretleyipGonder(db: SupabaseClient, ids: string[], gonderim: ()
 
 interface KopyaAdayi extends DuyuruBilgisi {
   id: string;
+  /** The copy's deadline with its closing hour when it knows one */
+  son: string | null;
   bildirildi: string | null;
   karar: string | null;
   /** null when the ad left its source (the link is dead) */
@@ -291,7 +308,7 @@ async function kopyaAdaylari(db: SupabaseClient, liste: EslesmeSatiri[]): Promis
   if (!gunler.length) return [];
   const { data, error } = await db
     .from("kariyer_ilanlar")
-    .select("id, kaynak, baslik, sirket, son_basvuru, url, kaldirildi, kariyer_eslesmeler(bildirildi, karar)")
+    .select("id, kaynak, baslik, sirket, son_basvuru, url, kaldirildi, bit:ham->>bitTarih, kariyer_eslesmeler(bildirildi, karar)")
     .in("son_basvuru", gunler)
     .not("kaynak", "in", OZEL_KAYNAK_LISTESI)
     .neq("kaynak", "iskur")
@@ -302,7 +319,7 @@ async function kopyaAdaylari(db: SupabaseClient, liste: EslesmeSatiri[]): Promis
   if ((data ?? []).length >= KOPYA_SINIRI) throw new Error(`kopya adayları ${KOPYA_SINIRI} satırı aştı`);
   return (data ?? []).map((r) => {
     const e = (Array.isArray(r.kariyer_eslesmeler) ? r.kariyer_eslesmeler[0] : r.kariyer_eslesmeler) as { bildirildi: string | null; karar: string | null } | null;
-    return { id: r.id, kaynak: r.kaynak, baslik: r.baslik, sirket: r.sirket, son_basvuru: r.son_basvuru, bildirildi: e?.bildirildi ?? null, karar: e?.karar ?? null, url: r.kaldirildi ? null : r.url };
+    return { id: r.id, kaynak: r.kaynak, baslik: r.baslik, sirket: r.sirket, son_basvuru: r.son_basvuru, son: sonBasvuruAni(r.son_basvuru, r.bit), bildirildi: e?.bildirildi ?? null, karar: e?.karar ?? null, url: r.kaldirildi ? null : r.url };
   });
 }
 
@@ -379,6 +396,8 @@ async function kopyalariAyikla(
       // The best-scored copy is sent; its link opens the site that serves her best
       const acilan = acilacakKopya(g.filter((a) => !sessiz.has(a.kaynak))) ?? kalan;
       const e = bekleyen.get(kalan.id)!;
+      // Only the Kariyer Kapısı copy knows the closing hour: the group's earliest deadline is sent
+      if (e.kariyer_ilanlar) e.kariyer_ilanlar = { ...e.kariyer_ilanlar, son: g.reduce<string | null>((s, a) => erkenSon(s, a.son), e.kariyer_ilanlar.son ?? null) };
       if (e.kariyer_ilanlar && acilan.url) e.kariyer_ilanlar = { ...e.kariyer_ilanlar, kaynak: acilan.kaynak, url: acilan.url };
       const etiketler = [
         ...new Set(g.filter((a) => a.id !== acilan.id && a.kaynak !== acilan.kaynak && !sessiz.has(a.kaynak)).map((a) => kaynakEtiketi(a.kaynak))),
@@ -496,7 +515,7 @@ async function sonGunler(db: SupabaseClient, sessiz: Set<string>): Promise<{ sec
   const { data, error } = await db
     .from("kariyer_eslesmeler")
     .select(
-      "ilan_id, puan, karar, gerekce, uyusan, uyusmayan, risk, uyarilar, bildirildi, basvuru_durumu, basvuru_hatirlatma, geri_bildirim, kariyer_ilanlar!inner(baslik, sirket, sehir, url, kaynak, son_basvuru)"
+      "ilan_id, puan, karar, gerekce, uyusan, uyusmayan, risk, uyarilar, bildirildi, basvuru_durumu, basvuru_hatirlatma, geri_bildirim, kariyer_ilanlar!inner(baslik, sirket, sehir, url, kaynak, son_basvuru, bit:ham->>bitTarih)"
     )
     .is("kariyer_ilanlar.kaldirildi", null)
     .not("kariyer_ilanlar.kaynak", "in", OZEL_KAYNAK_LISTESI)
@@ -508,7 +527,7 @@ async function sonGunler(db: SupabaseClient, sessiz: Set<string>): Promise<{ sec
   if (error) throw new Error(`son günler okunamadı: ${error.message}`);
   const liste = (data ?? []).map((r) => ({
     ...r,
-    kariyer_ilanlar: (Array.isArray(r.kariyer_ilanlar) ? r.kariyer_ilanlar[0] : r.kariyer_ilanlar) ?? null,
+    kariyer_ilanlar: ilanSatiri(r.kariyer_ilanlar),
   })) as SonGunSatiri[];
   const secilen: EslesmeSatiri[] = [];
   const damga: string[] = [];
@@ -538,7 +557,13 @@ async function sonGunler(db: SupabaseClient, sessiz: Set<string>): Promise<{ sec
     const en = (okunanKarar ? okunan.find(gonderilebilir) : undefined) ?? g.find(gonderilebilir);
     if (!gonderildi || !en) continue;
     const acilan = acilacakKopya(g.flatMap((e) => (e.kariyer_ilanlar && !sessiz.has(e.kariyer_ilanlar.kaynak) ? [e.kariyer_ilanlar] : [])));
-    secilen.push(acilan && en.kariyer_ilanlar ? { ...en, kariyer_ilanlar: { ...en.kariyer_ilanlar, kaynak: acilan.kaynak, url: acilan.url } } : en);
+    // The earliest closing among the copies (only one of them may know the hour)
+    const son = g.reduce<string | null>((s, e) => erkenSon(s, e.kariyer_ilanlar?.son), null);
+    secilen.push(
+      en.kariyer_ilanlar
+        ? { ...en, kariyer_ilanlar: { ...en.kariyer_ilanlar, son, ...(acilan ? { kaynak: acilan.kaynak, url: acilan.url } : {}) } }
+        : en
+    );
     // The stamp goes on every copy so none comes back tomorrow
     damga.push(...g.map((e) => e.ilan_id));
   }
@@ -555,7 +580,7 @@ function sonGunlerHtml(liste: EslesmeSatiri[]): string {
           const i = e.kariyer_ilanlar!;
           return `<div style="margin-top:10px;font-size:14px;color:#111">
             ${i.url ? `<a href="${kacis(i.url)}" style="color:#1d4ed8;text-decoration:none">${kacis(i.baslik)}</a>` : kacis(i.baslik)}
-            <div style="font-size:12.5px;color:#b91c1c">${kacis(sonBasvuruMetni(i.son_basvuru) ?? "")}</div>
+            <div style="font-size:12.5px;color:#b91c1c">${kacis(sonBasvuruMetni(sonu(i)) ?? "")}</div>
           </div>`;
         })
         .join("")}
@@ -563,7 +588,7 @@ function sonGunlerHtml(liste: EslesmeSatiri[]): string {
 }
 
 function sonGunlerMetin(liste: EslesmeSatiri[]): string {
-  return ["SON GÜNLER — başvurmadıysan süre bitmek üzere:", ...liste.map((e) => `- ${e.kariyer_ilanlar!.baslik} — ${sonBasvuruMetni(e.kariyer_ilanlar!.son_basvuru) ?? ""}${e.kariyer_ilanlar!.url ? ` ${e.kariyer_ilanlar!.url}` : ""}`)].join("\n");
+  return ["SON GÜNLER — başvurmadıysan süre bitmek üzere:", ...liste.map((e) => `- ${e.kariyer_ilanlar!.baslik} — ${sonBasvuruMetni(sonu(e.kariyer_ilanlar)) ?? ""}${e.kariyer_ilanlar!.url ? ` ${e.kariyer_ilanlar!.url}` : ""}`)].join("\n");
 }
 
 /** Bekleyen bildirimleri gönderir, gönderilen ilan sayısını döndürür. */
@@ -576,7 +601,7 @@ export async function bildirimleriGonder(
 
   // Süresi geçmiş ilan bildirilmez; "bildirildi" işaretlenir ki bir daha bakılmasın
   const gecmisleriAyikla = async (liste: EslesmeSatiri[]) => {
-    const gecmis = liste.filter((e) => (kalanGun(e.kariyer_ilanlar?.son_basvuru) ?? 0) < 0);
+    const gecmis = liste.filter((e) => (kalanGun(sonu(e.kariyer_ilanlar)) ?? 0) < 0);
     if (gecmis.length) {
       await isaretle(db, gecmis.map((e) => e.ilan_id));
       log(`${gecmis.length} ilanın son başvurusu geçmiş, bildirilmedi`);
@@ -599,21 +624,25 @@ export async function bildirimleriGonder(
   };
 
   // Güçlü eşleşmeler — hemen, tek e-postada
-  const { liste: guclu, eslik: gucluEslik } = await kopyalariAyikla(
+  const { liste: gucluHam, eslik: gucluEslik } = await kopyalariAyikla(
     db,
     await gecmisleriAyikla(await sessizleriAyikla((await bekleyenler(db, "bildir")).filter((e) => e.kariyer_ilanlar))),
     sessiz,
     log
   );
+  // Once more, now that the copies gave their closing hour: an ad past it is not mailed
+  const guclu = await gecmisleriAyikla(gucluHam);
   if (guclu.length) {
     // The deadline is in the subject: on a phone it is all she sees before opening
     const ilk = guclu[0].kariyer_ilanlar!;
     // "Gelir İdaresi Başkanlığı · Tekniker (Bilgisayar) · son gün 9 Ara" when the post that fits is known
     const kadro = ekOku(guclu[0]).uygunKadro?.split(" · ")[0];
     const konuBasligi = kadro && ilk.sirket ? `${ilk.sirket} · ${kadro}` : ilk.baslik;
+    const ilkSon = sonu(ilk);
+    const ilkSaat = sonSaati(ilkSon);
     const konu =
       guclu.length === 1
-        ? `${konuBasligi}${ilk.son_basvuru && (kalanGun(ilk.son_basvuru) ?? -1) >= 0 ? ` · son gün ${kisaTarih(ilk.son_basvuru)}` : ""}`
+        ? `${konuBasligi}${ilkSon && (kalanGun(ilkSon) ?? -1) >= 0 ? ` · son gün ${kisaTarih(ilkSon)}${ilkSaat ? ` ${ilkSaat}` : ""}` : ""}`
         : `${guclu.length} yeni iş ilanı sana uygun görünüyor${enYakinSonGun(guclu)}`;
     await isaretleyipGonder(
       db,
@@ -628,12 +657,14 @@ export async function bildirimleriGonder(
   // Akşam özeti — 18'den sonra, bugün gitmediyse. Bölümleri: KPSS tercih satırı, son
   // günler, bakmaya değer ilanlar, başvuru takibi; hepsi boşsa gitmez.
   if (turkiyeSaati() >= OZET_SAATI && !(await bugunOzetGittiMi(db))) {
-    const { liste: ozet, eslik: ozetEslik } = await kopyalariAyikla(
+    const { liste: ozetHam, eslik: ozetEslik } = await kopyalariAyikla(
       db,
       await gecmisleriAyikla(await sessizleriAyikla((await bekleyenler(db, "ozet")).filter((e) => e.kariyer_ilanlar))),
       sessiz,
       log
     );
+    // As above: the closing hour may have come from a copy
+    const ozet = await gecmisleriAyikla(ozetHam);
     // Public-sector ads first (stable sort keeps the score order inside each group): the
     // user wants memurluk above all, and they were buried among private office ads.
     const kamuMu = (e: EslesmeSatiri) => (KAMU_KAYNAKLARI.has(e.kariyer_ilanlar?.kaynak ?? "") ? 1 : 0);

@@ -691,6 +691,14 @@ export const KURUM_SITESI_NOTU = "İlan metni kurum sitesinde:";
 export const METINSIZ_KOSULU = `aciklama.is.null,aciklama.eq."",aciklama.like."*${KURUM_SITESI_NOTU}*"`;
 
 /**
+ * METINSIZ_KOSULU plus the ads whose PDF was not read (ham.pdf = false; written by the
+ * kamuilan, iskurkamu and iskurkurumdisi collectors, and true again once a re-read
+ * succeeds). The site shows these as "Okunamadı" instead of a score guessed from the
+ * title. On 15.12.2026 this was exactly the set of open ads with under 300 characters.
+ */
+export const OKUNMADI_KOSULU = `${METINSIZ_KOSULU},ham->>pdf.eq.false`;
+
+/**
  * True when nothing of the ad's text was read: no text, or only the note that it is on
  * the institution's site. Such a copy was scored from its title, so it must not speak for
  * a group over a copy whose text was read (MSB uzman erbaş, 13.12.2026: the title-only
@@ -1175,22 +1183,65 @@ export function profilMetni(p: KariyerProfili): string {
     .join("\n\n");
 }
 
-/** Son başvuruya kalan gün (bugün dahil değil): 0 = bugün son gün, negatif = geçti, null = tarih yok */
-export function kalanGun(sonBasvuru: string | null | undefined, simdi = new Date()): number | null {
-  if (!sonBasvuru) return null;
-  const son = new Date(sonBasvuru.slice(0, 10) + "T23:59:59+03:00"); // Türkiye günü
-  if (Number.isNaN(son.getTime())) return null;
-  return Math.floor((son.getTime() - simdi.getTime()) / 86_400_000);
+/**
+ * The deadline with its closing hour when one is known: "YYYY-MM-DD" or
+ * "YYYY-MM-DDTHH:MM" (Turkey time). The hour is Kariyer Kapısı's ham.bitTarih and counts
+ * only while its day equals son_basvuru: an extended ad may still hold the old hour in
+ * ham. 23:59 means the end of the day (no hour is shown); 00:00 closes the day before.
+ */
+export function sonBasvuruAni(sonBasvuru: string | null | undefined, bitTarih?: unknown): string | null {
+  const gun = sonBasvuru?.slice(0, 10);
+  if (!gun || !/^\d{4}-\d{2}-\d{2}$/.test(gun)) return null;
+  const m = typeof bitTarih === "string" ? /^(\d{4}-\d{2}-\d{2})T((?:[01]\d|2[0-3]):[0-5]\d)(?::\d{2}(?:\.\d+)?)?$/.exec(bitTarih) : null;
+  if (!m || m[1] !== gun || m[2] === "23:59") return gun;
+  if (m[2] === "00:00") return new Date(Date.parse(`${gun}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
+  return `${gun}T${m[2]}`;
 }
 
-/** "son başvuru 24 Eyl (5 gün)"; geçmişse "son başvuru geçti" */
+/** "17:00" from a deadline that carries an hour (sonBasvuruAni), else null */
+export const sonSaati = (son: string | null | undefined): string | null =>
+  son ? (/^\d{4}-\d{2}-\d{2}T(\d{2}:\d{2})$/.exec(son)?.[1] ?? null) : null;
+
+/** The earlier of two deadlines; a day without an hour ends after every hour of that day */
+export function erkenSon(a: string | null | undefined, b: string | null | undefined): string | null {
+  if (!a || !b) return a || b || null;
+  const sira = (s: string) => (s.length === 10 ? `${s}T24:00` : s);
+  return sira(b) < sira(a) ? b : a;
+}
+
+/** "17:00'ye kadar", "13:00'e kadar", "17:30'a kadar": the suffix follows the last number said */
+export function saateKadar(saat: string): string {
+  const [s, d] = saat.split(":").map(Number);
+  const n = d || s;
+  const ek = n % 10 ? ["", "e", "ye", "e", "e", "e", "ya", "ye", "e", "a"][n % 10] : ["a", "a", "ye", "a", "a", "ye"][Math.floor(n / 10)];
+  return `${saat}'${ek} kadar`;
+}
+
+/**
+ * Son başvuruya kalan gün (bugün dahil değil): 0 = bugün son gün, negatif = geçti, null =
+ * tarih yok. A deadline with an hour (sonBasvuruAni) has passed once that hour is over.
+ */
+export function kalanGun(sonBasvuru: string | null | undefined, simdi = new Date()): number | null {
+  if (!sonBasvuru) return null;
+  const gun = sonBasvuru.slice(0, 10);
+  const gunSonu = new Date(gun + "T23:59:59+03:00"); // Türkiye günü
+  if (Number.isNaN(gunSonu.getTime())) return null;
+  const kalan = Math.floor((gunSonu.getTime() - simdi.getTime()) / 86_400_000);
+  const saat = sonSaati(sonBasvuru);
+  if (kalan === 0 && saat && simdi.getTime() >= Date.parse(`${gun}T${saat}:00+03:00`)) return -1;
+  return kalan;
+}
+
+/** "son başvuru 24 Eyl (5 gün)", saatliyse "son başvuru 18 Ara 17:00'ye kadar (3 gün)"; geçmişse "son başvuru geçti" */
 export function sonBasvuruMetni(sonBasvuru: string | null | undefined): string | null {
   const kalan = kalanGun(sonBasvuru);
   if (kalan === null) return null;
   const tarih = new Date(sonBasvuru!.slice(0, 10) + "T12:00:00").toLocaleDateString("tr-TR", { day: "numeric", month: "short" });
+  const saat = sonSaati(sonBasvuru);
+  const kadar = saat ? ` ${saateKadar(saat)}` : "";
   if (kalan < 0) return "son başvuru geçti";
-  if (kalan === 0) return `son başvuru bugün (${tarih})`;
-  return `son başvuru ${tarih} (${kalan} gün)`;
+  if (kalan === 0) return `son başvuru bugün${kadar} (${tarih})`;
+  return `son başvuru ${tarih}${kadar} (${kalan} gün)`;
 }
 
 export function tarihMetni(dateStr: string): string {

@@ -5,25 +5,36 @@ import { createPortal } from "react-dom";
 import Link from "next/link";
 import {
   ArrowLeft,
+  Bookmark,
   Briefcase,
+  CalendarDays,
   Check,
   ChevronDown,
   ChevronRight,
   CircleCheckBig,
+  Clock,
+  ExternalLink,
+  FileQuestion,
   ListChecks,
   Loader2,
   Send,
-  ThumbsDown,
-  ThumbsUp,
+  ShieldAlert,
+  Square,
   TriangleAlert,
   UserRound,
+  X,
 } from "lucide-react";
 import { supabase } from "@/lib/supabase-browser";
 import { useToast } from "@/components/Toast";
 import BahceLogo, { MODUL_PALETLERI } from "@/components/BahceLogo";
 import {
   acilacakKopya,
+  ayniDuyuruMu,
   ayniKurumGunu,
+  erkenSon,
+  saateKadar,
+  sonBasvuruAni,
+  sonSaati,
   BOS_KISISEL,
   BOS_PROFIL,
   kisiselDogrula,
@@ -32,6 +43,7 @@ import {
   KARIYER_ACIK,
   kaynakEtiketi,
   METINSIZ_KOSULU,
+  OKUNMADI_KOSULU,
   konumdakiIller,
   okunanKararVerebilirMi,
   okunanKopyaSozSahibiMi,
@@ -63,10 +75,15 @@ import {
 
 type Sekme = "eslesmeler" | "tumu" | "basvurular" | "profil";
 
-/** Embedded ad row -> Eslesme["ilan"]; a removed ad keeps its record but loses its dead link */
+/**
+ * Embedded ad row -> Eslesme["ilan"]; a removed ad keeps its record but loses its dead link.
+ * The row's bit (ham.bitTarih, Kariyer Kapısı) becomes "son": the deadline with its hour.
+ */
 function ilanNormalle(ham: unknown): Eslesme["ilan"] {
-  const ilan = (Array.isArray(ham) ? ham[0] : ham) as Eslesme["ilan"];
-  return ilan?.kaldirildi ? { ...ilan, url: null } : ilan;
+  const satir = (Array.isArray(ham) ? ham[0] : ham) as (Omit<Eslesme["ilan"], "son"> & { bit?: string | null }) | null | undefined;
+  if (!satir) return satir as unknown as Eslesme["ilan"];
+  const { bit, ...ilan } = satir;
+  return { ...ilan, ...(ilan.kaldirildi ? { url: null } : {}), son: sonBasvuruAni(ilan.son_basvuru, bit) };
 }
 
 /** "23 Ara" for a deadline day ("8 Ara 2028" outside this year); date-only values are read as that calendar day */
@@ -102,14 +119,45 @@ interface Eslesme {
     url: string | null;
     kaynak: string;
     son_basvuru: string | null;
+    /** The deadline with its closing hour when known (lib/kariyer.ts sonBasvuruAni); on a card, the earliest of its copies */
+    son: string | null;
+    /** When the ad was first stored (selected by the main list only) */
+    gorulme?: string | null;
     /** Set by the worker when the ad left its source (Careerjet: the link then 404s) */
     kaldirildi?: string | null;
   };
   /** Scoring measurement; `ek` holds the practical fields of prompt v2 (lib/kariyer.ts IlanEki) */
-  olcum?: { ek?: unknown } | null;
+  olcum?: { ek?: unknown; grup?: unknown; ilk?: unknown } | null;
   /** The same announcement on other official sites; set on the card that stands for the group */
   kopyalar?: { kaynak: string; url: string | null }[];
+  /** No copy of the announcement was read: the score is a guess from the title. Set on the card */
+  okunmadi?: boolean;
+  /** When the announcement was first found: the oldest bulunma() of its listed copies (olcum.ilk, else gorulme). Set on the card */
+  bulundu?: string;
 }
+
+/** Timestamps are compared as numbers: PostgREST writes "+00:00" and microseconds, the browser "Z" */
+const zaman = (iso: string) => new Date(iso).getTime();
+const enEski = (zamanlar: string[]) =>
+  zamanlar.reduce<string | undefined>((a, b) => (a !== undefined && zaman(a) <= zaman(b) ? a : b), undefined);
+/**
+ * When the row first became visible to her: its first visible verdict (olcum.ilk, written by
+ * worker/degerlendir.ts damgaKarari since 15.12.2026), else when the ad was stored; rows
+ * loaded without gorulme fall back to the scoring time
+ */
+const bulunma = (e: Eslesme) => (typeof e.olcum?.ilk === "string" ? e.olcum.ilk : null) ?? e.ilan?.gorulme ?? e.degerlendirildi;
+/** What the grouping (lib/kariyer.ts duyuruGruplari) reads of a row */
+const kopyaBilgisi = (e: Eslesme): DuyuruBilgisi => ({
+  kaynak: e.ilan?.kaynak ?? "",
+  baslik: e.ilan?.baslik ?? "",
+  sirket: e.ilan?.sirket ?? null,
+  son_basvuru: e.ilan?.son_basvuru ?? null,
+});
+/** Scored without its text: not read itself (OKUNMADI_KOSULU) and not scored together with a read copy (olcum.grup) */
+const okunmadanPuanli = (e: Pick<Eslesme, "ilan_id" | "olcum">, okunmayan: Set<string>) => {
+  const grup = e.olcum?.grup;
+  return okunmayan.has(e.ilan_id) && !(Array.isArray(grup) && grup.some((id) => id !== e.ilan_id && !okunmayan.has(String(id))));
+};
 
 /** A stored ad of a deadline day, for the hands-off check of the cards (see gunIlanlariniGetir) */
 type GunIlani = DuyuruBilgisi & { id: string };
@@ -219,6 +267,19 @@ const GRUP: Record<Karar, { etiket: string; aciklama: string }> = {
   ele: { etiket: "Uymadı", aciklama: "" },
 };
 
+/** The list's sections: the verdict tiers, plus the ads whose text could not be read (never folded) */
+type Bolum = Karar | "okunmadi";
+const BOLUM_SIRASI: Bolum[] = ["bildir", "ozet", "okunmadi", "listele"];
+const OKUNMADI_GRUBU = { etiket: "Okunamadı", aciklama: "Sistem bu ilanların metnini okuyamadı; uygun olabilir, açıp kendin bak" };
+const bolumBilgisi = (k: Bolum) => (k === "okunmadi" ? OKUNMADI_GRUBU : GRUP[k]);
+/**
+ * An İŞKUR Kurum Dışı title that is only the employer's name, so it cannot settle the ad.
+ * Follows the collector's title form (worker/kaynaklar/iskurkamu.ts kurumDisiBasligi:
+ * "Post — Employer", the employer in sirket once a post was found); keep the two in step.
+ */
+const yalnizKurumAdi = (ilan: Eslesme["ilan"]) =>
+  ilan?.kaynak === "iskurkurumdisi" && !ilan.sirket && !/\(|\s[-–—]\s*\p{L}/u.test(ilan.baslik);
+
 /**
  * Local soft-contrast tokens. Set on <main> and again on the portal panel,
  * which is mounted on document.body and would not inherit them otherwise.
@@ -313,6 +374,8 @@ function KariyerUygulamasi() {
   const [eslesmeler, setEslesmeler] = useState<Eslesme[]>([]);
   /** Open ads whose text was not read (scored from the title): never the card over a read copy */
   const [metinsizler, setMetinsizler] = useState<Set<string>>(new Set());
+  /** Open ads scored without their text (OKUNMADI_KOSULU): shown as "Okunamadı", and never the card over a read copy */
+  const [okunmayanlar, setOkunmayanlar] = useState<Set<string>>(new Set());
   /**
    * "Uymadı" copies of announcements a title-only copy in the list stands for: loaded only
    * to group with it, so the read copy's verdict speaks for the card (never listed alone)
@@ -339,12 +402,14 @@ function KariyerUygulamasi() {
   const [yuklenmeZamani, setYuklenmeZamani] = useState(0);
   /**
    * Son ziyaret: tarayıcıda tutulur. Sayfa açılınca önceki değer okunur (o
-   * zamandan sonra puanlanan kartlar "yeni"), şimdiki zaman yazılır. Bu
+   * zamandan sonra ilk kez görünür olan kartlar "yeni"; bkz. bulunma), şimdiki zaman yazılır. Bu
    * tarayıcıya özgü — ablamın telefonuyla bilgisayarı ayrı sayar, kabul.
    */
   const [sonZiyaret, setSonZiyaret] = useState<string | null>(null);
   const [secilenSehirler, setSecilenSehirler] = useState<string[]>([]);
   const [son24, setSon24] = useState(false);
+  /** Copies un-marked during this visit: they keep leading their card (bkz. oncelik) */
+  const [birakilan, setBirakilan] = useState<Set<string>>(() => new Set());
 
   useEffect(() => {
     queueMicrotask(() => {
@@ -376,12 +441,12 @@ function KariyerUygulamasi() {
   const getir = useCallback(async () => {
     // From yesterday (UTC): covers every deadline the list still shows, whatever the time zone
     const dun = new Date(Date.now() - 24 * 3600_000).toISOString().slice(0, 10);
-    const [p, e, t, n, b, y, m] = await Promise.all([
+    const [p, e, t, n, b, y, m, o, oe, isaretli] = await Promise.all([
       supabase.from("kariyer_profil").select("*").eq("id", 1).maybeSingle(),
       supabase
         .from("kariyer_eslesmeler")
         .select(
-          "ilan_id, puan, gerekce, uyusan, uyusmayan, karar, geri_bildirim, geri_bildirim_notu, risk, uyarilar, basvuru_durumu, basvuru_ts, basvuru_hatirlatma, degerlendirildi, olcum, kariyer_ilanlar!inner(baslik, sirket, sehir, url, kaynak, son_basvuru, kaldirildi)"
+          "ilan_id, puan, gerekce, uyusan, uyusmayan, karar, geri_bildirim, geri_bildirim_notu, risk, uyarilar, basvuru_durumu, basvuru_ts, basvuru_hatirlatma, degerlendirildi, olcum, kariyer_ilanlar!inner(baslik, sirket, sehir, url, kaynak, son_basvuru, kaldirildi, gorulme, bit:ham->>bitTarih)"
         )
         .neq("karar", "ele")
         // Ads that left their source are hidden like an expired deadline (the row stays)
@@ -410,6 +475,47 @@ function KariyerUygulamasi() {
       supabase.from("kariyer_ilanlar").select("id", { count: "exact", head: true }).gt("gorulme", BAKILAN_TABANI.tarih),
       // Ids only: the texts themselves can be very long (lib/kariyer.ts METINSIZ_KOSULU)
       supabase.from("kariyer_ilanlar").select("id").gte("son_basvuru", dun).or(METINSIZ_KOSULU).limit(1000),
+      // Ids of the open ads whose text was not read (lib/kariyer.ts OKUNMADI_KOSULU). An ad
+      // without a deadline is open too (the list keeps it), and the deadline is often in
+      // the very file that could not be read
+      supabase
+        .from("kariyer_ilanlar")
+        .select("id")
+        .is("kaldirildi", null)
+        .not("kaynak", "in", OZEL_KAYNAK_LISTESI)
+        .or(`son_basvuru.is.null,son_basvuru.gte.${dun}`)
+        .or(OKUNMADI_KOSULU)
+        .limit(1000),
+      // Hidden "ele" ads that may be shown as "Okunamadı": unread İŞKUR Kurum Dışı ads with
+      // no employer stored (the title is then only its name; see adsizlar below)
+      supabase
+        .from("kariyer_eslesmeler")
+        .select(
+          "ilan_id, puan, gerekce, uyusan, uyusmayan, karar, geri_bildirim, geri_bildirim_notu, risk, uyarilar, basvuru_durumu, basvuru_ts, basvuru_hatirlatma, degerlendirildi, olcum, kariyer_ilanlar!inner(baslik, sirket, sehir, url, kaynak, son_basvuru, kaldirildi, gorulme, bit:ham->>bitTarih)"
+        )
+        .eq("karar", "ele")
+        .is("kariyer_ilanlar.kaldirildi", null)
+        .eq("kariyer_ilanlar.kaynak", "iskurkurumdisi")
+        .is("kariyer_ilanlar.sirket", null)
+        .eq("kariyer_ilanlar.ham->>pdf", "false")
+        .gte("kariyer_ilanlar.son_basvuru", dun)
+        .order("degerlendirildi", { ascending: false })
+        .limit(50),
+      // Rows she marked, whatever their place in the 200-row window: a marked copy is never
+      // re-scored, so it leaves the window before its sister copies and its card would
+      // reopen unmarked. "Başvurdum" also sets geri_bildirim, so one condition covers both.
+      supabase
+        .from("kariyer_eslesmeler")
+        .select(
+          "ilan_id, puan, gerekce, uyusan, uyusmayan, karar, geri_bildirim, geri_bildirim_notu, risk, uyarilar, basvuru_durumu, basvuru_ts, basvuru_hatirlatma, degerlendirildi, olcum, kariyer_ilanlar!inner(baslik, sirket, sehir, url, kaynak, son_basvuru, kaldirildi, gorulme, bit:ham->>bitTarih)"
+        )
+        .neq("karar", "ele")
+        .not("geri_bildirim", "is", null)
+        .is("kariyer_ilanlar.kaldirildi", null)
+        .not("kariyer_ilanlar.kaynak", "in", OZEL_KAYNAK_LISTESI)
+        .or(ISKUR_KAMU_KOSULU, { referencedTable: "kariyer_ilanlar" })
+        .gte("kariyer_ilanlar.son_basvuru", dun)
+        .limit(200),
     ]);
     setToplamBakilan(y.count != null ? BAKILAN_TABANI.adet + y.count : null);
     setToplamInceleme(n.count ?? null);
@@ -425,7 +531,9 @@ function KariyerUygulamasi() {
       setProfilSatiri({ ...p.data, profil: p.data.profil ? profilDogrula(p.data.profil) : null, sehirler: p.data.sehirler ?? [] });
     }
     setListeHatasi(e.error?.message ?? null);
-    const liste = (e.data ?? [])
+    // The marked rows join the window's rows (see the query)
+    const pencerede = new Set((e.data ?? []).map((r) => r.ilan_id));
+    const liste = [...(e.data ?? []), ...(isaretli.data ?? []).filter((r) => !pencerede.has(r.ilan_id))]
       .map((r) => {
         const ham = r.kariyer_ilanlar as unknown;
         const ilan = ilanNormalle(ham);
@@ -435,6 +543,21 @@ function KariyerUygulamasi() {
       .filter((x) => (kalanGun(x.ilan?.son_basvuru) ?? 0) >= 0);
     // A failed lookup only loses the ordering below; the list itself stands
     const metinsiz = new Set(((m.data ?? []) as { id: string }[]).map((r) => r.id));
+    const okunmayan = new Set(((o.data ?? []) as { id: string }[]).map((r) => r.id));
+    // Hidden "ele" ads brought back as "Okunamadı" cards: the text was not read and the
+    // title is only the employer's name, so nothing settled them. Not a title-rule or
+    // filter row, not one scored together with a read copy, and not beside a listed card
+    // of the same announcement.
+    const adsizlar = (oe.data ?? [])
+      .map((r) => ({ ...(r as Omit<Eslesme, "ilan">), ilan: ilanNormalle(r.kariyer_ilanlar as unknown) }))
+      .filter(
+        (x) =>
+          (kalanGun(x.ilan?.son_basvuru) ?? 0) >= 0 &&
+          okunmadanPuanli(x, okunmayan) &&
+          yalnizKurumAdi(x.ilan) &&
+          okunanKararVerebilirMi({ gerekce: x.gerekce, kaynak: x.ilan?.kaynak ?? "", baslik: x.ilan?.baslik ?? "" }) &&
+          !liste.some((y) => ayniDuyuruMu(kopyaBilgisi(x), kopyaBilgisi(y)))
+      );
     // The main list leaves "ele" out, so a read copy that eliminated the announcement is
     // fetched for the days of the title-only copies shown (MSB uzman erbaş, 13.12.2026)
     const gunler = [...new Set(liste.filter((x) => metinsiz.has(x.ilan_id)).map((x) => x.ilan?.son_basvuru?.slice(0, 10)).filter((g): g is string => !!g))];
@@ -456,7 +579,7 @@ function KariyerUygulamasi() {
           supabase
             .from("kariyer_eslesmeler")
             .select(
-              "ilan_id, puan, gerekce, uyusan, uyusmayan, karar, geri_bildirim, geri_bildirim_notu, risk, uyarilar, basvuru_durumu, basvuru_ts, basvuru_hatirlatma, degerlendirildi, olcum, kariyer_ilanlar!inner(baslik, sirket, sehir, url, kaynak, son_basvuru, kaldirildi)"
+              "ilan_id, puan, gerekce, uyusan, uyusmayan, karar, geri_bildirim, geri_bildirim_notu, risk, uyarilar, basvuru_durumu, basvuru_ts, basvuru_hatirlatma, degerlendirildi, olcum, kariyer_ilanlar!inner(baslik, sirket, sehir, url, kaynak, son_basvuru, kaldirildi, bit:ham->>bitTarih)"
             )
             .eq("karar", "ele")
             .in("ilan_id", adaylar)
@@ -474,7 +597,7 @@ function KariyerUygulamasi() {
             // Only a verdict on the text itself may speak: not a title-rule or filter row
             // (lib/kariyer.ts okunanKararVerebilirMi), and not a copy scored from its title.
             // The others still count for the hands-off check, through gunun.
-            .filter((x) => okunanKararVerebilirMi({ gerekce: x.gerekce, kaynak: x.ilan?.kaynak ?? "", baslik: x.ilan?.baslik ?? "" }) && !basliktanAday.has(x.ilan_id));
+            .filter((x) => okunanKararVerebilirMi({ gerekce: x.gerekce, kaynak: x.ilan?.kaynak ?? "", baslik: x.ilan?.baslik ?? "" }) && !basliktanAday.has(x.ilan_id) && !okunmayan.has(x.ilan_id));
           // Only the days of these copies matter to the check (every rule needs the same day)
           const eleGunleri = new Set(eleler.map((x) => x.ilan?.son_basvuru?.slice(0, 10)));
           gunun = tumGun.filter((a) => eleGunleri.has(a.son_basvuru?.slice(0, 10)));
@@ -482,8 +605,9 @@ function KariyerUygulamasi() {
       }
     }
     // Set together, so a title-only card is never drawn before its read copy arrives
-    setEslesmeler(liste);
+    setEslesmeler([...liste, ...adsizlar]);
     setMetinsizler(metinsiz);
+    setOkunmayanlar(okunmayan);
     setEleKopyalar(eleler);
     setGunIlanlari(gunun);
     const son = t.data?.[0];
@@ -503,7 +627,7 @@ function KariyerUygulamasi() {
     const { data } = await supabase
       .from("kariyer_eslesmeler")
       .select(
-        "ilan_id, puan, gerekce, uyusan, uyusmayan, karar, geri_bildirim, geri_bildirim_notu, risk, uyarilar, basvuru_durumu, basvuru_ts, basvuru_hatirlatma, degerlendirildi, olcum, kariyer_ilanlar!inner(baslik, sirket, sehir, url, kaynak, son_basvuru, kaldirildi)"
+        "ilan_id, puan, gerekce, uyusan, uyusmayan, karar, geri_bildirim, geri_bildirim_notu, risk, uyarilar, basvuru_durumu, basvuru_ts, basvuru_hatirlatma, degerlendirildi, olcum, kariyer_ilanlar!inner(baslik, sirket, sehir, url, kaynak, son_basvuru, kaldirildi, bit:ham->>bitTarih)"
       )
       .not("kariyer_ilanlar.kaynak", "in", OZEL_KAYNAK_LISTESI)
       .or(ISKUR_KAMU_KOSULU, { referencedTable: "kariyer_ilanlar" })
@@ -522,7 +646,7 @@ function KariyerUygulamasi() {
     const { data } = await supabase
       .from("kariyer_eslesmeler")
       .select(
-        "ilan_id, puan, gerekce, uyusan, uyusmayan, karar, geri_bildirim, geri_bildirim_notu, risk, uyarilar, basvuru_durumu, basvuru_ts, basvuru_hatirlatma, degerlendirildi, olcum, kariyer_ilanlar(baslik, sirket, sehir, url, kaynak, son_basvuru, kaldirildi)"
+        "ilan_id, puan, gerekce, uyusan, uyusmayan, karar, geri_bildirim, geri_bildirim_notu, risk, uyarilar, basvuru_durumu, basvuru_ts, basvuru_hatirlatma, degerlendirildi, olcum, kariyer_ilanlar(baslik, sirket, sehir, url, kaynak, son_basvuru, kaldirildi, bit:ham->>bitTarih)"
       )
       .not("basvuru_durumu", "is", null)
       .order("basvuru_guncelleme", { ascending: false })
@@ -549,6 +673,29 @@ function KariyerUygulamasi() {
   const etkinSekme: Sekme = profilBos ? "profil" : sekme;
 
   /**
+   * When each announcement was first found: the oldest time among its listed copies
+   * (bulunma), taken on the whole list (before the filters). "Yeni", "… bulundu",
+   * "Son 24 saat" and the count since her last visit read this, so a re-scored old ad is
+   * not new again; degerlendirildi only orders the query. The surfaced "ele" rows stand
+   * alone, as on the cards. `duyurular` holds one entry per announcement of the list's
+   * visible rows that is not past its closing hour; a card that a read "ele" copy hides is
+   * still counted.
+   */
+  const ilkBulunma = useMemo(() => {
+    const idyeGore = new Map<string, string>();
+    const duyurular: string[] = [];
+    const tekler = eslesmeler.filter((e) => e.karar === "ele").map((e) => [e]);
+    for (const grup of [...duyuruGruplari(eslesmeler.filter((e) => e.karar !== "ele"), kopyaBilgisi), ...tekler]) {
+      const ilk = enEski(grup.map(bulunma)) ?? bulunma(grup[0]);
+      for (const e of grup) idyeGore.set(e.ilan_id, ilk);
+      // Past its closing hour the card is not listed (gruplar), so it is not counted as new
+      const son = grup.reduce<string | null>((s, x) => erkenSon(s, x.ilan?.son), null);
+      if ((kalanGun(son) ?? 0) >= 0) duyurular.push(ilk);
+    }
+    return { idyeGore, duyurular };
+  }, [eslesmeler]);
+
+  /**
    * Şehir süzgeci: ilanın konumunda tanınan il varsa ona göre; il tanınmıyorsa
    * ("Sincan", "Türkiye") gizlenmez — sert filtredeki ilkeyle aynı, süzgeç
    * belirsiz olanı saklamasın.
@@ -557,21 +704,23 @@ function KariyerUygulamasi() {
     const istenen = secilenSehirler.map(sadelestir);
     const esik = yuklenmeZamani - 24 * 3600_000;
     return eslesmeler.filter((e) => {
-      if (son24 && new Date(e.degerlendirildi).getTime() < esik) return false;
+      if (son24 && zaman(ilkBulunma.idyeGore.get(e.ilan_id) ?? bulunma(e)) < esik) return false;
       if (!istenen.length) return true;
       const iller = konumdakiIller(e.ilan?.sehir ?? "");
       return !iller.length || iller.some((il) => istenen.includes(il));
     });
-  }, [eslesmeler, secilenSehirler, son24, yuklenmeZamani]);
+  }, [eslesmeler, secilenSehirler, son24, yuklenmeZamani, ilkBulunma]);
 
   const eleIdleri = useMemo(() => new Set(eleKopyalar.map((e) => e.ilan_id)), [eleKopyalar]);
 
   const gruplar = useMemo(() => {
-    const g: Record<Karar, Eslesme[]> = { bildir: [], ozet: [], listele: [], ele: [] };
+    const g: Record<Bolum, Eslesme[]> = { bildir: [], ozet: [], okunmadi: [], listele: [], ele: [] };
     // Copies of one announcement from several official sites become one card
-    // (lib/kariyer.ts duyuruGruplari). The card is the copy she marked applied or liked,
-    // else a copy whose text was read, else the best-rated one; a copy she called "not for
-    // me" stands for the group only when every copy was. A title-only copy never speaks
+    // (lib/kariyer.ts duyuruGruplari). The card is the copy she marked: applied first, then
+    // liked, then "not for me" (her mark sits on one copy and speaks for the announcement,
+    // as in the worker; before 15.12.2026 a "not for me" copy went last and the card
+    // reopened with a sister copy). Else a copy whose text was read, else the best-rated
+    // one. A title-only or unread copy never speaks
     // over a read one: when the read copy eliminated the announcement (eleKopyalar), the
     // card goes with it to "ele", which this list does not show. That happens only when the
     // grouping is unambiguous (lib/kariyer.ts okunanKopyaSozSahibiMi); otherwise the "ele"
@@ -579,8 +728,10 @@ function KariyerUygulamasi() {
     // none is lost.
     const oncelik = (e: Eslesme) => [
       e.basvuru_durumu ? 0 : 1,
-      e.geri_bildirim === "ilgilenmedim" ? 2 : e.geri_bildirim ? 0 : 1,
-      metinsizler.has(e.ilan_id) ? 1 : 0,
+      // A copy she un-marked on this visit keeps leading, so the open card does not swap
+      // its copy (and its key) under her finger
+      e.geri_bildirim === "ilgilendim" ? 0 : e.geri_bildirim ? 1 : birakilan.has(e.ilan_id) ? 2 : 3,
+      metinsizler.has(e.ilan_id) || okunmayanlar.has(e.ilan_id) ? 1 : 0,
       KARAR_SIRASI.indexOf(e.karar),
       -e.puan,
     ];
@@ -590,22 +741,20 @@ function KariyerUygulamasi() {
       for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return x[i] - y[i];
       return 0;
     };
-    const bilgi = (e: Eslesme) => ({
-      kaynak: e.ilan?.kaynak ?? "",
-      baslik: e.ilan?.baslik ?? "",
-      sirket: e.ilan?.sirket ?? null,
-      son_basvuru: e.ilan?.son_basvuru ?? null,
-    });
+    const bilgi = kopyaBilgisi;
     const eleMi = (e: Eslesme) => eleIdleri.has(e.ilan_id);
+    // Without the surfaced "ele" rows (getir: adsizlar): those are cards of their own
+    const asil = eslesmeler.filter((e) => e.karar !== "ele");
+    const okunmadiMi = (e: Eslesme) => okunmadanPuanli(e, okunmayanlar);
     // Whether an "ele" copy may speak for a card is judged on the whole list plus every
     // stored ad of those days (gunIlanlari: "ele", filtered, older or unscored copies too),
     // before the city and 24-hour filters, so nothing hidden from the list can lift the
     // hands-off rule. Kept per "ele" copy: the ids of the other members of its group.
     const eleGrubu = new Map<string, Set<string>>();
     const ogeler = new Map<string, DuyuruBilgisi>();
-    for (const e of [...eslesmeler, ...eleKopyalar]) ogeler.set(e.ilan_id, bilgi(e));
+    for (const e of [...asil, ...eleKopyalar]) ogeler.set(e.ilan_id, bilgi(e));
     for (const a of gunIlanlari) if (!ogeler.has(a.id)) ogeler.set(a.id, a);
-    const listede = new Set(eslesmeler.map((e) => e.ilan_id));
+    const listede = new Set(asil.map((e) => e.ilan_id));
     const ogeBilgisi = (id: string) => ogeler.get(id)!;
     const tumGruplar = duyuruGruplari([...ogeler.keys()], ogeBilgisi);
     for (const grup of tumGruplar) {
@@ -616,52 +765,73 @@ function KariyerUygulamasi() {
       for (const id of eleler) eleGrubu.set(id, uyeler);
     }
     // The "ele" copies go last: they only join groups, the list's own grouping comes first
-    const kartlar = duyuruGruplari([...suzulmus, ...eleKopyalar.filter((e) => eleGrubu.has(e.ilan_id))], bilgi)
+    // The whole list is folded and the filters then pick cards, not copies: a card keeps
+    // her mark, its closing hour and its age whichever copy the city or 24-hour filter hides
+    const gecen = new Set(suzulmus.map((e) => e.ilan_id));
+    const kartlar = duyuruGruplari([...asil, ...eleKopyalar.filter((e) => eleGrubu.has(e.ilan_id))], bilgi)
+      .filter((grup) => grup.some((x) => gecen.has(x.ilan_id)))
       .map((grup) => {
         const gorunen = grup.filter((x) => !eleMi(x));
         // An "ele" copy stays only beside a title-only copy, and only in the group it was
-        // judged in (the filtered list may group differently)
+        // judged in (the judged grouping also holds the days' other stored ads and every
+        // "ele" copy, so the card's group may differ)
         const gecerli = gorunen.some((x) => metinsizler.has(x.ilan_id));
         return grup.filter((x) => !eleMi(x) || (gecerli && gorunen.every((u) => eleGrubu.get(x.ilan_id)?.has(u.ilan_id))));
       })
       // A group of "ele" copies alone was never a card of this list
       .filter((grup) => grup.some((x) => !eleMi(x)))
-      .map((grup) => {
+      .map((grup): Eslesme => {
         const [ana, ...diger] = [...grup].sort(once);
-        if (!diger.length) return ana;
+        // No copy of the announcement was read: its score is a guess from the title
+        const okunmadi = grup.every(okunmadiMi);
+        const bulundu = enEski(grup.map((x) => ilkBulunma.idyeGore.get(x.ilan_id)).filter((t): t is string => !!t)) ?? bulunma(ana);
+        if (!diger.length) return { ...ana, okunmadi, bulundu };
         // The best-rated copy speaks for the group, but the links open the site that serves
         // her best; an "ele" copy is never one of them (its card is hidden anyway when it leads)
         const baglanti = grup.filter((x) => !eleMi(x));
         const acilan = acilacakKopya(baglanti.map((x) => x.ilan)) ?? ana.ilan;
+        // Only the Kariyer Kapısı copy knows the closing hour: the earliest deadline of the group
+        const son = grup.reduce<string | null>((s, x) => erkenSon(s, x.ilan?.son), null);
         return {
           ...ana,
-          ilan: { ...ana.ilan, kaynak: acilan.kaynak, url: acilan.url },
+          okunmadi,
+          bulundu,
+          ilan: { ...ana.ilan, son, kaynak: acilan.kaynak, url: acilan.url },
           kopyalar: baglanti.filter((x) => x.ilan !== acilan).map((x) => ({ kaynak: x.ilan.kaynak, url: x.ilan.url })),
         };
-      });
-    for (const e of kartlar) g[e.karar]?.push(e);
+      })
+      // A card past its closing hour leaves the list the same day
+      .filter((e) => (kalanGun(e.ilan?.son) ?? 0) >= 0);
+    for (const e of kartlar) g[e.okunmadi && e.karar !== "ele" ? "okunmadi" : e.karar]?.push(e);
+    // The surfaced "ele" rows: cards of their own, after the filters
+    for (const e of suzulmus) if (e.karar === "ele") g.okunmadi.push({ ...e, okunmadi: true, bulundu: ilkBulunma.idyeGore.get(e.ilan_id) ?? bulunma(e) });
     // Inside each group: deadline within three days first (a 60 closing tomorrow must not
     // sit under a 70 with three weeks left), then by score
     const acil = (e: Eslesme) => {
-      const k = kalanGun(e.ilan?.son_basvuru);
+      const k = kalanGun(e.ilan?.son);
       return k !== null && k >= 0 && k <= 3 ? 0 : 1;
     };
-    for (const k of SIRA) g[k].sort((a, b) => acil(a) - acil(b) || b.puan - a.puan);
+    for (const k of BOLUM_SIRASI) g[k].sort((a, b) => acil(a) - acil(b) || b.puan - a.puan);
+    // An unread card's score is a guess: by deadline alone
+    g.okunmadi.sort((a, b) => (kalanGun(a.ilan?.son) ?? 999) - (kalanGun(b.ilan?.son) ?? 999));
     return g;
-  }, [suzulmus, eslesmeler, eleKopyalar, gunIlanlari, eleIdleri, metinsizler]);
+  }, [suzulmus, eslesmeler, eleKopyalar, gunIlanlari, eleIdleri, metinsizler, okunmayanlar, ilkBulunma, birakilan]);
 
-  const ziyarettenBeriYeni = useMemo(
-    () => (sonZiyaret ? eslesmeler.filter((e) => e.degerlendirildi > sonZiyaret).length : 0),
-    [eslesmeler, sonZiyaret]
-  );
+  const ziyarettenBeriYeni = useMemo(() => {
+    if (!sonZiyaret) return 0;
+    const sinir = zaman(sonZiyaret);
+    return ilkBulunma.duyurular.filter((t) => zaman(t) > sinir).length;
+  }, [ilkBulunma, sonZiyaret]);
 
   /**
-   * gb = null: geri al. Not yalnızca "ilgilenmedim"de anlamlı; kartın içindeki
-   * panelden geliyor (sebep çipleri + serbest metin). Sebep modele olumsuz
-   * örnek olarak gidiyor — tek kelime bile puanlamayı keskinleştiriyor.
+   * gb = null: geri al. Not yalnızca "ilgilenmedim"de anlamlı; kartın açılan
+   * kısmından geliyor (tek sebep çipi ya da serbest metin; işaret sebepsiz de
+   * kaydedilir, sebep sonradan eklenir). Sebep modele olumsuz örnek olarak
+   * gidiyor — tek kelime bile puanlamayı keskinleştiriyor.
    */
   const geriBildir = async (e: Eslesme, gb: GeriBildirim | null, not: string | null = null) => {
     const yeni = gb;
+    if (!gb && e.geri_bildirim) setBirakilan((b) => new Set(b).add(e.ilan_id));
     setEslesmeler((l) =>
       l.map((x) => (x.ilan_id === e.ilan_id ? { ...x, geri_bildirim: yeni, geri_bildirim_notu: yeni === "ilgilenmedim" ? not : null } : x))
     );
@@ -930,7 +1100,7 @@ function TumuEkrani({ liste, onGeri }: { liste: Eslesme[] | null; onGeri: () => 
       </p>
       <div className="divide-y divide-white/[0.06] overflow-hidden rounded-2xl bg-[var(--k-card)] ring-1 ring-[var(--k-hair)]">
         {liste.map((e) => {
-          const gecti = (kalanGun(e.ilan?.son_basvuru) ?? 0) < 0;
+          const gecti = (kalanGun(e.ilan?.son) ?? 0) < 0;
           const kalkti = !!e.ilan?.kaldirildi;
           const elendi = e.karar === "ele";
           return (
@@ -1110,7 +1280,7 @@ function EslesmeEkrani({
   son24,
   onSuzgec,
 }: {
-  gruplar: Record<Karar, Eslesme[]>;
+  gruplar: Record<Bolum, Eslesme[]>;
   sonTarama: Tarama | null;
   profilBos: boolean;
   onGeriBildir: (e: Eslesme, gb: GeriBildirim | null, not?: string | null) => void;
@@ -1129,7 +1299,7 @@ function EslesmeEkrani({
   son24: boolean;
   onSuzgec: (sehirler: string[], son24: boolean) => void;
 }) {
-  const toplam = SIRA.reduce((n, k) => n + gruplar[k].length, 0);
+  const toplam = BOLUM_SIRASI.reduce((n, k) => n + gruplar[k].length, 0);
   // One failed attempt is not a delay: government servers hiccup and the next hourly run retries.
   // A site counts only once it is past its own interval (bayat); the panel still lists the failure.
   const sorunlu = kaynaklar.filter((k) => k.bayat);
@@ -1299,7 +1469,7 @@ function EslesmeEkrani({
           </div>
         )
       ) : (
-        SIRA.map((k) => {
+        BOLUM_SIRASI.map((k) => {
           const liste = gruplar[k];
           if (!liste.length) return null;
           const katlanir = k === "listele";
@@ -1307,7 +1477,7 @@ function EslesmeEkrani({
           const listeId = `kariyer-grup-${k}`;
           const baslik = (
             <span className="flex items-center gap-2">
-              <span className="text-[14px] font-semibold text-[var(--k-t1)]">{GRUP[k].etiket}</span>
+              <span className="text-[14px] font-semibold text-[var(--k-t1)]">{bolumBilgisi(k).etiket}</span>
               <span className="grid h-5 min-w-5 place-items-center rounded-full bg-white/[0.10] px-1.5 text-[11.5px] tabular-nums text-[var(--k-t2)]">
                 {liste.length}
               </span>
@@ -1327,7 +1497,7 @@ function EslesmeEkrani({
                     >
                       <span className="min-w-0 flex-1">
                         {baslik}
-                        <span className="mt-0.5 block text-[12px] font-normal text-[var(--k-t2)]">{GRUP[k].aciklama}</span>
+                        <span className="mt-0.5 block text-[12px] font-normal text-[var(--k-t2)]">{bolumBilgisi(k).aciklama}</span>
                       </span>
                       <ChevronDown
                         size={16}
@@ -1352,13 +1522,13 @@ function EslesmeEkrani({
               ) : (
                 <>
                   <h2>{baslik}</h2>
-                  <p className="mt-0.5 text-[12px] text-[var(--k-t2)]">{GRUP[k].aciklama}</p>
+                  <p className="mt-0.5 text-[12px] text-[var(--k-t2)]">{bolumBilgisi(k).aciklama}</p>
                 </>
               )}
               {acik && (
                 <div id={listeId} className="mt-2 space-y-2">
                   {liste.map((e) => (
-                    <EslesmeKarti key={e.ilan_id} e={e} onGeriBildir={onGeriBildir} onBasvuru={onBasvuru} yeni={!!sonZiyaret && e.degerlendirildi > sonZiyaret} />
+                    <EslesmeKarti key={e.ilan_id} e={e} onGeriBildir={onGeriBildir} onBasvuru={onBasvuru} yeni={!!sonZiyaret && zaman(e.bulundu ?? bulunma(e)) > zaman(sonZiyaret)} />
                   ))}
                 </div>
               )}
@@ -1391,8 +1561,45 @@ function EslesmeEkrani({
 const SEBEPLER = ["Alanım değil", "Şartları taşımıyorum", "Şehir / mesafe", "Maaş düşük"] as const;
 
 /** Eşleşme var mı — süzgeç satırı boş listede de görünsün ama hiç eşleşme yokken görünmesin */
-const eslesmeVarMi = (g: Record<Karar, Eslesme[]>) => SIRA.some((k) => g[k].length > 0);
+const eslesmeVarMi = (g: Record<Bolum, Eslesme[]>) => BOLUM_SIRASI.some((k) => g[k].length > 0);
 
+/** "18 Aralık Cuma" for a deadline or exam day ("4 Ocak 2028 Salı" outside this year) */
+const uzunGun = (gun: string) =>
+  new Date(`${gun.slice(0, 10)}T12:00:00Z`).toLocaleDateString("tr-TR", {
+    day: "numeric",
+    month: "long",
+    weekday: "long",
+    ...(gun.slice(0, 4) !== String(new Date().getFullYear()) ? { year: "numeric" as const } : {}),
+    timeZone: "UTC",
+  });
+
+/** Score tile per verdict: the fill says how well the ad fits (the tier's name is not printed on the face) */
+const KARO_STIL: Record<Karar, string> = {
+  bildir: "bg-[var(--accent-lighter)] font-bold text-[var(--background)]",
+  ozet: "bg-[rgb(var(--accent-rgb)/0.12)] font-bold text-[var(--accent-lighter)] ring-1 ring-inset ring-[rgb(var(--accent-rgb)/0.55)]",
+  listele: "bg-[var(--k-chip)] font-semibold text-[var(--k-t2)] ring-1 ring-inset ring-[var(--k-hair)]",
+  ele: "font-medium text-[var(--k-t3)] ring-1 ring-inset ring-white/[0.12]",
+};
+/** Tile of a card that no longer asks for attention ("Bana uymaz", past its deadline) */
+const KARO_SESSIZ = "font-medium text-[var(--k-t3)] ring-1 ring-inset ring-white/[0.12]";
+
+/** One of the three marks under an opened card; they share one segmented control */
+const ISARET_DUGMESI = `flex h-full min-w-0 flex-1 @max-[340px]:flex-auto @max-[320px]:[&>svg]:hidden enabled:cursor-pointer items-center justify-center gap-1 border-l border-white/[0.12] px-1 text-[13px] transition-colors first:rounded-l-xl first:border-l-0 last:rounded-r-xl focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[rgb(var(--accent-rgb)/0.7)]`;
+const isaretSinifi = (basili: boolean, kilitli = false) =>
+  `${ISARET_DUGMESI} ${
+    basili
+      ? "bg-[rgb(var(--accent-rgb)/0.18)] font-semibold text-[var(--accent-lighter)]"
+      : kilitli
+        ? "cursor-not-allowed font-medium text-[var(--k-t3)] opacity-60"
+        : "font-medium text-[var(--k-t1)] hover:bg-[var(--k-chip-hover)]"
+  }`;
+
+/**
+ * One ad. Closed, it is three lines: the post she can apply to with the deadline, who and
+ * where, and one status line (the single most important thing about the ad). The score
+ * tile on the left says how well it fits. Tapping the face opens the actions (always in
+ * the same place, right under the face) and, below them, the reasoning and the details.
+ */
 function EslesmeKarti({
   e,
   onGeriBildir,
@@ -1404,390 +1611,513 @@ function EslesmeKarti({
   onBasvuru: (e: Eslesme, basvurdu: boolean) => void;
   yeni?: boolean;
 }) {
-  const sonuk = e.geri_bildirim === "ilgilenmedim";
-  const basvurdu = !!e.basvuru_durumu;
-  // "İlgilenmedim" iki adım: önce sebep paneli açılır, kaydedince işaretlenir.
-  // Kaydetmeden kapatırsa hiçbir şey değişmez — yanlışlıkla basılan tuş kayıt olmasın.
-  const [panelAcik, setPanelAcik] = useState(false);
-  const [secili, setSecili] = useState<string[]>([]);
+  const [acik, setAcik] = useState(false);
+  // "Başka…": the free-text reason under "Bana uymaz"
+  const [yaziyor, setYaziyor] = useState(false);
   const [metin, setMetin] = useState("");
-  // Details (full reason, tags, source) open from the "why it fits" row
-  const [gerekceAcik, setGerekceAcik] = useState(false);
   const ayrintiId = useId();
-  const panelBaslik = useRef<HTMLParagraphElement>(null);
-  const uymazDugme = useRef<HTMLButtonElement>(null);
-  const basvuruDugme = useRef<HTMLButtonElement>(null);
-  const geriAlDugme = useRef<HTMLButtonElement>(null);
-  /** Where focus lands after the card swaps between its full and folded forms (the old button unmounts) */
-  const odakHedefi = useRef<"geriAl" | "uymaz" | "basvuru" | null>(null);
-  const katli = sonuk && !basvurdu;
+  const kart = useRef<HTMLElement>(null);
+  const yuz = useRef<HTMLButtonElement>(null);
+  const girdi = useRef<HTMLInputElement>(null);
 
-  // Move focus into the reason panel when it opens
+  // An opened card that runs past the bottom of the screen is brought into view
   useEffect(() => {
-    if (panelAcik) panelBaslik.current?.focus();
-  }, [panelAcik]);
+    if (!acik) return;
+    const yumusak = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    kart.current?.scrollIntoView({ block: "nearest", behavior: yumusak ? "smooth" : "auto" });
+  }, [acik]);
 
   useEffect(() => {
-    const hedef = odakHedefi.current;
-    if (!hedef) return;
-    odakHedefi.current = null;
-    (hedef === "geriAl" ? geriAlDugme : hedef === "uymaz" ? uymazDugme : basvuruDugme).current?.focus();
-  }, [katli]);
+    if (yaziyor) girdi.current?.focus();
+  }, [yaziyor]);
 
-  const ilgilenmedimTikla = () => {
-    if (sonuk) {
-      odakHedefi.current = "uymaz";
-      onGeriBildir(e, null); // geri al
+  const basvurdu = !!e.basvuru_durumu;
+  // "Başvurdum" also stores "ilgilendim" (basvuruDegistir): an applied card shows that one mark only
+  const ilgi = e.geri_bildirim === "ilgilendim" && !basvurdu;
+  const uymaz = e.geri_bildirim === "ilgilenmedim" && !basvurdu;
+  const not = uymaz ? e.geri_bildirim_notu : null;
+  // A stored reason that is not one of the chips (typed, or several chips of the older panel)
+  const serbest = !!not && !(SEBEPLER as readonly string[]).includes(not);
+  const kritik = e.risk === "kritik";
+  const orta = !!e.risk && !kritik;
+  const okunmadi = !!e.okunmadi;
+  const kalan = kalanGun(e.ilan.son);
+  const saat = sonSaati(e.ilan.son);
+  const gecti = kalan !== null && kalan < 0;
+  const sessiz = uymaz || (gecti && !basvurdu) || (e.karar === "ele" && !okunmadi);
+
+  const kapat = () => {
+    setAcik(false);
+    setYaziyor(false);
+    yuz.current?.focus();
+  };
+  /** One mark at a time: pressing the pressed one takes it back */
+  const isaretle = (gb: GeriBildirim) => {
+    setYaziyor(false);
+    onGeriBildir(e, e.geri_bildirim === gb ? null : gb);
+  };
+  /** A reason is optional; picking one is the last step, so the card closes */
+  const sebepSec = (sebep: string) => {
+    setYaziyor(false);
+    if (not === sebep) {
+      onGeriBildir(e, "ilgilenmedim", null);
       return;
     }
-    setPanelAcik((a) => !a);
+    onGeriBildir(e, "ilgilenmedim", sebep);
+    kapat();
   };
-  const kaydet = () => {
-    const not = [...secili, metin.trim()].filter(Boolean).join(", ") || null;
-    odakHedefi.current = "geriAl";
-    onGeriBildir(e, "ilgilenmedim", not);
-    setPanelAcik(false);
-    setSecili([]);
-    setMetin("");
-  };
-  const vazgec = () => {
-    setPanelAcik(false);
-    uymazDugme.current?.focus();
+  /** An empty "Kaydet" only takes back a typed reason; a picked chip stays */
+  const baskaKaydet = () => {
+    const yazi = metin.trim();
+    if (yazi || serbest) onGeriBildir(e, "ilgilenmedim", yazi || null);
+    kapat();
   };
 
-  const kritik = e.risk === "kritik";
-
-  // "Bana uymaz" marked: fold to one quiet row in place. The ad link, "Başvurdum" and a critical
-  // warning stay; "Geri al" restores the full card (and with it "İlgimi çekti").
-  if (katli) {
-    return (
-      <article className={`flex items-center gap-2 rounded-2xl bg-black/[0.06] p-3 ring-1 ${kritik ? "ring-rose-300/25" : "ring-[var(--k-hair)]"}`}>
-        <div className="min-w-0 flex-1">
-          <h3 className="text-[13.5px] text-[var(--k-t2)]">
-            {e.ilan.url ? (
-              <a href={e.ilan.url} target="_blank" rel="noopener noreferrer" className={`block truncate rounded-sm hover:text-[var(--accent-light)] ${ODAK}`}>
-                {e.ilan.baslik}
-                <span className="sr-only"> (yeni sekmede açılır)</span>
-              </a>
-            ) : (
-              <span className="block truncate">{e.ilan.baslik}</span>
-            )}
-          </h3>
-          <p className="truncate text-[12px] text-[var(--k-t2)]">
-            {kritik && (
-              <span className="text-rose-200">
-                <TriangleAlert size={11} className="-mt-0.5 inline" aria-hidden /> Güvenilir görünmüyor ·{" "}
-              </span>
-            )}
-            Uymaz dedin{e.geri_bildirim_notu ? ` · ${e.geri_bildirim_notu}` : ""}
-          </p>
-        </div>
-        <button
-          ref={basvuruDugme}
-          type="button"
-          onClick={() => {
-            odakHedefi.current = "basvuru";
-            onBasvuru(e, true);
-          }}
-          aria-label={`${e.ilan.baslik}: başvurdum olarak işaretle`}
-          className={`h-10 flex-shrink-0 rounded-xl bg-[var(--accent)]/12 px-3 text-[13px] text-[var(--accent-light)] transition-colors hover:bg-[var(--accent)]/20 ${ODAK}`}
-        >
-          Başvurdum
-        </button>
-        <button
-          ref={geriAlDugme}
-          type="button"
-          onClick={ilgilenmedimTikla}
-          aria-label={`${e.ilan.baslik}: “Bana uymaz” işaretini geri al`}
-          className={`h-10 flex-shrink-0 rounded-xl bg-white/[0.06] px-3 text-[13px] text-[var(--k-t2)] transition-colors hover:bg-white/[0.10] hover:text-[var(--k-t1)] ${ODAK}`}
-        >
-          Geri al
-        </button>
-      </article>
-    );
-  }
-
-  const kalan = kalanGun(e.ilan.son_basvuru);
   // Prompt v2 fields; empty for ads scored before it
   const ek = ekDogrula(e.olcum?.ek) ?? {};
   const { kadro, sart } = kadroAyir(ek.uygunKadro);
   const { sirket, sehir } = e.ilan;
-  // With the post as headline and no institution stored (İŞKUR Kamu), the official title says who is hiring
-  const kurum = sirket ? okunurYazim(sirket) : kadro ? okunurYazim(e.ilan.baslik) : "";
-  const il = sehir ? okunurYazim(sehir) : "";
+  const kaynak = kaynakEtiketi(e.ilan.kaynak);
+  // İŞKUR Kurum Dışı titles end with the employer ("Post — Employer"), which has its own line
+  const parcalar = e.ilan.baslik.split(" — ");
+  const resmiAd = sirket && parcalar.length > 1 && sadelestir(parcalar[parcalar.length - 1]) === sadelestir(sirket) ? parcalar.slice(0, -1).join(" — ") : e.ilan.baslik;
   // The post she can apply to is the headline; announcement titles rarely name it
-  const baslik = kadro ?? kisaBaslik(e.ilan.baslik, sirket);
-  const uyan = e.uyusan.join(", ");
+  const baslik = (okunmadi ? null : kadro) ?? kisaBaslik(resmiAd, sirket);
+  // With the post as headline and no institution stored (İŞKUR Kamu), the official title says who is hiring
+  const kurumAdi = sirket ? okunurYazim(sirket) : kadro && !okunmadi ? okunurYazim(e.ilan.baslik) : "";
+  const kurum = kurumAdi && sadelestir(kurumAdi) !== sadelestir(baslik) ? kurumAdi : "";
+  const iller = konumdakiIller(sehir ?? "");
+  const il = !sehir ? "" : iller.length >= 3 ? `${iller.length} şehir` : okunurYazim(sehir);
+  // Who and where; the institution truncates first. A headline that is itself the employer's name needs no "Kurum yazmıyor"
+  const yer = kurum || il || (kurumAdi || yalnizKurumAdi(e.ilan) ? kaynak : `Kurum yazmıyor · ${kaynak}`);
+  const yerIl = kurum && il ? ` · ${il}` : "";
+
+  // Top right: by when. Urgency colours only where the ad is worth the hurry.
+  const acil = (e.karar === "bildir" || e.karar === "ozet" || okunmadi) && !kritik;
+  const SOLUK = "font-medium text-[var(--k-t3)]";
+  const saatEki = saat ? ` ${saat}` : "";
+  const ne: { metin: string; tarih?: string; renk: string; Ikon: typeof Clock | null } | null = basvurdu
+    ? ek.sinavTarihi
+      ? { metin: `Sınav ${kisaGun(ek.sinavTarihi)}`, renk: "font-semibold text-[var(--accent-light)]", Ikon: CalendarDays }
+      : null
+    : kalan === null
+      ? { metin: "Tarih yok", renk: SOLUK, Ikon: Clock }
+      : kalan < 0
+        ? { metin: "Süresi doldu", renk: SOLUK, Ikon: null }
+        : kalan === 0
+          ? { metin: `Bugün${saatEki}`, renk: `font-semibold ${acil ? "text-rose-100" : "text-[var(--k-t2)]"}`, Ikon: Clock }
+          : kalan === 1
+            ? { metin: `Yarın${saatEki}`, renk: `font-semibold ${acil ? "text-amber-200" : "text-[var(--k-t2)]"}`, Ikon: Clock }
+            : kalan <= 6
+              ? {
+                  metin: `${kalan} gün`,
+                  tarih: `${kisaGun(e.ilan.son!)}${saatEki}`,
+                  renk: `font-semibold ${acil && kalan <= 3 ? "text-amber-200" : "text-[var(--k-t2)]"}`,
+                  Ikon: Clock,
+                }
+              : { metin: kisaGun(e.ilan.son!), renk: "font-semibold text-[var(--k-t2)]", Ikon: Clock };
+
+  // The status line says one thing, the first of these that holds
+  const OLUMLU = "font-medium text-[var(--k-t1)] [&>svg:first-child]:text-[var(--accent)]";
+  const SAKIN = "text-[var(--k-t2)]";
+  const durum: { Ikon: typeof Check; renk: string; metin: string } = basvurdu
+    ? {
+        Ikon: CircleCheckBig,
+        renk: "font-medium text-[var(--accent-light)]",
+        metin: `Başvurdun${e.basvuru_ts ? ` · ${new Date(e.basvuru_ts).toLocaleDateString("tr-TR", { day: "numeric", month: "long" })}` : ""}`,
+      }
+    : uymaz
+      ? { Ikon: X, renk: SAKIN, metin: `Bana uymaz dedin${not ? ` · ${not}` : ""}` }
+      : kritik
+        ? { Ikon: ShieldAlert, renk: "font-medium text-rose-100", metin: e.uyarilar[0] ? `Dikkat: ${e.uyarilar[0]}` : "Dikkat: güvenilir görünmüyor" }
+        : okunmadi
+          ? { Ikon: FileQuestion, renk: "font-medium text-amber-200", metin: "Metni okunamadı, puan yok" }
+          : orta
+            ? { Ikon: TriangleAlert, renk: "font-medium text-amber-200", metin: e.uyarilar[0] ? `Şüpheli: ${e.uyarilar[0]}` : "Şüpheli noktalar var" }
+            : e.karar === "listele" || e.karar === "ele"
+              ? { Ikon: X, renk: SAKIN, metin: e.uyusmayan.length ? e.uyusmayan.join(" · ") : "Şartlar sana uymuyor" }
+              : sart
+                ? { Ikon: Check, renk: OLUMLU, metin: sart }
+                : { Ikon: Check, renk: OLUMLU, metin: e.uyusan.length ? e.uyusan.join(" · ") : "Ayrıntılar" };
+
   const dogrula = ek.dogrula ?? [];
-  const nasil = [ek.basvuruYolu, ek.sinavTarihi ? `sınav ${kisaGun(ek.sinavTarihi)}` : ""].filter(Boolean).join(" · ");
-  // The face carries one line about fit; everything else opens under it
-  const uyari = e.uyusmayan.length
-    ? `Uymayan: ${e.uyusmayan.join(", ")}`
-    : dogrula.length
-      ? `Başvurmadan önce ${dogrula.length} şeyi kontrol et`
-      : "";
-  const sonGun =
-    kalan === null ? "" : kalan < 0 ? "Süresi geçti" : kalan === 0 ? "Bugün son gün" : kalan === 1 ? "Yarın son gün" : kalan <= 3 ? `Son ${kalan} gün` : `Son gün ${kisaGun(e.ilan.son_basvuru!)}`;
-  const orta = !!e.risk && !kritik;
-  const halka = kritik ? "ring-rose-300/30" : basvurdu ? "ring-[var(--accent)]/25" : "ring-[var(--k-hair)]";
-  const kunye = [kaynakEtiketi(e.ilan.kaynak), `${tarihMetni(e.degerlendirildi)} bulundu`].join(" · ");
-  const satirlar: [string, string][] = [
-    ["Uyan", uyan],
-    ["Uymayan", e.uyusmayan.join(", ")],
-    ["Şart", sart ?? ""],
-    ["Başvuru", nasil],
-    ["Son gün", kalan !== null && kalan >= 0 ? `${kisaGun(e.ilan.son_basvuru!)} · ${kalan === 0 ? "bugün" : `${kalan} gün kaldı`}` : ""],
+  const sonBasvuru =
+    kalan === null
+      ? okunmadi
+        ? "Okunamadı; ilanın kendisine bak"
+        : "İlanda yazmıyor"
+      : `${uzunGun(e.ilan.son!)}${saat ? `, ${saateKadar(saat)}` : ""}${kalan < 0 ? " · süresi doldu" : kalan === 0 ? " · bugün" : kalan >= 7 ? ` · ${kalan} gün kaldı` : ""}`;
+  const bilgiler: [string, string][] = [
+    // Already the status line on most cards
+    ["Şart", sart && durum.metin !== sart ? sart : ""],
+    ["Son başvuru", sonBasvuru],
+    ["Başvuru yolu", ek.basvuruYolu ?? ""],
+    ["Sınav", ek.sinavTarihi ? uzunGun(ek.sinavTarihi) : ""],
     ["Belgeler", ek.belgeler?.join(", ") ?? ""],
+    // The face cuts a long place to one line and names 3+ provinces by count; a bare
+    // province already reads in full there
+    ["Görev yeri", sehir && !(iller.length === 1 && sadelestir(sehir) === iller[0]) ? okunurYazim(sehir) : ""],
   ];
+  const kopyalar = e.kopyalar ?? [];
+  const NOT = "mb-2.5 flex gap-2 rounded-md px-2.5 py-2 text-[13px] font-medium leading-[18px]";
 
   return (
-    // Applied cards differ by ring and button only: a lighter ground washed the small text out
-    <article className={`rounded-2xl bg-[var(--k-card)] p-4 ring-1 ${halka}`}>
-      {/* 1: what she can apply to, and how well it fits */}
-      <div className="flex items-start gap-3">
-        <h3 className="min-w-0 flex-1 break-words text-[15.5px] font-semibold leading-[21px] text-[var(--k-t1)]">
-          {e.ilan.url ? (
-            <a
-              href={e.ilan.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className={`line-clamp-2 rounded-sm transition-colors hover:text-[var(--accent-light)] ${ODAK}`}
-            >
-              {baslik}
-              <span className="sr-only"> (yeni sekmede açılır)</span>
-            </a>
+    <article
+      ref={kart}
+      className="@container scroll-my-2 rounded-2xl bg-[var(--k-card)] ring-1 ring-inset ring-[var(--k-hair)]"
+      onKeyDown={(ev) => {
+        if (ev.key === "Escape" && acik) {
+          ev.stopPropagation();
+          kapat();
+        }
+      }}
+    >
+      <h3>
+        <button
+          ref={yuz}
+          type="button"
+          onClick={() => {
+            setAcik((a) => !a);
+            setYaziyor(false);
+          }}
+          aria-expanded={acik}
+          aria-controls={ayrintiId}
+          className={`grid w-full cursor-pointer grid-cols-[36px_minmax(0,1fr)] gap-x-2.5 rounded-2xl p-3 text-left transition-colors hover:bg-black/[0.05] @min-[560px]:px-3.5 ${ODAK}`}
+        >
+          {/* Does it fit */}
+          {kritik ? (
+            <span className={`grid h-10 w-9 place-items-center rounded-md ${sessiz ? KARO_SESSIZ : "bg-rose-300/[0.10] text-rose-100 ring-1 ring-inset ring-rose-300/35"}`}>
+              <ShieldAlert size={18} aria-hidden />
+              <span className="sr-only">Güvenilir görünmüyor.</span>
+            </span>
+          ) : okunmadi ? (
+            <span className={`grid h-10 w-9 place-items-center rounded-md text-[15px] leading-none ${sessiz ? KARO_SESSIZ : "border border-dashed border-amber-200/60 font-bold text-amber-200"}`}>
+              <span aria-hidden>?</span>
+              <span className="sr-only">Puan yok, metni okunamadı.</span>
+            </span>
           ) : (
-            <span className="line-clamp-2">{baslik}</span>
+            <span className={`grid h-10 w-9 place-items-center rounded-md text-[15px] leading-none tabular-nums ${sessiz ? KARO_SESSIZ : KARO_STIL[e.karar]}`}>
+              <span aria-hidden>{e.puan}</span>
+              <span className="sr-only">
+                Uyum {e.puan}/100, {GRUP[e.karar].etiket.toLocaleLowerCase("tr")}.
+              </span>
+            </span>
           )}
-        </h3>
-        <span className={`flex h-[21px] flex-shrink-0 items-center rounded-md px-1.5 text-[12px] font-semibold tabular-nums ${KARAR_STIL[e.karar]}`}>
-          <span aria-hidden>Uyum {e.puan}</span>
-          <span className="sr-only">Uyum {e.puan}/100</span>
-        </span>
-      </div>
 
-      {/* 2: who and by when; the institution truncates first */}
-      <p className="mt-0.5 flex text-[13px] leading-[19px] text-[var(--k-t2)]">
-        {yeni && <span className="flex-shrink-0 whitespace-pre font-semibold text-[var(--accent-light)]">Yeni · </span>}
-        {(kurum || !il) && <span className="min-w-0 truncate">{kurum || kaynakEtiketi(e.ilan.kaynak)}</span>}
-        {il && <span className="max-w-[40%] flex-shrink-0 truncate whitespace-pre">{kurum ? ` · ${il}` : il}</span>}
-        {sonGun && (
-          <span className={`flex-shrink-0 whitespace-pre ${kalan !== null && kalan <= 3 ? "font-semibold text-amber-200" : ""}`}> · {sonGun}</span>
-        )}
-      </p>
+          <span className="flex min-w-0 flex-col">
+            {/* 1: what she can apply to, and by when */}
+            <span className="flex items-start gap-2.5">
+              <span
+                title={baslik}
+                className={`line-clamp-2 min-w-0 flex-1 break-words text-[15px] leading-5 ${
+                  sessiz ? "font-medium text-[var(--k-t2)]" : e.karar === "bildir" || e.karar === "ozet" || okunmadi ? "font-semibold text-[var(--k-t1)]" : "font-medium text-[var(--k-t1)]"
+                }`}
+              >
+                {yeni && (
+                  <>
+                    <span aria-hidden className="mr-1.5 inline-block h-[7px] w-[7px] rounded-full bg-[var(--accent-light)] align-[2px]" />
+                    <span className="sr-only">Yeni. </span>
+                  </>
+                )}
+                {baslik}
+              </span>
+              {ne && (
+                <span className={`flex flex-shrink-0 items-center gap-1 whitespace-nowrap text-[13px] leading-5 tabular-nums ${sessiz ? SOLUK : ne.renk}`}>
+                  {ne.Ikon && <ne.Ikon size={12} aria-hidden />}
+                  <span>
+                    {ne.metin}
+                    {ne.tarih && <span className="hidden font-normal @min-[560px]:inline"> · {ne.tarih}</span>}
+                  </span>
+                </span>
+              )}
+            </span>
 
-      {kritik && <UyariSeridi risk={e.risk!} uyarilar={e.uyarilar} className="mt-2" />}
+            {/* 2: who and where; the institution truncates first */}
+            <span className="mt-0.5 flex min-w-0 items-center gap-2 text-[13px] leading-[18px] text-[var(--k-t2)]">
+              <span className="flex min-w-0 flex-1">
+                <span className="min-w-0 truncate">{yer}</span>
+                {yerIl && <span className="max-w-[45%] flex-shrink-0 truncate whitespace-pre">{yerIl}</span>}
+              </span>
+              {ilgi && (
+                <span className="flex-shrink-0 text-[var(--accent-light)]">
+                  <Bookmark size={14} fill="currentColor" aria-hidden />
+                  <span className="sr-only">İlgini çekti.</span>
+                </span>
+              )}
+            </span>
 
-      {/* 3: one line about fit, which opens the details */}
-      <button
-        type="button"
-        onClick={() => setGerekceAcik((a) => !a)}
-        aria-expanded={gerekceAcik}
-        aria-controls={ayrintiId}
-        className={`-mx-2 mt-1 flex h-9 w-[calc(100%+1rem)] items-center gap-1.5 rounded-lg px-2 text-left text-[13px] transition-colors hover:bg-white/[0.04] ${ODAK}`}
-      >
-        {uyari || orta ? (
-          <>
-            <TriangleAlert size={14} aria-hidden className="flex-shrink-0 text-amber-200" />
-            <span className="min-w-0 truncate text-amber-200">{orta ? "Şüpheli noktalar var, kontrol et" : uyari}</span>
-          </>
-        ) : (
-          <span className="text-[var(--k-t2)]">Ayrıntılar</span>
-        )}
-        {(uyari || orta) && <span className="sr-only">, ayrıntılar</span>}
-        <ChevronDown
-          size={16}
-          aria-hidden
-          className={`ml-auto flex-shrink-0 text-[var(--k-t2)] transition-transform duration-150 motion-reduce:transition-none ${gerekceAcik ? "rotate-180" : ""}`}
-        />
-      </button>
+            {/* 3: one status line */}
+            <span className={`mt-1 flex min-w-0 items-center gap-1.5 text-[13px] leading-[18px] ${durum.renk}`}>
+              <durum.Ikon size={14} aria-hidden className="flex-shrink-0" />
+              <span className="min-w-0 flex-1 truncate">{durum.metin}</span>
+              <ChevronDown
+                size={14}
+                aria-hidden
+                className={`flex-shrink-0 text-[var(--k-t3)] transition-transform duration-150 motion-reduce:transition-none ${acik ? "rotate-180" : ""}`}
+              />
+            </span>
+          </span>
+        </button>
+      </h3>
 
-      {gerekceAcik && (
-        <div id={ayrintiId} className="mb-3 mt-1 space-y-2.5 rounded-xl bg-[var(--k-card-open)] p-3 text-[13px] leading-5 text-[var(--k-t2)]">
-          {e.gerekce && <p className="text-[var(--k-t1)]">{e.gerekce}</p>}
-          {dogrula.length > 0 && (
-            <div className="text-amber-200">
-              {/* Already the line above when nothing is missing */}
-              {(e.uyusmayan.length > 0 || orta) && <p className="font-medium">Başvurmadan önce kontrol et</p>}
-              <ul className="list-disc pl-4">
-                {dogrula.map((d) => (
-                  <li key={d}>{d}</li>
+      {acik && (
+        <div id={ayrintiId} className="px-3 pb-3 @min-[560px]:px-3.5 @min-[560px]:pb-3.5">
+          {/* Actions first: reachable without scrolling. The link and the marks are the same height. */}
+          <div className="mb-2 flex flex-col gap-2">
+            {/* One row from 560 px up: the link gives way (its site name truncates), the marks never wrap */}
+            <div className="flex flex-col gap-2 @min-[560px]:flex-row">
+              {e.ilan.url && (
+                <a
+                  href={e.ilan.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className={`flex h-10 min-w-0 items-center justify-center gap-1.5 rounded-xl px-3.5 text-[14px] font-semibold transition-colors @min-[560px]:flex-[0_1_auto] ${ODAK} ${
+                    kritik
+                      ? "bg-[var(--k-chip)] text-[var(--k-t1)] ring-1 ring-inset ring-white/[0.12] hover:bg-[var(--k-chip-hover)]"
+                      : "bg-[var(--accent-lighter)] text-[var(--background)] hover:bg-[var(--accent)] hover:text-[var(--surface-popup)]"
+                  }`}
+                >
+                  <span className="flex-shrink-0">İlanı aç</span>
+                  <span className="min-w-0 truncate font-medium">· {kaynak}</span>
+                  <ExternalLink size={14} aria-hidden className="flex-shrink-0" />
+                  <span className="sr-only"> (yeni sekmede açılır)</span>
+                </a>
+              )}
+              <div
+                role="group"
+                aria-label="Bu ilan için işaretin"
+                className="flex h-10 rounded-xl bg-[var(--k-chip)] ring-1 ring-inset ring-white/[0.12] @min-[560px]:flex-[1_0_340px]"
+              >
+                <button
+                  type="button"
+                  aria-pressed={basvurdu}
+                  title={basvurdu ? "Dokun: işareti kaldır" : undefined}
+                  onClick={() => {
+                    setYaziyor(false);
+                    onBasvuru(e, !basvurdu);
+                  }}
+                  className={isaretSinifi(basvurdu)}
+                >
+                  {basvurdu ? <CircleCheckBig size={14} aria-hidden className="flex-shrink-0" /> : <Check size={14} aria-hidden className="flex-shrink-0" />}
+                  <span className="truncate">Başvurdum</span>
+                </button>
+                {/* On an applied card the two opinions are locked: "Başvurdum" already stands for interest */}
+                <button
+                  type="button"
+                  aria-pressed={ilgi}
+                  disabled={basvurdu}
+                  title={basvurdu ? "Önce “Başvurdum” işaretini kaldır" : ilgi ? "Dokun: işareti kaldır" : undefined}
+                  onClick={() => isaretle("ilgilendim")}
+                  className={isaretSinifi(ilgi, basvurdu)}
+                >
+                  <Bookmark size={14} aria-hidden className="flex-shrink-0" fill={ilgi ? "currentColor" : "none"} />
+                  <span className="truncate">İlgimi çekti</span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={uymaz}
+                  disabled={basvurdu}
+                  title={basvurdu ? "Önce “Başvurdum” işaretini kaldır" : uymaz ? "Dokun: işareti kaldır" : undefined}
+                  onClick={() => isaretle("ilgilenmedim")}
+                  className={isaretSinifi(uymaz, basvurdu)}
+                >
+                  <X size={14} aria-hidden className="flex-shrink-0" />
+                  <span className="truncate">Bana uymaz</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Marked at once; the reason is optional and sharpens the scoring of similar ads */}
+            {uymaz && (
+              <div>
+                <p className="mb-1 mt-0.5 text-[11.5px] font-semibold leading-4 tracking-[0.02em] text-[var(--k-t3)]">Neden? İstersen seç, seçmesen de olur.</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {SEBEPLER.map((sebep) => (
+                    <button key={sebep} type="button" aria-pressed={not === sebep} onClick={() => sebepSec(sebep)} className={`${cipSinifi(not === sebep)} cursor-pointer`}>
+                      {not === sebep && <Check size={12} aria-hidden />}
+                      {sebep}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    aria-pressed={serbest || yaziyor}
+                    onClick={() => {
+                      setMetin(serbest ? (not ?? "") : "");
+                      setYaziyor((y) => !y);
+                    }}
+                    className={`${cipSinifi(serbest || yaziyor)} max-w-full cursor-pointer`}
+                  >
+                    <span className="truncate">{serbest ? not : "Başka…"}</span>
+                  </button>
+                </div>
+                {yaziyor && (
+                  <form
+                    className="mt-1.5 flex gap-1.5"
+                    onSubmit={(ev) => {
+                      ev.preventDefault();
+                      baskaKaydet();
+                    }}
+                  >
+                    <input
+                      ref={girdi}
+                      value={metin}
+                      onChange={(ev) => setMetin(ev.target.value)}
+                      maxLength={60}
+                      placeholder="Kısaca yaz"
+                      aria-label="Başka bir neden"
+                      className={`h-10 min-w-0 flex-1 rounded-xl border border-white/[0.08] bg-[var(--surface)] px-3 text-base text-[var(--k-t1)] placeholder-[var(--k-t3)] sm:text-[14px] ${GIRDI_ODAK}`}
+                    />
+                    <button
+                      type="submit"
+                      className={`h-10 flex-shrink-0 cursor-pointer rounded-xl bg-[var(--k-chip)] px-3 text-[13px] font-medium text-[var(--k-t1)] ring-1 ring-inset ring-white/[0.12] transition-colors hover:bg-[var(--k-chip-hover)] ${ODAK}`}
+                    >
+                      Kaydet
+                    </button>
+                  </form>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-xl bg-[var(--k-card-open)] p-3">
+            {/* Why a risky ad is capped (lib/kariyer.ts riskliPuan): the reasons, not only the flag */}
+            {kritik && (
+              <div className={`${NOT} bg-rose-300/[0.10] text-rose-100`}>
+                <ShieldAlert size={14} aria-hidden className="mt-0.5 flex-shrink-0" />
+                <div>
+                  <p>Bu ilan güvenilir görünmüyor.</p>
+                  {e.uyarilar.length > 0 && (
+                    <ul className="mt-1 list-disc pl-4 font-normal">
+                      {e.uyarilar.map((u, i) => (
+                        <li key={i}>{u}</li>
+                      ))}
+                    </ul>
+                  )}
+                  <p className="mt-1 font-normal">Para, kimlik ya da kart bilgisi isteyen ilana başvurma.</p>
+                </div>
+              </div>
+            )}
+            {orta && (
+              <div className={`${NOT} bg-amber-300/[0.10] text-amber-200`}>
+                <TriangleAlert size={14} aria-hidden className="mt-0.5 flex-shrink-0" />
+                <div>
+                  <p>İlanda şüpheli nokta var; başvurmadan önce kurumdan doğrula.</p>
+                  {e.uyarilar.length > 0 && (
+                    <ul className="mt-1 list-disc pl-4 font-normal">
+                      {e.uyarilar.map((u, i) => (
+                        <li key={i}>{u}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </div>
+            )}
+            {okunmadi && (
+              <div className={`${NOT} bg-amber-300/[0.10] text-amber-200`}>
+                <FileQuestion size={14} aria-hidden className="mt-0.5 flex-shrink-0" />
+                <p>Sistem bu ilanın metnini okuyamadı, bu yüzden puan yok. Aşağıdaki not yalnızca başlığa bakılarak yazıldı; koşullar ilanın kendisinde.</p>
+              </div>
+            )}
+
+            {e.gerekce && (
+              <p className="text-[14px] leading-5 text-[var(--k-t1)]">
+                {!okunmadi && !kritik && (
+                  <b className="font-semibold">
+                    {GRUP[e.karar].etiket} ({e.puan}).{" "}
+                  </b>
+                )}
+                {e.gerekce}
+              </p>
+            )}
+
+            {(e.uyusan.length > 0 || e.uyusmayan.length > 0) && (
+              <ul className="mt-2.5 flex flex-wrap gap-x-3.5 gap-y-1 text-[13px] font-medium leading-[18px]">
+                {e.uyusan.map((u, i) => (
+                  <li key={`+${i}`} className="flex items-start gap-1.5 text-[var(--k-t1)]">
+                    <Check size={14} aria-hidden className="mt-0.5 flex-shrink-0 text-[var(--accent)]" />
+                    <span>
+                      <span className="sr-only">Uyuyor: </span>
+                      {u}
+                    </span>
+                  </li>
+                ))}
+                {e.uyusmayan.map((u, i) => (
+                  <li key={`-${i}`} className="flex items-start gap-1.5 text-[var(--k-t2)]">
+                    <X size={14} aria-hidden className="mt-0.5 flex-shrink-0" />
+                    <span>
+                      <span className="sr-only">Uymuyor: </span>
+                      {u}
+                    </span>
+                  </li>
                 ))}
               </ul>
-            </div>
-          )}
-          {orta && <UyariSeridi risk={e.risk!} uyarilar={e.uyarilar} />}
-          <dl className="space-y-1">
-            {satirlar
-              .filter(([, deger]) => deger)
-              .map(([ad, deger]) => (
-                <div key={ad} className="flex gap-2">
-                  <dt className="w-[68px] flex-shrink-0 text-[var(--k-t3)]">{ad}</dt>
-                  <dd className="min-w-0 break-words">{deger}</dd>
-                </div>
-              ))}
-          </dl>
-          {/* The headline is shortened or is the fitting post; the official title stays readable here */}
-          <p className="break-words text-[12px] leading-[17px] text-[var(--k-t3)]">
-            {[e.ilan.baslik, sirket && !sadelestir(e.ilan.baslik).includes(sadelestir(sirket)) ? okunurYazim(sirket) : "", il].filter(Boolean).join(" · ")}
-            <span className="mt-0.5 block">{kunye}</span>
-            {e.kopyalar && e.kopyalar.length > 0 && (
-              <span className="mt-0.5 block">
-                Aynı ilan ayrıca:{" "}
-                {e.kopyalar.map((k, i) => (
-                  <span key={`${k.kaynak}-${i}`}>
-                    {i > 0 && ", "}
-                    {k.url ? (
-                      <a href={k.url} target="_blank" rel="noopener noreferrer" className={`rounded-sm text-[var(--k-t2)] underline underline-offset-2 hover:text-[var(--k-t1)] ${ODAK}`}>
+            )}
+
+            {dogrula.length > 0 && (
+              <>
+                <p className="mb-1 mt-3 text-[11.5px] font-semibold leading-4 tracking-[0.02em] text-[var(--k-t3)]">Başvurmadan önce kendin bak</p>
+                <ul className="text-[13px] leading-[18px] text-[var(--k-t1)]">
+                  {dogrula.map((d, i) => (
+                    <li key={i} className="flex gap-2 py-0.5">
+                      <Square size={12} aria-hidden className="mt-[3px] flex-shrink-0 text-[var(--k-t3)]" />
+                      <span>{d}</span>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+
+            <dl className="mt-3 grid grid-cols-[84px_minmax(0,1fr)] gap-x-2.5 gap-y-1.5 border-t border-[var(--k-hair)] pt-3 text-[13px] leading-[18px] @min-[560px]:grid-cols-[112px_minmax(0,1fr)]">
+              {bilgiler
+                .filter(([, deger]) => deger)
+                .map(([ad, deger]) => (
+                  <div key={ad} className="contents">
+                    <dt className="text-[var(--k-t3)]">{ad}</dt>
+                    <dd className="break-words text-[var(--k-t1)]">{deger}</dd>
+                  </div>
+                ))}
+              {/* The headline is shortened or is the fitting post; the official title stays readable here */}
+              <div className="contents">
+                <dt className="text-[var(--k-t3)]">İlan adı</dt>
+                <dd className="break-words text-[var(--k-t1)]">
+                  {e.ilan.baslik}
+                  <span className="block text-[12.5px] text-[var(--k-t3)]">
+                    {kaynak} · {tarihMetni(e.bulundu ?? bulunma(e))} bulundu
+                  </span>
+                </dd>
+              </div>
+            </dl>
+
+            {kopyalar.length > 0 && (
+              <>
+                <p className="mb-1 mt-3 text-[11.5px] font-semibold leading-4 tracking-[0.02em] text-[var(--k-t3)]">Aynı ilan başka sitelerde</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {kopyalar.map((k, i) =>
+                    k.url ? (
+                      <a
+                        key={`${k.kaynak}-${i}`}
+                        href={k.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className={`flex h-10 items-center gap-1.5 rounded-xl bg-[var(--k-chip)] px-3 text-[13px] font-medium text-[var(--k-t1)] ring-1 ring-inset ring-white/[0.12] transition-colors hover:bg-[var(--k-chip-hover)] hover:text-[var(--accent-lighter)] ${ODAK}`}
+                      >
                         {kaynakEtiketi(k.kaynak)}
+                        <ExternalLink size={12} aria-hidden />
                         <span className="sr-only"> (yeni sekmede açılır)</span>
                       </a>
                     ) : (
-                      kaynakEtiketi(k.kaynak)
-                    )}
-                  </span>
-                ))}
-              </span>
+                      <span key={`${k.kaynak}-${i}`} className="flex h-10 items-center rounded-xl px-3 text-[13px] text-[var(--k-t2)] ring-1 ring-inset ring-[var(--k-hair)]">
+                        {kaynakEtiketi(k.kaynak)}
+                      </span>
+                    )
+                  )}
+                </div>
+              </>
             )}
-          </p>
-        </div>
-      )}
-
-      {/* 4: actions. On an applied card the two opinions are hidden (they are locked anyway) */}
-      <div className="mt-1 flex items-center gap-2">
-        {e.ilan.url && (
-          // Same link as the title, so it stays out of the tab order
-          <a
-            href={e.ilan.url}
-            target="_blank"
-            rel="noopener noreferrer"
-            tabIndex={-1}
-            aria-hidden
-            className="flex h-10 min-w-0 flex-1 items-center justify-center rounded-xl bg-[var(--accent)]/12 px-2 text-[13.5px] font-semibold text-[var(--accent-light)] transition-colors hover:bg-[var(--accent)]/20 sm:flex-none sm:px-7"
-          >
-            İlanı aç
-          </a>
-        )}
-        <EylemDugmesi
-          ref={basvuruDugme}
-          aktif={basvurdu}
-          birincil={basvurdu}
-          onClick={() => {
-            setPanelAcik(false);
-            onBasvuru(e, !basvurdu);
-          }}
-          Ikon={basvurdu ? CircleCheckBig : null}
-          etiket={basvurdu ? "Başvurdun" : "Başvurdum"}
-        />
-        {!basvurdu && (
-          <span className="ml-auto flex flex-shrink-0">
-            <EylemDugmesi
-              yalnizIkon
-              aktif={e.geri_bildirim === "ilgilendim" && !panelAcik}
-              onClick={() => {
-                // Tek değer: biri seçilince öbürü düşer; açık sebep paneli de kapanır
-                setPanelAcik(false);
-                onGeriBildir(e, e.geri_bildirim === "ilgilendim" ? null : "ilgilendim");
-              }}
-              Ikon={ThumbsUp}
-              etiket="İlgimi çekti"
-            />
-            <EylemDugmesi
-              ref={uymazDugme}
-              yalnizIkon
-              aktif={sonuk || panelAcik}
-              aktifSinif="bg-black/[0.18] text-[var(--k-t1)]"
-              onClick={ilgilenmedimTikla}
-              Ikon={ThumbsDown}
-              etiket="Bana uymaz"
-            />
-          </span>
-        )}
-      </div>
-
-      {panelAcik && !sonuk && (
-        <div
-          role="group"
-          aria-label="Neden uymadı?"
-          className="mt-2 rounded-xl bg-white/[0.05] p-3"
-          onKeyDown={(ev) => {
-            if (ev.key === "Escape") {
-              ev.stopPropagation();
-              vazgec();
-            }
-          }}
-        >
-          <p ref={panelBaslik} tabIndex={-1} className="text-[13px] font-semibold text-[var(--k-t1)] outline-none">
-            Neden uymadı?
-          </p>
-          <p className="mt-0.5 text-[12px] text-[var(--k-t2)]">Seçersen benzerlerini daha az gösteririz. Boş da bırakabilirsin.</p>
-          <div className="mt-2 flex flex-wrap gap-1.5">
-            {SEBEPLER.map((sebep) => {
-              const acik = secili.includes(sebep);
-              return (
-                <button
-                  key={sebep}
-                  type="button"
-                  aria-pressed={acik}
-                  onClick={() => setSecili((l) => (acik ? l.filter((x) => x !== sebep) : [...l, sebep]))}
-                  className={cipSinifi(acik)}
-                >
-                  {acik && <Check size={12} aria-hidden />}
-                  {sebep}
-                </button>
-              );
-            })}
-          </div>
-          <input
-            value={metin}
-            onChange={(ev) => setMetin(ev.target.value)}
-            onKeyDown={(ev) => ev.key === "Enter" && kaydet()}
-            placeholder="Başka bir sebep (isteğe bağlı)"
-            aria-label="Başka bir sebep (isteğe bağlı)"
-            className={`mt-2 h-10 w-full rounded-xl border border-white/[0.08] bg-[var(--surface)] px-3 text-[13px] text-[var(--k-t1)] placeholder-[var(--k-t3)] ${GIRDI_ODAK}`}
-          />
-          <div className="mt-2 flex justify-end gap-1.5">
-            <button
-              type="button"
-              onClick={vazgec}
-              className={`h-10 rounded-xl px-4 text-[13px] text-[var(--k-t2)] transition-colors hover:bg-white/[0.06] hover:text-[var(--k-t1)] ${ODAK}`}
-            >
-              Vazgeç
-            </button>
-            <button
-              type="button"
-              onClick={kaydet}
-              className={`h-10 rounded-xl bg-[var(--accent)] px-4 text-[13px] font-medium text-[var(--background)] transition-colors hover:bg-[var(--accent-light)] ${ODAK}`}
-            >
-              Kaydet
-            </button>
           </div>
         </div>
       )}
-
     </article>
-  );
-}
-
-/**
- * Kırmızı bayrak şeridi. Puan tavanı kodda uygulanıyor (lib/kariyer.ts riskliPuan);
- * burası ablama NEDENİNİ söylüyor — "puan neden 40" sorusu cevapsız kalmasın.
- */
-function UyariSeridi({ risk, uyarilar, className = "" }: { risk: Risk; uyarilar: string[]; className?: string }) {
-  const kritik = risk === "kritik";
-  return (
-    <div
-      className={`flex items-start gap-2 rounded-xl px-3 py-2 text-[12.5px] leading-[18px] ${
-        kritik ? "bg-rose-300/[0.10] text-rose-100/90" : "bg-amber-300/[0.10] text-amber-200"
-      } ${className}`}
-    >
-      <TriangleAlert size={14} className="mt-0.5 flex-shrink-0" aria-hidden />
-      <div>
-        <span className="font-medium">{kritik ? "Dikkat, bu ilan güvenilir görünmüyor" : "Kontrol et, şüpheli noktalar var"}</span>
-        {uyarilar.length > 0 && <span className="text-current/80">: {uyarilar.join(", ")}</span>}
-        {kritik && <span className="block text-[11.5px] opacity-80">Para, kimlik ya da kart bilgisi isteyen ilana başvurma.</span>}
-      </div>
-    </div>
   );
 }
 
@@ -1906,52 +2236,6 @@ function BasvurularEkrani({
         })}
       </div>
     </div>
-  );
-}
-
-/**
- * Card action button. Default: labelled, shares the row's width on a phone. yalnizIkon:
- * square; the label becomes its name and tooltip. birincil: accent-tinted.
- */
-function EylemDugmesi({
-  aktif,
-  onClick,
-  Ikon,
-  etiket,
-  birincil = false,
-  yalnizIkon = false,
-  aktifSinif = "bg-[var(--accent)]/15 text-[var(--accent-light)]",
-  ref,
-}: {
-  aktif: boolean;
-  onClick: () => void;
-  Ikon: typeof ThumbsUp | null;
-  etiket: string;
-  birincil?: boolean;
-  yalnizIkon?: boolean;
-  aktifSinif?: string;
-  ref?: React.Ref<HTMLButtonElement>;
-}) {
-  const durum = birincil
-    ? "bg-[var(--accent)]/25 text-[var(--accent-light)]"
-    : aktif
-      ? aktifSinif
-      : `${yalnizIkon ? "" : "bg-white/[0.05]"} text-[var(--k-t2)] hover:bg-white/[0.08] hover:text-[var(--k-t1)]`;
-  return (
-    <button
-      ref={ref}
-      type="button"
-      onClick={onClick}
-      aria-pressed={aktif}
-      aria-label={yalnizIkon ? etiket : undefined}
-      title={yalnizIkon ? etiket : undefined}
-      className={`flex h-10 items-center justify-center gap-1.5 rounded-xl text-[13.5px] font-medium transition-colors ${
-        yalnizIkon ? "w-10 flex-shrink-0" : "min-w-0 flex-1 px-2 sm:flex-none sm:px-6"
-      } ${ODAK} ${durum}`}
-    >
-      {Ikon && <Ikon size={yalnizIkon ? 16 : 15} className="flex-shrink-0" aria-hidden />}
-      {!yalnizIkon && <span className="truncate">{etiket}</span>}
-    </button>
   );
 }
 

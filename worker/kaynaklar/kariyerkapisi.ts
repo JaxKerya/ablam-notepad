@@ -280,7 +280,18 @@ export async function kariyerKapisiTara(secenekler: KariyerKapisiSecenekleri) {
   const liste = (await post<ListeIlani[]>("ilan/SearchIlanPublic", { Il: "0", IlanTuru: "0", SearchText: "" })) ?? [];
   if (!Array.isArray(liste)) throw new Error("liste cevabı dizi değil (API değişmiş olabilir)");
   const simdi = Date.now();
-  const aktif = liste.filter((i) => !i.bitTarih || new Date(i.bitTarih).getTime() >= simdi);
+  // bitTarih carries no time zone and is Turkey time; read as the server's local time (UTC
+  // on the VPS) a 17:00 closing counted as open until 20:00. A value that cannot be read
+  // now keeps the ad (before 15.12.2026 it dropped it: NaN >= now is false).
+  const bitis = (t: string) => {
+    const an = Date.parse(/(?:Z|[+-]\d{2}:?\d{2})$/.test(t) ? t : `${t}+03:00`);
+    return Number.isNaN(an) ? new Date(t).getTime() : an;
+  };
+  const aktif = liste.filter((i) => {
+    if (!i.bitTarih) return true;
+    const an = bitis(i.bitTarih);
+    return Number.isNaN(an) || an >= simdi;
+  });
 
   const ilanlar: HamIlan[] = [];
   let sehirDisi = 0;

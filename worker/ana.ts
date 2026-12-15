@@ -34,10 +34,10 @@ import { adaletTara } from "./kaynaklar/adalet";
 import { osymTara } from "./kaynaklar/osym";
 import { pomemTara } from "./kaynaklar/pomem";
 import { iskurKamuTara, iskurKurumDisiTara } from "./kaynaklar/iskurkamu";
-import { bosOzet, cikarimSayaciniSifirla, ilanlariDegerlendir, yarimKalanlariTamamla, type DegerlendirmeOzeti } from "./degerlendir";
+import { bosOzet, cikarimSayaciniSifirla, ilanlariDegerlendir, tumSatirlar, yarimKalanlariTamamla, type DegerlendirmeOzeti } from "./degerlendir";
 import { bildirimleriGonder, gelistiriciyeUyar, kirilmaUyarisi, sessizSifirUyarisi } from "./bildir";
 import { kpssDuyurulariniIsle, kpssSonuclariniIsle } from "./kpss/yukle";
-import { tekrarOkunacaklar, tekrarOkunanlariYaz } from "./yenidenoku";
+import { metniEksikMi, servisArizaliMi, servisBekleyen, tekrarOkunacaklar, tekrarOkunanlariYaz } from "./yenidenoku";
 import { belgeAdresleriniYaz, eskiBelgeleriSil, type BelgeAdresi } from "./kaynaklar/belgedepo";
 import { bagliDuyurulariOku, kayitlilariOku, sonGunleriUzat, takipleriUygula, type SonGun } from "./takip";
 import type { KayitliIlan, TakipBaglantisi } from "./kaynaklar/takip";
@@ -49,16 +49,65 @@ import type { KayitliIlan, TakipBaglantisi } from "./kaynaklar/takip";
  */
 const tavanSatirlari = new Set<string>();
 const tavanSatiriMi = (m: unknown) => typeof m === "string" && m.includes("GUVENLIK_TAVANI");
+/**
+ * Lines that say the model route itself failed: no credit, a rejected key, a paused route
+ * (lib/ai-anthropic.ts yolHatasi, lib/ai.ts). From 14.12.2026 22:26 the plan credit was
+ * empty for a day: scans stayed unread, extractions failed, and nothing reached the
+ * developer or the scan records. Now each run's lines are mailed (servisUyarisi) and the
+ * source's scan record says how many reads the route cost it (kaynagiKos).
+ */
+const servisSatirlari = new Set<string>();
+const SERVIS_SATIRI = /credit balance|billing_error|requires more credits|insufficient credits|anahtarı reddedildi|yolu duraklatıldı|\b(?:Anthropic|OpenRouter) (?:401|402|403)\b/i;
+const servisSatiriMi = (m: unknown): m is string => typeof m === "string" && SERVIS_SATIRI.test(m);
+/** Reads and extractions the route cost so far (not the notices that a fallback took over) */
+let servisKaybi = 0;
+const servisSatiriniTut = (m: string) => {
+  if (servisSatirlari.size < 200) servisSatirlari.add(m.slice(0, 400));
+  if (!m.includes("OpenRouter'a dönülüyor")) servisKaybi++;
+};
 const log = (m: string) => {
   console.log(`[${new Date().toISOString().slice(11, 19)}] ${m}`);
   if (tavanSatiriMi(m)) tavanSatirlari.add(m);
+  if (servisSatiriMi(m)) servisSatiriniTut(m);
 };
-// guvenlikTavaninaKes and aciklamaKur log through console.warn when no log is passed
+// guvenlikTavaninaKes and aciklamaKur log through console.warn when no log is passed;
+// the model routes report a switch to the fallback there too
 const ilkUyari = console.warn.bind(console);
 console.warn = (...args: unknown[]) => {
   if (tavanSatiriMi(args[0])) tavanSatirlari.add(args[0] as string);
+  if (servisSatiriMi(args[0])) servisSatiriniTut(args[0]);
   ilkUyari(...args);
 };
+
+/** Hours between two mails: a route that is down, and one that only fell back to OpenRouter */
+const SERVIS_UYARI_SAAT = 24;
+const YEDEK_UYARI_SAAT = 24 * 7;
+let sonServisUyarisi = 0;
+let sonYedekUyarisi = 0;
+
+async function servisUyarisi() {
+  if (!servisSatirlari.size) return;
+  const satirlar = [...servisSatirlari];
+  servisSatirlari.clear();
+  // Every line is the notice that OpenRouter took over: work goes on, on OpenRouter's balance
+  const yedekte = satirlar.every((s) => s.includes("OpenRouter'a dönülüyor"));
+  const simdi = Date.now();
+  if (simdi - (yedekte ? Math.max(sonYedekUyarisi, sonServisUyarisi) : sonServisUyarisi) < (yedekte ? YEDEK_UYARI_SAAT : SERVIS_UYARI_SAAT) * 3_600_000) return;
+  const konu = yedekte ? "Ablam Kariyer: Anthropic kredisi bitti, OpenRouter yedeği kullanılıyor" : "Ablam Kariyer: ilan okuma servisi çalışmıyor (kredi ya da anahtar)";
+  const metin =
+    (yedekte
+      ? `Anthropic API bu koşuda istekleri reddetti (kredi ya da anahtar). Taranmış PDF okuma ve çıkarım OpenRouter üzerinden sürüyor; harcama OpenRouter bakiyesinden gidiyor.`
+      : `Bu koşuda model servisi ${satirlar.length} kez kredi ya da anahtar hatası verdi. Taranmış PDF'ler okunamıyor, çıkarım yapılamıyor olabilir; ` +
+        `okunamayan dosyalar servis düzelince birkaç saat içinde yeniden denenecek. Anthropic kredisini ve OpenRouter bakiyesini kontrol et.`) +
+    `\n\n${satirlar.slice(0, 20).join("\n")}` +
+    (satirlar.length > 20 ? `\n… ve ${satirlar.length - 20} satır daha` : "");
+  if (!(await gelistiriciyeUyar(konu, metin))) {
+    console.log("[kariyer] UYARI_EPOSTA tanımlı değil; okuma servisi uyarısı gönderilmedi");
+    return;
+  }
+  if (yedekte) sonYedekUyarisi = simdi;
+  else sonServisUyarisi = simdi;
+}
 
 async function tavanUyarisi() {
   if (!tavanSatirlari.size) return;
@@ -265,16 +314,27 @@ async function yakinZamandaTarandiMi(db: Db, kaynak: Kaynak, dk: number): Promis
   return Date.now() - new Date(son.bitis).getTime() < aralik * 60_000;
 }
 
-/** Kaynakta daha önce görülen kimlikler — detayı yeniden çekilmesin */
+/**
+ * Kaynakta daha önce görülen kimlikler — detayı yeniden çekilmesin. Every stored id of
+ * the source, in pages (tumSatirlar). A failed read throws (the scan is then recorded as
+ * failed and retried): with a partial or empty set the scan would download known ads
+ * again and fill its detail limit with them.
+ */
 async function bilinenKimlikleriOku(db: Db, kaynak: Kaynak): Promise<Set<string>> {
-  const { data } = await db
-    .from("kariyer_ilanlar")
-    .select("kaynak_id")
-    .eq("kaynak", kaynak)
-    .not("kaynak_id", "is", null)
-    .order("gorulme", { ascending: false })
-    .limit(2000);
-  return new Set((data ?? []).map((r) => r.kaynak_id as string));
+  let satirlar: { kaynak_id: string }[];
+  try {
+    satirlar = await tumSatirlar<{ kaynak_id: string }>(() =>
+      db
+        .from("kariyer_ilanlar")
+        .select("kaynak_id", { count: "exact" })
+        .eq("kaynak", kaynak)
+        .not("kaynak_id", "is", null)
+        .order("id", { ascending: true })
+    );
+  } catch (e) {
+    throw new Error(`bilinen ilanlar okunamadı: ${(e as Error).message}`);
+  }
+  return new Set(satirlar.map((r) => r.kaynak_id));
 }
 
 /**
@@ -288,17 +348,20 @@ async function kaybolanlariIsaretle(db: Db, kaynak: Kaynak, tumKimlikler: string
   if (!tumKimlikler.length) return;
   const gorulen = new Set(tumKimlikler);
   const kapsam = arananlar ? new Set(arananlar) : null;
-  const { data, error } = await db
-    .from("kariyer_ilanlar")
-    .select("id, kaynak_id, kaldirildi, aranan:ham->>aranan")
-    .eq("kaynak", kaynak)
-    .not("kaynak_id", "is", null)
-    .limit(5000);
-  if (error) {
-    log(`kaldırılan ilan denetimi atlandı (${kaynak}): ${error.message}`);
+  let satirlar: { id: string; kaynak_id: string; kaldirildi: string | null; aranan: string | null }[];
+  try {
+    satirlar = await tumSatirlar<(typeof satirlar)[number]>(() =>
+      db
+        .from("kariyer_ilanlar")
+        .select("id, kaynak_id, kaldirildi, aranan:ham->>aranan", { count: "exact" })
+        .eq("kaynak", kaynak)
+        .not("kaynak_id", "is", null)
+        .order("id", { ascending: true })
+    );
+  } catch (e) {
+    log(`kaldırılan ilan denetimi atlandı (${kaynak}): ${(e as Error).message}`);
     return;
   }
-  const satirlar = (data ?? []) as { id: string; kaynak_id: string; kaldirildi: string | null; aranan: string | null }[];
   // A row whose term left the profile could still be live; it was not searched, so it is
   // not judged. Rows stored before the term was recorded (aranan null) are judged.
   const arandi = (r: (typeof satirlar)[number]) => !kapsam || !r.aranan || kapsam.has(r.aranan);
@@ -356,7 +419,9 @@ async function kaynagiKos(db: Db, k: KaynakTanimi, profil: KariyerProfili, filtr
         return [[], new Set()];
       }
     );
+    const kayipOnce = servisKaybi;
     const sonuc = await k.tara({ sehirler: filtre.sehirler, bilinenKimlikler, tekrar: new Set(tekrar.keys()), kayitlilar, bagliDuyurular, log });
+    const okumaKaybi = servisKaybi - kayipOnce;
     const yeniIlanlar = sonuc.ilanlar.filter((i) => !i.kaynakId || !tekrar.has(i.kaynakId));
     log(`${k.etiket}: ${sonuc.gorulen} görüldü, ${yeniIlanlar.length} yeni`);
     if (tekrar.size) {
@@ -389,7 +454,21 @@ async function kaynagiKos(db: Db, k: KaynakTanimi, profil: KariyerProfili, filtr
 
     const ozet = await ilanlariDegerlendir(db, yeniIlanlar, profil, filtre, log);
     // The scan finished: a partial failure is kept as a warning, not as a failed scan
-    const uyari = [sonuc.uyari, ...ozet.hatalar.slice(0, 5)].filter(Boolean).join(" | ");
+    // Reads the model route cost this scan (no credit, rejected key): on the record, so the
+    // status panel is not green and the scan is tried again within UYARI_ARALIGI_DK
+    const servisNotu = okumaKaybi ? `okuma servisi ${okumaKaybi} kez hata verdi (kredi ya da anahtar); dosyalar okunamadı` : undefined;
+    // Files still waiting for the route (probe places, the run's limit): the warning keeps
+    // the next scan within UYARI_ARALIGI_DK, so a route that came back clears them in hours
+    // Counted with them: ads picked for this run that the source did not reach (its file
+    // limit, a refused download) or whose text is still missing
+    const okunanlar = new Map(sonuc.ilanlar.flatMap((i) => (i.kaynakId ? [[i.kaynakId, i] as const] : [])));
+    const denenmeyen = [...tekrar].filter(([kimlik, r]) => {
+      const i = okunanlar.get(kimlik);
+      return servisArizaliMi(r.ham) && (!i || metniEksikMi(i.kaynak, i.aciklama, i.ham));
+    }).length;
+    const bekleyen = servisBekleyen(k.ad) + denenmeyen;
+    const bekleyenNotu = bekleyen ? `${bekleyen} dosya okuma servisini bekliyor, yeniden denenecek` : undefined;
+    const uyari = [sonuc.uyari, servisNotu, bekleyenNotu, ...ozet.hatalar.slice(0, 5)].filter(Boolean).join(" | ");
     await kapat({
       bulunan: sonuc.gorulen,
       yeni: ozet.yeni,
@@ -476,6 +555,7 @@ export async function tekKosu(): Promise<void> {
   );
   for (const h of toplam.hatalar.slice(0, 5)) log(`  ! ${h}`);
   await tavanUyarisi().catch((h) => log(`tavan uyarısı gönderilemedi: ${(h as Error).message}`));
+  await servisUyarisi().catch((h) => log(`okuma servisi uyarısı gönderilemedi: ${(h as Error).message}`));
 }
 
 async function main() {

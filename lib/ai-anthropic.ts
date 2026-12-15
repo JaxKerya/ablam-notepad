@@ -12,6 +12,10 @@
 //     visible-output budget gets headroom on top (THINKING_HEADROOM).
 //   • The API does not report cost; it is computed from usage × list price so
 //     the Kariyer daily cap and /ders/aiview keep working.
+//
+// The two calls with no chat/completions twin (PDF reading, schema extraction) have
+// their own fallback since 15.12.2026: OpenRouter's Anthropic-compatible Messages
+// endpoint, reached with the same SDK (claudePdfOku, claudeSemaliJson below).
 
 import Anthropic from "@anthropic-ai/sdk";
 import type { ChatMesaj } from "./ai";
@@ -50,9 +54,68 @@ export class AnthropicYoluHatasi extends Error {
     readonly kalici: boolean,
     /** What the failed attempt still cost (a refusal or an answer with no text is billed) */
     readonly maliyetUsd = 0,
+    /**
+     * The route failed, not the request (no credit, bad key, 429, 5xx, network): the same
+     * request is worth sending over the other route. Never set for a billed failure, a
+     * timeout or a request the API refused as such
+     */
+    readonly yedeklenir = false,
   ) {
     super(mesaj);
   }
+}
+
+/** Which API answers a call: Anthropic directly, or OpenRouter's Anthropic-compatible endpoint */
+type Yol = "anthropic" | "openrouter";
+const YOL_ADI: Record<Yol, string> = { anthropic: "Anthropic", openrouter: "OpenRouter" };
+/** The SDK appends /v1/messages itself */
+const OPENROUTER_TABANI = "https://openrouter.ai/api";
+/** The OpenRouter key the chat route already uses (lib/ai.ts AI_API_KEY) can serve as the fallback */
+export const yedekYolAcikMi = () => !!process.env.AI_API_KEY?.trim() && /(^|[/.])openrouter\.ai(\/|$)/i.test(process.env.AI_BASE_URL ?? "");
+/** PDF reading and schema extraction can run: either route is configured */
+export const claudeYoluAcikMi = () => anthropicAcikMi() || yedekYolAcikMi();
+let yedekIstemci: Anthropic | null = null;
+const yedekIstemciyiAl = () => (yedekIstemci ??= new Anthropic({ baseURL: OPENROUTER_TABANI, apiKey: process.env.AI_API_KEY, maxRetries: 0 }));
+
+/** A thrown SDK error as the route error the callers expect */
+function yolHatasi(e: unknown, yol: Yol): AnthropicYoluHatasi {
+  const ad = YOL_ADI[yol];
+  if (e instanceof Anthropic.AuthenticationError || e instanceof Anthropic.PermissionDeniedError) {
+    return new AnthropicYoluHatasi(`${ad} anahtarı reddedildi (${e.status})`, true, 0, true);
+  }
+  // Our own deadline (the abort signal) and the SDK's timeout: the request ran too long,
+  // sending it again elsewhere would only double the wait
+  if (e instanceof Anthropic.APIUserAbortError || e instanceof Anthropic.APIConnectionTimeoutError) {
+    return new AnthropicYoluHatasi(`${ad} zaman aşımı: ${e.message.slice(0, 160)}`, false);
+  }
+  if (e instanceof Anthropic.APIError) {
+    // 402 billing_error, or a 400 saying the credit balance is too low
+    const kredi = e.status === 402 || e.type === "billing_error" || /credit balance|insufficient credits/i.test(e.message);
+    const yolSorunu = kredi || e.status === undefined || e.status === 429 || e.status >= 500;
+    return new AnthropicYoluHatasi(`${ad} ${e.status ?? "bağlantı"}: ${e.message.slice(0, 200)}`, kredi, 0, yolSorunu);
+  }
+  const mesaj = (e as Error)?.message ?? String(e);
+  return new AnthropicYoluHatasi(`${ad} yoluna ulaşılamadı: ${mesaj}`, false, 0, !/abort|timed? ?out/i.test(mesaj));
+}
+
+/** After a credit/key failure the direct route is skipped until this time (as lib/ai.ts does for chat) */
+let dogrudanAraSonu = 0;
+const DOGRUDAN_ARA_MS = 30 * 60_000;
+
+/** Direct route first; a route failure (never a billed or refused request) goes to OpenRouter */
+async function yedekli<T>(cagri: (yol: Yol) => Promise<T>): Promise<T> {
+  if (anthropicAcikMi() && Date.now() >= dogrudanAraSonu) {
+    try {
+      return await cagri("anthropic");
+    } catch (e) {
+      if (!(e instanceof AnthropicYoluHatasi) || !e.yedeklenir || !yedekYolAcikMi()) throw e;
+      if (e.kalici) dogrudanAraSonu = Date.now() + DOGRUDAN_ARA_MS;
+      console.warn(`[ai] ${e.message} - OpenRouter'a dönülüyor${e.kalici ? " (30 dk)" : ""}`);
+    }
+  } else if (!yedekYolAcikMi()) {
+    throw new AnthropicYoluHatasi(anthropicAcikMi() ? "Anthropic yolu duraklatıldı, OpenRouter yedeği tanımlı değil" : "ANTHROPIC_API_KEY tanımlı değil", true);
+  }
+  return cagri("openrouter");
 }
 
 export interface AnthropicSonucu {
@@ -97,9 +160,13 @@ function maliyetHesapla(
   istenenModel: string,
   u: { input_tokens: number; output_tokens: number; cache_read_input_tokens?: number | null; cache_creation_input_tokens?: number | null },
 ): number {
+  // OpenRouter bills what it reports (usage.cost); the direct API reports none
+  const bildirilen = Number((u as { cost?: unknown }).cost);
+  if (Number.isFinite(bildirilen) && bildirilen > 0) return bildirilen;
   const okuma = u.cache_read_input_tokens ?? 0;
   const yazma = u.cache_creation_input_tokens ?? 0;
-  let fiyat = FIYAT[cevapModeli] ?? FIYAT[istenenModel];
+  // OpenRouter names models by slug ("anthropic/claude-opus-5.5"); the table has API ids
+  let fiyat = FIYAT[anthropicModelKimligi(cevapModeli)] ?? FIYAT[anthropicModelKimligi(istenenModel)];
   if (!fiyat) {
     // The Kariyer daily cap counts this number; an unpriced model must not read as free.
     fiyat = BILINMEYEN_FIYAT;
@@ -120,10 +187,12 @@ const PDF_EN_BUYUK_BAYT = 20 * 1024 * 1024;
 /**
  * Reads a PDF with Claude (base64 `document` block) and returns its text as the
  * model transcribed it. For scanned announcements whose PDF has no text layer:
- * the model reads the page images. Anthropic route only (no OpenRouter fallback);
+ * the model reads the page images. One route per call (claudePdfOku adds the fallback);
  * throws AnthropicYoluHatasi on any failure so the caller can keep its old note.
  */
 export async function anthropicPdfOku(secenek: {
+  /** Default: the direct Anthropic API */
+  yol?: Yol;
   /** OpenRouter-style slug, e.g. "anthropic/claude-sonnet-5.5" */
   model: string;
   pdf: Uint8Array;
@@ -141,15 +210,18 @@ export async function anthropicPdfOku(secenek: {
   kesik: boolean;
   stopReason: string | null;
 }> {
-  if (!anthropicAcikMi()) throw new AnthropicYoluHatasi("ANTHROPIC_API_KEY tanımlı değil", true);
+  const yol = secenek.yol ?? "anthropic";
+  const ad = YOL_ADI[yol];
+  if (yol === "anthropic" && !anthropicAcikMi()) throw new AnthropicYoluHatasi("ANTHROPIC_API_KEY tanımlı değil", true);
   if (secenek.pdf.byteLength > PDF_EN_BUYUK_BAYT) throw new AnthropicYoluHatasi(`PDF çok büyük (${Math.round(secenek.pdf.byteLength / 1048576)} MB)`, false);
-  const model = anthropicModelKimligi(secenek.model);
+  // OpenRouter takes the slug as it is
+  const model = yol === "anthropic" ? anthropicModelKimligi(secenek.model) : secenek.model;
   const timeoutMs = secenek.timeoutMs ?? 180_000;
   const kesici = new AbortController();
   const sayac = setTimeout(() => kesici.abort(), timeoutMs);
   let cevap: Anthropic.Beta.BetaMessage;
   try {
-    cevap = await istemciyiAl()
+    cevap = await (yol === "anthropic" ? istemciyiAl() : yedekIstemciyiAl())
       .beta.messages.stream(
         {
           model,
@@ -165,31 +237,33 @@ export async function anthropicPdfOku(secenek: {
             },
           ],
           ...(secenek.effort ? { output_config: { effort: secenek.effort } } : {}),
-          betas: ["server-side-fallback-2026-07-01"],
-          fallbacks: "default",
+          // Anthropic's own server-side fallback; OpenRouter's "fallbacks" is another thing
+          ...(yol === "anthropic" ? { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" as const } : {}),
         },
         { timeout: timeoutMs, signal: kesici.signal },
       )
       .finalMessage();
   } catch (e) {
-    if (e instanceof Anthropic.AuthenticationError || e instanceof Anthropic.PermissionDeniedError) {
-      throw new AnthropicYoluHatasi(`Anthropic anahtarı reddedildi (${e.status})`, true);
-    }
-    if (e instanceof Anthropic.APIError) throw new AnthropicYoluHatasi(`Anthropic ${e.status ?? "bağlantı"}: ${e.message.slice(0, 160)}`, false);
-    throw new AnthropicYoluHatasi(`Anthropic'e ulaşılamadı: ${(e as Error).message}`, false);
+    throw yolHatasi(e, yol);
   } finally {
     clearTimeout(sayac);
   }
   const maliyetUsd = maliyetHesapla(cevap.model, model, cevap.usage);
-  if (cevap.stop_reason === "refusal") throw new AnthropicYoluHatasi("Anthropic PDF okumayı reddetti (refusal)", false, maliyetUsd);
+  if (cevap.stop_reason === "refusal") throw new AnthropicYoluHatasi(`${ad} PDF okumayı reddetti (refusal)`, false, maliyetUsd);
   const metin = cevap.content
     .filter((b): b is Anthropic.Beta.BetaTextBlock => b.type === "text")
     .map((b) => b.text)
     .join("")
     .trim();
   if (!metin) throw new AnthropicYoluHatasi(`PDF okuması boş döndü (stop_reason: ${cevap.stop_reason})`, false, maliyetUsd);
-  return { metin, maliyetUsd, model: `anthropic/${cevap.model}`, kesik: cevap.stop_reason === "max_tokens", stopReason: cevap.stop_reason ?? null };
+  return { metin, maliyetUsd, model: modelEtiketi(cevap.model), kesik: cevap.stop_reason === "max_tokens", stopReason: cevap.stop_reason ?? null };
 }
+
+/** "claude-opus-5-5" (direct API) or "anthropic/claude-opus-5.5" (OpenRouter) -> one "anthropic/…" label */
+const modelEtiketi = (m: string) => (m.includes("/") ? m : `anthropic/${m}`);
+
+/** anthropicPdfOku with the OpenRouter fallback (see yedekli) */
+export const claudePdfOku = (secenek: Omit<Parameters<typeof anthropicPdfOku>[0], "yol">) => yedekli((yol) => anthropicPdfOku({ ...secenek, yol }));
 
 export async function anthropicChat(secenek: {
   /** OpenRouter-style slug, e.g. "anthropic/claude-sonnet-5.5" */
@@ -280,14 +354,18 @@ export async function anthropicSemaliJson<T>(secenek: {
   maxTokens: number;
   timeoutMs: number;
   effort?: Effort;
+  /** Default: the direct Anthropic API */
+  yol?: Yol;
 }): Promise<{ veri: T; maliyetUsd: number; model: string; girdiToken: number; ciktiToken: number }> {
-  if (!anthropicAcikMi()) throw new AnthropicYoluHatasi("ANTHROPIC_API_KEY tanımlı değil", true);
-  const model = anthropicModelKimligi(secenek.model);
+  const yol = secenek.yol ?? "anthropic";
+  const ad = YOL_ADI[yol];
+  if (yol === "anthropic" && !anthropicAcikMi()) throw new AnthropicYoluHatasi("ANTHROPIC_API_KEY tanımlı değil", true);
+  const model = yol === "anthropic" ? anthropicModelKimligi(secenek.model) : secenek.model;
   const kesici = new AbortController();
   const sayac = setTimeout(() => kesici.abort(), secenek.timeoutMs);
   let cevap: Anthropic.Beta.BetaMessage;
   try {
-    cevap = await istemciyiAl()
+    cevap = await (yol === "anthropic" ? istemciyiAl() : yedekIstemciyiAl())
       .beta.messages.stream(
         {
           model,
@@ -295,27 +373,19 @@ export async function anthropicSemaliJson<T>(secenek: {
           system: [{ type: "text", text: secenek.sistem, cache_control: { type: "ephemeral" } }],
           messages: [{ role: "user", content: secenek.kullanici }],
           output_config: { ...(secenek.effort ? { effort: secenek.effort } : {}), format: { type: "json_schema", schema: secenek.sema } },
-          betas: ["server-side-fallback-2026-07-01"],
-          fallbacks: "default",
+          ...(yol === "anthropic" ? { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" as const } : {}),
         },
         { timeout: secenek.timeoutMs, signal: kesici.signal },
       )
       .finalMessage();
   } catch (e) {
-    if (e instanceof Anthropic.AuthenticationError || e instanceof Anthropic.PermissionDeniedError) {
-      throw new AnthropicYoluHatasi(`Anthropic anahtarı reddedildi (${e.status})`, true);
-    }
-    if (e instanceof Anthropic.APIError) {
-      const kredi = e.status === 402 || e.type === "billing_error" || /credit balance/i.test(e.message);
-      throw new AnthropicYoluHatasi(`Anthropic ${e.status ?? "bağlantı"}: ${e.message.slice(0, 200)}`, kredi);
-    }
-    throw new AnthropicYoluHatasi(`Anthropic'e ulaşılamadı: ${(e as Error).message}`, false);
+    throw yolHatasi(e, yol);
   } finally {
     clearTimeout(sayac);
   }
   const maliyetUsd = maliyetHesapla(cevap.model, model, cevap.usage);
-  if (cevap.stop_reason === "refusal") throw new AnthropicYoluHatasi("Anthropic isteği reddetti (refusal)", false, maliyetUsd);
-  if (cevap.stop_reason === "max_tokens") throw new AnthropicYoluHatasi("Anthropic cevabı çıktı sınırında kesildi", false, maliyetUsd);
+  if (cevap.stop_reason === "refusal") throw new AnthropicYoluHatasi(`${ad} isteği reddetti (refusal)`, false, maliyetUsd);
+  if (cevap.stop_reason === "max_tokens") throw new AnthropicYoluHatasi(`${ad} cevabı çıktı sınırında kesildi`, false, maliyetUsd);
   const icerik = cevap.content
     .filter((b): b is Anthropic.Beta.BetaTextBlock => b.type === "text")
     .map((b) => b.text)
@@ -324,14 +394,18 @@ export async function anthropicSemaliJson<T>(secenek: {
   try {
     veri = JSON.parse(icerik) as T;
   } catch {
-    throw new AnthropicYoluHatasi(`Anthropic şemalı cevabı JSON değil (stop_reason: ${cevap.stop_reason})`, false, maliyetUsd);
+    throw new AnthropicYoluHatasi(`${ad} şemalı cevabı JSON değil (stop_reason: ${cevap.stop_reason})`, false, maliyetUsd);
   }
   const u = cevap.usage;
   return {
     veri,
     maliyetUsd,
-    model: `anthropic/${cevap.model}`,
+    model: modelEtiketi(cevap.model),
     girdiToken: u.input_tokens + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0),
     ciktiToken: u.output_tokens,
   };
 }
+
+/** anthropicSemaliJson with the OpenRouter fallback (see yedekli) */
+export const claudeSemaliJson = <T>(secenek: Omit<Parameters<typeof anthropicSemaliJson>[0], "yol">) =>
+  yedekli((yol) => anthropicSemaliJson<T>({ ...secenek, yol }));
