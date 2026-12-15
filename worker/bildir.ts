@@ -251,6 +251,11 @@ async function bekleyenler(db: SupabaseClient, karar: "bildir" | "ozet"): Promis
     .or(ISKUR_KAMU_KOSULU, { referencedTable: "kariyer_ilanlar" })
     .eq("karar", karar)
     .is("bildirildi", null)
+    // An ad scored without its text is not mailed, as it is not listed on the site (user
+    // decision, 15.12.2026; worker/degerlendir.ts okunmadanMi writes olcum.okunmadan). It
+    // waits unstamped: the first verdict on its text drops the key and the ad goes out with
+    // that score. An "or", because a bare "neq" would also drop every row without the key.
+    .or("olcum->>okunmadan.is.null,olcum->>okunmadan.neq.true")
     .order("puan", { ascending: false })
     .limit(30);
   if (error) throw new Error(`bekleyen eşleşmeler okunamadı: ${error.message}`);

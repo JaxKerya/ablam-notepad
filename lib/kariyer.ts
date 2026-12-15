@@ -691,12 +691,31 @@ export const KURUM_SITESI_NOTU = "İlan metni kurum sitesinde:";
 export const METINSIZ_KOSULU = `aciklama.is.null,aciklama.eq."",aciklama.like."*${KURUM_SITESI_NOTU}*"`;
 
 /**
+ * Part of every note a collector writes IN PLACE of an ad's text when nothing of it was
+ * read (worker/kaynaklar/iskur.ts DETAY_OKUNAMADI_NOTU, the file notes of iskurkamu.ts and
+ * kamuilan.ts). Keep in step with them.
+ */
+export const YALNIZ_BASLIK_NOTU = "yalnız başlık biliniyor";
+
+/**
+ * Part of the note of an İŞKUR ad that has no file at all (worker/kaynaklar/iskurkamu.ts
+ * DOSYA_YOK_NOTU; worker/yenidenoku.ts DOSYASIZ). Nothing was left unread there: the title
+ * is the whole ad. Such an ad counts as read and is listed and mailed with its score (user
+ * decision, 15.12.2026), although its note says "title only" and its ham.pdf is false.
+ */
+export const DOSYASIZ_NOTU = "İlanın dosyası yok";
+
+/**
  * METINSIZ_KOSULU plus the ads whose PDF was not read (ham.pdf = false; written by the
  * kamuilan, iskurkamu and iskurkurumdisi collectors, and true again once a re-read
- * succeeds). The site shows these as "Okunamadı" instead of a score guessed from the
- * title. On 15.12.2026 this was exactly the set of open ads with under 300 characters.
+ * succeeds) and the ones whose text is only a collector's "title only" note (an İŞKUR ad
+ * whose detail page did not open has no ham.pdf), except the ads that have no file at all
+ * (DOSYASIZ_NOTU). The site does not list an announcement none of whose copies was read
+ * (app/kariyer/page.tsx okunmadiGizliMi) rather than show a score guessed from the title,
+ * and the scorer follows the same rule (worker/degerlendir.ts okunmadanMi). On 15.12.2026
+ * this was exactly the set of open ads with under 300 characters.
  */
-export const OKUNMADI_KOSULU = `${METINSIZ_KOSULU},ham->>pdf.eq.false`;
+export const OKUNMADI_KOSULU = `${METINSIZ_KOSULU},and(aciklama.not.like."*${DOSYASIZ_NOTU}*",or(ham->>pdf.eq.false,aciklama.like."*${YALNIZ_BASLIK_NOTU}*"))`;
 
 /**
  * True when nothing of the ad's text was read: no text, or only the note that it is on

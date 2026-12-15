@@ -29,7 +29,6 @@ import { useToast } from "@/components/Toast";
 import BahceLogo, { MODUL_PALETLERI } from "@/components/BahceLogo";
 import {
   acilacakKopya,
-  ayniDuyuruMu,
   ayniKurumGunu,
   erkenSon,
   saateKadar,
@@ -127,10 +126,10 @@ interface Eslesme {
     kaldirildi?: string | null;
   };
   /** Scoring measurement; `ek` holds the practical fields of prompt v2 (lib/kariyer.ts IlanEki) */
-  olcum?: { ek?: unknown; grup?: unknown; ilk?: unknown } | null;
+  olcum?: { ek?: unknown; grup?: unknown; ilk?: unknown; okunmadan?: unknown } | null;
   /** The same announcement on other official sites; set on the card that stands for the group */
   kopyalar?: { kaynak: string; url: string | null }[];
-  /** No copy of the announcement was read: the score is a guess from the title. Set on the card */
+  /** No copy of the announcement was read: the score is a guess from the title. Set on the card; listed only when she marked it (okunmadiGizliMi) */
   okunmadi?: boolean;
   /** When the announcement was first found: the oldest bulunma() of its listed copies (olcum.ilk, else gorulme). Set on the card */
   bulundu?: string;
@@ -153,11 +152,30 @@ const kopyaBilgisi = (e: Eslesme): DuyuruBilgisi => ({
   sirket: e.ilan?.sirket ?? null,
   son_basvuru: e.ilan?.son_basvuru ?? null,
 });
-/** Scored without its text: not read itself (OKUNMADI_KOSULU) and not scored together with a read copy (olcum.grup) */
+/**
+ * Scored without its text. The scorer says so itself (olcum.okunmadan, worker/degerlendir.ts
+ * okunmadanMi, since 15.12.2026): no copy it scored together had a text. Its word holds
+ * until the row is scored again, so an ad that was just re-read still counts while its
+ * verdict is the title's (the re-score comes at the end of the run, or days later under the
+ * daily cap). Rows without that word: not read itself (OKUNMADI_KOSULU) and not scored
+ * together with a read copy (olcum.grup).
+ */
 const okunmadanPuanli = (e: Pick<Eslesme, "ilan_id" | "olcum">, okunmayan: Set<string>) => {
+  if (e.olcum?.okunmadan === true) return true;
   const grup = e.olcum?.grup;
   return okunmayan.has(e.ilan_id) && !(Array.isArray(grup) && grup.some((id) => id !== e.ilan_id && !okunmayan.has(String(id))));
 };
+/** Her own mark on a row: applied, liked or "not for me" */
+const isaretliMi = (e: Pick<Eslesme, "basvuru_durumu" | "geri_bildirim">) => !!e.basvuru_durumu || !!e.geri_bildirim;
+/**
+ * An announcement none of whose copies was read is not listed: a card without a score only
+ * confused her (user decision, 15.12.2026; until then such cards had a section of their
+ * own, "Okunamadı"). It appears once a read succeeds and the ad is scored on its text. Her
+ * own mark keeps the card: one she applied to, liked or turned down never disappears, nor
+ * does one she un-marked on this visit (`birakilan`), which leaves with the next load.
+ */
+const okunmadiGizliMi = (grup: Eslesme[], okunmayan: Set<string>, birakilan: Set<string>) =>
+  grup.every((x) => okunmadanPuanli(x, okunmayan)) && !grup.some((x) => isaretliMi(x) || birakilan.has(x.ilan_id));
 
 /** A stored ad of a deadline day, for the hands-off check of the cards (see gunIlanlariniGetir) */
 type GunIlani = DuyuruBilgisi & { id: string };
@@ -267,11 +285,6 @@ const GRUP: Record<Karar, { etiket: string; aciklama: string }> = {
   ele: { etiket: "Uymadı", aciklama: "" },
 };
 
-/** The list's sections: the verdict tiers, plus the ads whose text could not be read (never folded) */
-type Bolum = Karar | "okunmadi";
-const BOLUM_SIRASI: Bolum[] = ["bildir", "ozet", "okunmadi", "listele"];
-const OKUNMADI_GRUBU = { etiket: "Okunamadı", aciklama: "Sistem bu ilanların metnini okuyamadı; uygun olabilir, açıp kendin bak" };
-const bolumBilgisi = (k: Bolum) => (k === "okunmadi" ? OKUNMADI_GRUBU : GRUP[k]);
 /**
  * An İŞKUR Kurum Dışı title that is only the employer's name, so it cannot settle the ad.
  * Follows the collector's title form (worker/kaynaklar/iskurkamu.ts kurumDisiBasligi:
@@ -374,7 +387,7 @@ function KariyerUygulamasi() {
   const [eslesmeler, setEslesmeler] = useState<Eslesme[]>([]);
   /** Open ads whose text was not read (scored from the title): never the card over a read copy */
   const [metinsizler, setMetinsizler] = useState<Set<string>>(new Set());
-  /** Open ads scored without their text (OKUNMADI_KOSULU): shown as "Okunamadı", and never the card over a read copy */
+  /** Open ads scored without their text (OKUNMADI_KOSULU): not listed (okunmadiGizliMi), and never the card over a read copy */
   const [okunmayanlar, setOkunmayanlar] = useState<Set<string>>(new Set());
   /**
    * "Uymadı" copies of announcements a title-only copy in the list stands for: loaded only
@@ -441,7 +454,7 @@ function KariyerUygulamasi() {
   const getir = useCallback(async () => {
     // From yesterday (UTC): covers every deadline the list still shows, whatever the time zone
     const dun = new Date(Date.now() - 24 * 3600_000).toISOString().slice(0, 10);
-    const [p, e, t, n, b, y, m, o, oe, isaretli] = await Promise.all([
+    const [p, e, t, n, b, y, m, o, isaretli] = await Promise.all([
       supabase.from("kariyer_profil").select("*").eq("id", 1).maybeSingle(),
       supabase
         .from("kariyer_eslesmeler")
@@ -486,21 +499,6 @@ function KariyerUygulamasi() {
         .or(`son_basvuru.is.null,son_basvuru.gte.${dun}`)
         .or(OKUNMADI_KOSULU)
         .limit(1000),
-      // Hidden "ele" ads that may be shown as "Okunamadı": unread İŞKUR Kurum Dışı ads with
-      // no employer stored (the title is then only its name; see adsizlar below)
-      supabase
-        .from("kariyer_eslesmeler")
-        .select(
-          "ilan_id, puan, gerekce, uyusan, uyusmayan, karar, geri_bildirim, geri_bildirim_notu, risk, uyarilar, basvuru_durumu, basvuru_ts, basvuru_hatirlatma, degerlendirildi, olcum, kariyer_ilanlar!inner(baslik, sirket, sehir, url, kaynak, son_basvuru, kaldirildi, gorulme, bit:ham->>bitTarih)"
-        )
-        .eq("karar", "ele")
-        .is("kariyer_ilanlar.kaldirildi", null)
-        .eq("kariyer_ilanlar.kaynak", "iskurkurumdisi")
-        .is("kariyer_ilanlar.sirket", null)
-        .eq("kariyer_ilanlar.ham->>pdf", "false")
-        .gte("kariyer_ilanlar.son_basvuru", dun)
-        .order("degerlendirildi", { ascending: false })
-        .limit(50),
       // Rows she marked, whatever their place in the 200-row window: a marked copy is never
       // re-scored, so it leaves the window before its sister copies and its card would
       // reopen unmarked. "Başvurdum" also sets geri_bildirim, so one condition covers both.
@@ -544,20 +542,6 @@ function KariyerUygulamasi() {
     // A failed lookup only loses the ordering below; the list itself stands
     const metinsiz = new Set(((m.data ?? []) as { id: string }[]).map((r) => r.id));
     const okunmayan = new Set(((o.data ?? []) as { id: string }[]).map((r) => r.id));
-    // Hidden "ele" ads brought back as "Okunamadı" cards: the text was not read and the
-    // title is only the employer's name, so nothing settled them. Not a title-rule or
-    // filter row, not one scored together with a read copy, and not beside a listed card
-    // of the same announcement.
-    const adsizlar = (oe.data ?? [])
-      .map((r) => ({ ...(r as Omit<Eslesme, "ilan">), ilan: ilanNormalle(r.kariyer_ilanlar as unknown) }))
-      .filter(
-        (x) =>
-          (kalanGun(x.ilan?.son_basvuru) ?? 0) >= 0 &&
-          okunmadanPuanli(x, okunmayan) &&
-          yalnizKurumAdi(x.ilan) &&
-          okunanKararVerebilirMi({ gerekce: x.gerekce, kaynak: x.ilan?.kaynak ?? "", baslik: x.ilan?.baslik ?? "" }) &&
-          !liste.some((y) => ayniDuyuruMu(kopyaBilgisi(x), kopyaBilgisi(y)))
-      );
     // The main list leaves "ele" out, so a read copy that eliminated the announcement is
     // fetched for the days of the title-only copies shown (MSB uzman erbaş, 13.12.2026)
     const gunler = [...new Set(liste.filter((x) => metinsiz.has(x.ilan_id)).map((x) => x.ilan?.son_basvuru?.slice(0, 10)).filter((g): g is string => !!g))];
@@ -605,7 +589,7 @@ function KariyerUygulamasi() {
       }
     }
     // Set together, so a title-only card is never drawn before its read copy arrives
-    setEslesmeler([...liste, ...adsizlar]);
+    setEslesmeler(liste);
     setMetinsizler(metinsiz);
     setOkunmayanlar(okunmayan);
     setEleKopyalar(eleler);
@@ -676,24 +660,27 @@ function KariyerUygulamasi() {
    * When each announcement was first found: the oldest time among its listed copies
    * (bulunma), taken on the whole list (before the filters). "Yeni", "… bulundu",
    * "Son 24 saat" and the count since her last visit read this, so a re-scored old ad is
-   * not new again; degerlendirildi only orders the query. The surfaced "ele" rows stand
-   * alone, as on the cards. `duyurular` holds one entry per announcement of the list's
-   * visible rows that is not past its closing hour; a card that a read "ele" copy hides is
-   * still counted.
+   * not new again; degerlendirildi only orders the query. A copy scored without its text
+   * does not date a card that has a read copy: the card was not listed before that one
+   * (okunmadiGizliMi), unless she marked the unread copy, which kept it listed. `duyurular` holds one entry per announcement of the list's visible
+   * rows that is listed and not past its closing hour; a card that a read "ele" copy hides
+   * is still counted.
    */
   const ilkBulunma = useMemo(() => {
     const idyeGore = new Map<string, string>();
     const duyurular: string[] = [];
-    const tekler = eslesmeler.filter((e) => e.karar === "ele").map((e) => [e]);
-    for (const grup of [...duyuruGruplari(eslesmeler.filter((e) => e.karar !== "ele"), kopyaBilgisi), ...tekler]) {
-      const ilk = enEski(grup.map(bulunma)) ?? bulunma(grup[0]);
+    for (const grup of duyuruGruplari(eslesmeler, kopyaBilgisi)) {
+      const okunan = grup.filter((x) => !okunmadanPuanli(x, okunmayanlar) || isaretliMi(x) || birakilan.has(x.ilan_id));
+      const ilk = enEski((okunan.length ? okunan : grup).map(bulunma)) ?? bulunma(grup[0]);
       for (const e of grup) idyeGore.set(e.ilan_id, ilk);
+      // An unread announcement is not listed (gruplar), so it is not counted as new either
+      if (okunmadiGizliMi(grup, okunmayanlar, birakilan)) continue;
       // Past its closing hour the card is not listed (gruplar), so it is not counted as new
       const son = grup.reduce<string | null>((s, x) => erkenSon(s, x.ilan?.son), null);
       if ((kalanGun(son) ?? 0) >= 0) duyurular.push(ilk);
     }
     return { idyeGore, duyurular };
-  }, [eslesmeler]);
+  }, [eslesmeler, okunmayanlar, birakilan]);
 
   /**
    * Şehir süzgeci: ilanın konumunda tanınan il varsa ona göre; il tanınmıyorsa
@@ -714,7 +701,7 @@ function KariyerUygulamasi() {
   const eleIdleri = useMemo(() => new Set(eleKopyalar.map((e) => e.ilan_id)), [eleKopyalar]);
 
   const gruplar = useMemo(() => {
-    const g: Record<Bolum, Eslesme[]> = { bildir: [], ozet: [], okunmadi: [], listele: [], ele: [] };
+    const g: Record<Karar, Eslesme[]> = { bildir: [], ozet: [], listele: [], ele: [] };
     // Copies of one announcement from several official sites become one card
     // (lib/kariyer.ts duyuruGruplari). The card is the copy she marked: applied first, then
     // liked, then "not for me" (her mark sits on one copy and speaks for the announcement,
@@ -725,7 +712,7 @@ function KariyerUygulamasi() {
     // card goes with it to "ele", which this list does not show. That happens only when the
     // grouping is unambiguous (lib/kariyer.ts okunanKopyaSozSahibiMi); otherwise the "ele"
     // copy is left out and the card shows as before. The others are linked from the card,
-    // none is lost.
+    // none is lost. A card none of whose copies was read is not listed (okunmadiGizliMi).
     const oncelik = (e: Eslesme) => [
       e.basvuru_durumu ? 0 : 1,
       // A copy she un-marked on this visit keeps leading, so the open card does not swap
@@ -743,8 +730,8 @@ function KariyerUygulamasi() {
     };
     const bilgi = kopyaBilgisi;
     const eleMi = (e: Eslesme) => eleIdleri.has(e.ilan_id);
-    // Without the surfaced "ele" rows (getir: adsizlar): those are cards of their own
-    const asil = eslesmeler.filter((e) => e.karar !== "ele");
+    // The listed rows: getir loads no "ele" row into eslesmeler
+    const asil = eslesmeler;
     const okunmadiMi = (e: Eslesme) => okunmadanPuanli(e, okunmayanlar);
     // Whether an "ele" copy may speak for a card is judged on the whole list plus every
     // stored ad of those days (gunIlanlari: "ele", filtered, older or unscored copies too),
@@ -780,6 +767,8 @@ function KariyerUygulamasi() {
       })
       // A group of "ele" copies alone was never a card of this list
       .filter((grup) => grup.some((x) => !eleMi(x)))
+      // Nor is an announcement no copy of which was read, unless she marked it
+      .filter((grup) => !okunmadiGizliMi(grup, okunmayanlar, birakilan))
       .map((grup): Eslesme => {
         const [ana, ...diger] = [...grup].sort(once);
         // No copy of the announcement was read: its score is a guess from the title
@@ -802,18 +791,15 @@ function KariyerUygulamasi() {
       })
       // A card past its closing hour leaves the list the same day
       .filter((e) => (kalanGun(e.ilan?.son) ?? 0) >= 0);
-    for (const e of kartlar) g[e.okunmadi && e.karar !== "ele" ? "okunmadi" : e.karar]?.push(e);
-    // The surfaced "ele" rows: cards of their own, after the filters
-    for (const e of suzulmus) if (e.karar === "ele") g.okunmadi.push({ ...e, okunmadi: true, bulundu: ilkBulunma.idyeGore.get(e.ilan_id) ?? bulunma(e) });
+    // An unread card she marked stays in the tier of its title-only verdict
+    for (const e of kartlar) g[e.karar]?.push(e);
     // Inside each group: deadline within three days first (a 60 closing tomorrow must not
     // sit under a 70 with three weeks left), then by score
     const acil = (e: Eslesme) => {
       const k = kalanGun(e.ilan?.son);
       return k !== null && k >= 0 && k <= 3 ? 0 : 1;
     };
-    for (const k of BOLUM_SIRASI) g[k].sort((a, b) => acil(a) - acil(b) || b.puan - a.puan);
-    // An unread card's score is a guess: by deadline alone
-    g.okunmadi.sort((a, b) => (kalanGun(a.ilan?.son) ?? 999) - (kalanGun(b.ilan?.son) ?? 999));
+    for (const k of SIRA) g[k].sort((a, b) => acil(a) - acil(b) || b.puan - a.puan);
     return g;
   }, [suzulmus, eslesmeler, eleKopyalar, gunIlanlari, eleIdleri, metinsizler, okunmayanlar, ilkBulunma, birakilan]);
 
@@ -974,7 +960,13 @@ function KariyerUygulamasi() {
         {yukleniyor ? (
           <IlanIskeleti />
         ) : etkinSekme === "tumu" ? (
-          <TumuEkrani liste={tumu} onGeri={() => setSekme("eslesmeler")} />
+          // A visible verdict given without the ad's text is left out here as well
+          // (okunmadiGizliMi; per row, this list is not folded into cards). An "ele" row
+          // stays: the title settled it, there is no guessed score to mistake for a real one
+          <TumuEkrani
+            liste={tumu && tumu.filter((x) => x.karar === "ele" || isaretliMi(x) || !okunmadanPuanli(x, okunmayanlar))}
+            onGeri={() => setSekme("eslesmeler")}
+          />
         ) : etkinSekme === "basvurular" ? (
           <BasvurularEkrani
             liste={basvurular}
@@ -1280,7 +1272,7 @@ function EslesmeEkrani({
   son24,
   onSuzgec,
 }: {
-  gruplar: Record<Bolum, Eslesme[]>;
+  gruplar: Record<Karar, Eslesme[]>;
   sonTarama: Tarama | null;
   profilBos: boolean;
   onGeriBildir: (e: Eslesme, gb: GeriBildirim | null, not?: string | null) => void;
@@ -1299,7 +1291,7 @@ function EslesmeEkrani({
   son24: boolean;
   onSuzgec: (sehirler: string[], son24: boolean) => void;
 }) {
-  const toplam = BOLUM_SIRASI.reduce((n, k) => n + gruplar[k].length, 0);
+  const toplam = SIRA.reduce((n, k) => n + gruplar[k].length, 0);
   // One failed attempt is not a delay: government servers hiccup and the next hourly run retries.
   // A site counts only once it is past its own interval (bayat); the panel still lists the failure.
   const sorunlu = kaynaklar.filter((k) => k.bayat);
@@ -1469,7 +1461,7 @@ function EslesmeEkrani({
           </div>
         )
       ) : (
-        BOLUM_SIRASI.map((k) => {
+        SIRA.map((k) => {
           const liste = gruplar[k];
           if (!liste.length) return null;
           const katlanir = k === "listele";
@@ -1477,7 +1469,7 @@ function EslesmeEkrani({
           const listeId = `kariyer-grup-${k}`;
           const baslik = (
             <span className="flex items-center gap-2">
-              <span className="text-[14px] font-semibold text-[var(--k-t1)]">{bolumBilgisi(k).etiket}</span>
+              <span className="text-[14px] font-semibold text-[var(--k-t1)]">{GRUP[k].etiket}</span>
               <span className="grid h-5 min-w-5 place-items-center rounded-full bg-white/[0.10] px-1.5 text-[11.5px] tabular-nums text-[var(--k-t2)]">
                 {liste.length}
               </span>
@@ -1497,7 +1489,7 @@ function EslesmeEkrani({
                     >
                       <span className="min-w-0 flex-1">
                         {baslik}
-                        <span className="mt-0.5 block text-[12px] font-normal text-[var(--k-t2)]">{bolumBilgisi(k).aciklama}</span>
+                        <span className="mt-0.5 block text-[12px] font-normal text-[var(--k-t2)]">{GRUP[k].aciklama}</span>
                       </span>
                       <ChevronDown
                         size={16}
@@ -1522,7 +1514,7 @@ function EslesmeEkrani({
               ) : (
                 <>
                   <h2>{baslik}</h2>
-                  <p className="mt-0.5 text-[12px] text-[var(--k-t2)]">{bolumBilgisi(k).aciklama}</p>
+                  <p className="mt-0.5 text-[12px] text-[var(--k-t2)]">{GRUP[k].aciklama}</p>
                 </>
               )}
               {acik && (
@@ -1561,7 +1553,7 @@ function EslesmeEkrani({
 const SEBEPLER = ["Alanım değil", "Şartları taşımıyorum", "Şehir / mesafe", "Maaş düşük"] as const;
 
 /** Eşleşme var mı — süzgeç satırı boş listede de görünsün ama hiç eşleşme yokken görünmesin */
-const eslesmeVarMi = (g: Record<Bolum, Eslesme[]>) => BOLUM_SIRASI.some((k) => g[k].length > 0);
+const eslesmeVarMi = (g: Record<Karar, Eslesme[]>) => SIRA.some((k) => g[k].length > 0);
 
 /** "18 Aralık Cuma" for a deadline or exam day ("4 Ocak 2028 Salı" outside this year) */
 const uzunGun = (gun: string) =>
@@ -1644,7 +1636,7 @@ function EslesmeKarti({
   const kalan = kalanGun(e.ilan.son);
   const saat = sonSaati(e.ilan.son);
   const gecti = kalan !== null && kalan < 0;
-  const sessiz = uymaz || (gecti && !basvurdu) || (e.karar === "ele" && !okunmadi);
+  const sessiz = uymaz || (gecti && !basvurdu) || e.karar === "ele";
 
   const kapat = () => {
     setAcik(false);

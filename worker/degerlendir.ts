@@ -39,6 +39,7 @@ import {
 } from "../lib/kariyer-cikarim";
 import {
   baskaCagriKarisabilir,
+  DOSYASIZ_NOTU,
   duyuruEngeli,
   duyuruGruplari,
   ekDogrula,
@@ -48,6 +49,7 @@ import {
   ISKUR_KAMU_KOSULU,
   kamuIlaniMi,
   kararVer,
+  metniOkunmadiMi,
   onlisansProfiliMi,
   OZEL_KAYNAK_LISTESI,
   parmakIzi,
@@ -56,6 +58,7 @@ import {
   riskliPuan,
   sadelestir,
   sertFiltre,
+  YALNIZ_BASLIK_NOTU,
   yasHesapla,
   type FiltreProfili,
   type HamIlan,
@@ -857,6 +860,27 @@ function maliyetToplami(o: Record<string, unknown> | null | undefined): number {
 }
 
 /**
+ * No copy of the announcement gave a text: no text at all, only the "on the institution's
+ * site" note or a collector's "title only" note, or a file that was not read. The site
+ * does not list such an announcement (lib/kariyer.ts OKUNMADI_KOSULU, app/kariyer/page.tsx
+ * okunmadiGizliMi); keep in step. One thing only this side can tell: the note of a linked
+ * notice (worker/takip.ts writes it in front of the text, and keeps it in ham.takip) is not
+ * the ad's own text, so an ad that has nothing else is still unread. The site reads the
+ * result (olcum.okunmadan) before its own rule for that reason. An ad that has no file at
+ * all (DOSYASIZ_NOTU) is read: its title is the whole ad (user decision, 15.12.2026).
+ */
+function okunmadanMi(uyeler: GrupUyesi[]): boolean {
+  return uyeler.every((u) => {
+    if ((u.ham.aciklama ?? "").includes(DOSYASIZ_NOTU)) return false;
+    const h = u.ham.ham as { pdf?: unknown; takip?: unknown } | null | undefined;
+    if (h?.pdf === false || h?.pdf === "false") return true;
+    const notlar = Array.isArray(h?.takip) ? h.takip.map((k) => (k as { not?: unknown } | null)?.not) : [];
+    const metin = notlar.reduce<string>((m, n) => (typeof n === "string" && n ? m.replace(n, "") : m), u.ham.aciklama ?? "");
+    return metniOkunmadiMi(metin) || metin.includes(YALNIZ_BASLIK_NOTU);
+  });
+}
+
+/**
  * What a new verdict does to a row's e-mail stamp, and the olcum keys that keep the stamp's
  * history across re-scores (each re-score replaces olcum).
  *
@@ -870,7 +894,7 @@ function maliyetToplami(o: Record<string, unknown> | null | undefined): number {
  * applied to or turned down any copy: the site marks only the card's copy, and
  * worker/yenidenoku.ts skips such ads for the same reason.
  */
-function damgaKarari(u: GrupUyesi, karar: string, duyuru: { gucluGitti: boolean; reddedildi: boolean }) {
+function damgaKarari(u: GrupUyesi, karar: string, duyuru: { gucluGitti: boolean; reddedildi: boolean; okunmadan: boolean }) {
   const onceki = u.onceki;
   const o = onceki?.olcum ?? {};
   const bekleyenDamga = typeof o.yukseldiDamga === "string" ? o.yukseldiDamga : null;
@@ -885,11 +909,19 @@ function damgaKarari(u: GrupUyesi, karar: string, duyuru: { gucluGitti: boolean;
   // such a row through an "ele" verdict, so that it is not stamped as new when it returns.
   // A mail stamp proves the same for a row that fell to "ele" before the field existed
   // (only "bildir"/"ozet" rows are ever mailed).
+  // A verdict given without any copy's text is not a visible one either: the site does not
+  // list such an announcement (okunmadanMi). The row gets no stamp and carries `okunmadan`
+  // instead; the first verdict on its text then stamps it, so the ad shows as new when it
+  // enters the list (15.12.2026; the title-only verdict's stamp made it look days old).
+  // `gorunmedi` carries that through an "ele" verdict on the text: the row was mailed
+  // perhaps (a title-only "ozet"), but never listed, so a later visible verdict is its first.
+  const gizliydi = o.okunmadan === true || o.gorunmedi === true;
   const eskiIlk = typeof o.ilk === "string" ? o.ilk : null;
   const gorulduydu =
-    o.gorulduydu === true || (!!onceki && !eskiIlk && (onceki.karar !== "ele" || !!damga || o.gucluGitti === true));
-  const ilk = eskiIlk ?? (karar === "ele" || gorulduydu ? null : new Date().toISOString());
+    o.gorulduydu === true || (!!onceki && !gizliydi && !eskiIlk && (onceki.karar !== "ele" || !!damga || o.gucluGitti === true));
+  const ilk = eskiIlk ?? (karar === "ele" || gorulduydu || duyuru.okunmadan ? null : new Date().toISOString());
   const kalici = {
+    ...(duyuru.okunmadan ? { okunmadan: true } : gizliydi && karar === "ele" ? { gorunmedi: true } : {}),
     ...(gucluGittiMi(u) ? { gucluGitti: true } : {}),
     ...(gecmis ? { gecmisMaliyetUsd: gecmis } : {}),
     ...(Array.isArray(o.farkliKopyalar) ? { farkliKopyalar: o.farkliKopyalar } : {}),
@@ -957,6 +989,7 @@ async function puanlaVeKaydet(
     // An announcement that went out as a strong match through any copy is not news again
     gucluGitti: uyeler.some(gucluGittiMi),
     reddedildi: uyeler.some((u) => u.onceki?.geriBildirim === "ilgilenmedim" || u.onceki?.basvurdu),
+    okunmadan: okunmadanMi(uyeler),
   };
   const simdi = new Date().toISOString();
 
