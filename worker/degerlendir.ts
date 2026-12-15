@@ -136,7 +136,7 @@ export async function tumSatirlar<T>(
  * sayılmaz; 13.12.2026'ya kadar yeniden puanlanan satır eski günlerin ücretini de bugüne
  * yazıyordu (denetim). Bu sürümden önce bugün yazılmış satırlar gün sonuna dek fazla sayar.
  */
-async function bugunkuHarcama(db: SupabaseClient): Promise<number> {
+async function bugunkuHarcama(db: SupabaseClient, log: (m: string) => void): Promise<number> {
   const gun = new Date().toISOString().slice(0, 10);
   let satirlar: { maliyetUsd?: unknown; onceki?: unknown }[];
   try {
@@ -153,7 +153,26 @@ async function bugunkuHarcama(db: SupabaseClient): Promise<number> {
   }
   // oncekiMaliyetUsd: calls of an earlier pass spent today (a second pass, a re-score of a
   // row first scored today); what earlier days spent sits in gecmisMaliyetUsd
-  return satirlar.reduce((t, r) => t + (Number(r.maliyetUsd) || 0) + (Number(r.onceki) || 0), 0);
+  const puanlama = satirlar.reduce((t, r) => t + (Number(r.maliyetUsd) || 0) + (Number(r.onceki) || 0), 0);
+  // Plus what reading scanned PDFs and image files cost today: worker/ana.ts writes it on
+  // each scan's row (15.12.2026; until then that spend was under no cap at all). The reads
+  // themselves are not stopped by the cap, they only use it up: an unread ad is scored blind
+  const okumalariOku = () =>
+    db.from("kariyer_taramalar").select("okuma_maliyet").gte("baslangic", `${gun}T00:00:00Z`).gt("okuma_maliyet", 0).limit(1000);
+  let { data, error } = await okumalariOku();
+  // The column is added by db/kariyer-okuma-maliyeti.sql; before that nothing is counted
+  // (42703: "column kariyer_taramalar.okuma_maliyet does not exist", measured 15.12.2026)
+  const sutunYok = (h: { code?: string; message: string }) => h.code === "42703" || /okuma_maliyet/.test(h.message);
+  if (error && sutunYok(error)) return puanlama;
+  // One more try: this half of the sum must not stop the scoring over a passing hiccup
+  if (error) ({ data, error } = await okumalariOku());
+  if (error) {
+    if (sutunYok(error)) return puanlama;
+    // Still unknown: the cap counts as full, like above
+    log(`dosya okuma harcaması okunamadı: ${error.message}`);
+    return Number.POSITIVE_INFINITY;
+  }
+  return puanlama + ((data ?? []) as { okuma_maliyet?: unknown }[]).reduce((t, r) => t + (Number(r.okuma_maliyet) || 0), 0);
 }
 
 /**
@@ -1357,7 +1376,7 @@ export async function ilanlariDegerlendir(
 
 /** Koşu başında bir kez: bugün ne harcandı, tavana ne kaldı */
 async function butceyiKur(db: SupabaseClient, log: (m: string) => void) {
-  const harcanan = await bugunkuHarcama(db);
+  const harcanan = await bugunkuHarcama(db, log);
   const kalanUsd = GUNLUK_TAVAN_USD - harcanan;
   if (!Number.isFinite(harcanan)) log("günlük harcama okunamadı — puanlama bu koşuda durdu, toplama sürüyor");
   else if (kalanUsd <= 0) log(`günlük tavan dolu ($${harcanan.toFixed(2)} / $${GUNLUK_TAVAN_USD}) — bu koşuda puanlama yok`);

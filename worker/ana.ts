@@ -34,10 +34,11 @@ import { adaletTara } from "./kaynaklar/adalet";
 import { osymTara } from "./kaynaklar/osym";
 import { pomemTara } from "./kaynaklar/pomem";
 import { iskurKamuTara, iskurKurumDisiTara } from "./kaynaklar/iskurkamu";
+import { okumaHarcamasiniAl } from "./kaynaklar/belge";
 import { bosOzet, cikarimSayaciniSifirla, ilanlariDegerlendir, tumSatirlar, yarimKalanlariTamamla, type DegerlendirmeOzeti } from "./degerlendir";
 import { bildirimleriGonder, gelistiriciyeUyar, kirilmaUyarisi, sessizSifirUyarisi } from "./bildir";
 import { kpssDuyurulariniIsle, kpssSonuclariniIsle } from "./kpss/yukle";
-import { metniEksikMi, servisArizaliMi, servisBekleyen, tekrarOkunacaklar, tekrarOkunanlariYaz } from "./yenidenoku";
+import { hizliBekleyenSayisi, hizliHaklariGeriVer, metniEksikMi, servisArizaliMi, servisBekleyen, tekrarOkunacaklar, tekrarOkunanlariYaz } from "./yenidenoku";
 import { belgeAdresleriniYaz, eskiBelgeleriSil, type BelgeAdresi } from "./kaynaklar/belgedepo";
 import { bagliDuyurulariOku, kayitlilariOku, sonGunleriUzat, takipleriUygula, type SonGun } from "./takip";
 import type { KayitliIlan, TakipBaglantisi } from "./kaynaklar/takip";
@@ -157,6 +158,10 @@ interface KaynakSonucu {
   arananlar?: string[];
   /** Partial failure worth showing on the scan record (e.g. "8/12 terim düştü: HTTP 429") */
   uyari?: string;
+  /** İŞKUR: the firewall refused a page or file request; the next scan is not brought forward for waiting files */
+  reddedildi?: boolean;
+  /** İŞKUR: open rows the scan really read (gorulen can be the map's total with no row read) */
+  satir?: number;
   /** ÖSYM only: KPSS results announcements, read into Tercih Rehberi (kpssSonuclariniIsle) */
   sonucDuyurulari?: { donem: string; url: string }[];
   /** Deadlines the list rows give for known ads; a later one extends the stored date */
@@ -292,8 +297,68 @@ function ozetBirlestir(a: DegerlendirmeOzeti, b: DegerlendirmeOzeti): Degerlendi
   };
 }
 
+/** Visual-read spend of the scans of the run in progress (the run's log line adds it up) */
+let kosuOkumaHarcamasi = 0;
+/**
+ * false for the rest of a run once the database said kariyer_taramalar.okuma_maliyet is not
+ * there (db/kariyer-okuma-maliyeti.sql not run yet): the spend is then logged only
+ */
+let okumaSutunuVar = true;
+let okumaSutunuDuyuruldu = false;
+/**
+ * Read spend that is on no row yet: the scan's row could not be created or the write
+ * failed. Kept across scans and runs and added to the next row that takes a write (for the
+ * day's total it does not matter which scan's row holds it).
+ */
+let yazilamayanOkuma = 0;
+
+/**
+ * Takes the visual-read spend collected since the last call (worker/kaynaklar/belge.ts) and
+ * puts it on the scan's row, where worker/degerlendir.ts bugunkuHarcama counts it toward
+ * the day's cap. Called as soon as the source returned, so the scoring of that same scan's
+ * ads already sees it, and again when the row is closed; `satir.yazilan` is what the row
+ * holds so far. A write of its own: a missing column must not keep the scan from being
+ * recorded. Best effort.
+ */
+async function okumaHarcamasiniKaydet(db: Db, taramaId: string | undefined, satir: { yazilan: number }): Promise<void> {
+  const yeni = okumaHarcamasiniAl();
+  kosuOkumaHarcamasi += yeni;
+  // Without the column nothing is carried over: it would all land on the day the SQL is run
+  if (!okumaSutunuVar) return;
+  yazilamayanOkuma += yeni;
+  if (!taramaId || !(yazilamayanOkuma > 0)) return;
+  const tutar = Number((satir.yazilan + yazilamayanOkuma).toFixed(6));
+  const { error } = await db.from("kariyer_taramalar").update({ okuma_maliyet: tutar }).eq("id", taramaId);
+  if (!error) {
+    satir.yazilan = tutar;
+    yazilamayanOkuma = 0;
+    return;
+  }
+  // PGRST204: the API does not know the column (measured 15.12.2026, before the SQL was run)
+  if (error.code !== "PGRST204" && !/okuma_maliyet/.test(error.message)) {
+    log(`dosya okuma maliyeti yazılamadı, sonraki taramada yeniden denenecek: ${error.message}`);
+    return;
+  }
+  okumaSutunuVar = false;
+  yazilamayanOkuma = 0;
+  if (!okumaSutunuDuyuruldu) {
+    okumaSutunuDuyuruldu = true;
+    log("dosya okuma maliyeti günlük tavana sayılamıyor: kariyer_taramalar.okuma_maliyet sütunu yok (db/kariyer-okuma-maliyeti.sql)");
+  }
+}
+
 /** Partial-failure scans are tried again after this many minutes at most */
 const UYARI_ARALIGI_DK = 120;
+/**
+ * An İŞKUR scan that left an ad's own file undownloaded (a dropped connection) is tried
+ * again on the next hourly run: 50, not 60, so a run starting a little early still counts.
+ * Bounded per ad by worker/yenidenoku.ts EN_COK_INDIRME_DENEMESI. Not after a firewall
+ * refusal (a page or a file), and not when the scan read no rows at all (the next one
+ * would not reach the files either).
+ */
+const HIZLI_ARALIGI_DK = 50;
+/** Marks that scan's warning; yakinZamandaTarandiMi reads it back from the record */
+const HIZLI_NOTU = "ilanın dosyası indirilemedi ya da okunmayı bekliyor, bir sonraki koşuda yeniden denenecek";
 
 /**
  * Kaynağın son başarılı taraması şu kadar dakikadan yeniyse atla. A scan that finished with
@@ -310,7 +375,7 @@ async function yakinZamandaTarandiMi(db: Db, kaynak: Kaynak, dk: number): Promis
     .limit(20);
   const son = ((data ?? []) as { bitis: string | null; hata: string | null }[]).find((r) => !taramaDustuMu(r.hata));
   if (!son?.bitis) return false;
-  const aralik = son.hata ? Math.min(dk, UYARI_ARALIGI_DK) : dk;
+  const aralik = son.hata ? Math.min(dk, son.hata.includes(HIZLI_NOTU) ? HIZLI_ARALIGI_DK : UYARI_ARALIGI_DK) : dk;
   return Date.now() - new Date(son.bitis).getTime() < aralik * 60_000;
 }
 
@@ -402,11 +467,17 @@ async function kaynagiKos(db: Db, k: KaynakTanimi, profil: KariyerProfili, filtr
   const kapat = (alanlar: Record<string, unknown>) =>
     tarama ? db.from("kariyer_taramalar").update({ bitis: new Date().toISOString(), ...alanlar }).eq("id", tarama.id) : Promise.resolve();
 
+  // Kept outside the try: when the scan itself fails, the quick-retry tries taken for it
+  // are handed back (hizliHaklariGeriVer)
+  let tekrar: Awaited<ReturnType<typeof tekrarOkunacaklar>> = new Map();
+  let tarandi = false;
+  /** Read spend already written on this scan's row (okumaHarcamasiniKaydet) */
+  const okumaSatiri = { yazilan: 0 };
   try {
     const bilinenKimlikler = await bilinenKimlikleriOku(db, k.ad);
     // Ads whose text could not be read are read again once a day (yenidenoku.ts): to the
     // source they are unknown. Best effort, the scan itself must not depend on it.
-    const tekrar = await tekrarOkunacaklar(db, k.ad, filtre).catch((h) => {
+    tekrar = await tekrarOkunacaklar(db, k.ad, filtre).catch((h) => {
       log(`${k.etiket}: ${(h as Error).message}`);
       return new Map() as Awaited<ReturnType<typeof tekrarOkunacaklar>>;
     });
@@ -421,6 +492,10 @@ async function kaynagiKos(db: Db, k: KaynakTanimi, profil: KariyerProfili, filtr
     );
     const kayipOnce = servisKaybi;
     const sonuc = await k.tara({ sehirler: filtre.sehirler, bilinenKimlikler, tekrar: new Set(tekrar.keys()), kayitlilar, bagliDuyurular, log });
+    tarandi = true;
+    // Before this scan's own ads are scored: the day's spend they are measured against
+    // (ilanlariDegerlendir below) then includes what reading their files just cost
+    await okumaHarcamasiniKaydet(db, tarama?.id, okumaSatiri).catch((h) => log(`${k.etiket}: ${(h as Error).message}`));
     const okumaKaybi = servisKaybi - kayipOnce;
     const yeniIlanlar = sonuc.ilanlar.filter((i) => !i.kaynakId || !tekrar.has(i.kaynakId));
     log(`${k.etiket}: ${sonuc.gorulen} görüldü, ${yeniIlanlar.length} yeni`);
@@ -468,18 +543,32 @@ async function kaynagiKos(db: Db, k: KaynakTanimi, profil: KariyerProfili, filtr
     }).length;
     const bekleyen = servisBekleyen(k.ad) + denenmeyen;
     const bekleyenNotu = bekleyen ? `${bekleyen} dosya okuma servisini bekliyor, yeniden denenecek` : undefined;
-    const uyari = [sonuc.uyari, servisNotu, bekleyenNotu, ...ozet.hatalar.slice(0, 5)].filter(Boolean).join(" | ");
+    // Ads whose own file was not downloaded (the connection dropped) or waits to be read as
+    // an image: the note brings the next scan within HIZLI_ARALIGI_DK
+    const hizli = (sonuc.satir ?? sonuc.gorulen) && !sonuc.reddedildi ? hizliBekleyenSayisi(k.ad, tekrar, sonuc.ilanlar, filtre) : 0;
+    // The firewall cut the scan short: the files picked for a quick retry that it never got
+    // to keep their try (no hurried scan follows, so this does not knock any more often)
+    if (sonuc.reddedildi) {
+      const ulasilmayan = new Map([...tekrar].filter(([kimlik]) => !okunanlar.has(kimlik)));
+      await hizliHaklariGeriVer(db, ulasilmayan, log).catch((h) => log(`${k.etiket}: ${(h as Error).message}`));
+    }
+    const hizliNotu = hizli ? `${hizli} ${HIZLI_NOTU}` : undefined;
+    const uyari = [sonuc.uyari, servisNotu, bekleyenNotu, hizliNotu, ...ozet.hatalar.slice(0, 5)].filter(Boolean).join(" | ");
     await kapat({
       bulunan: sonuc.gorulen,
       yeni: ozet.yeni,
       hata: uyari ? `${TARAMA_UYARISI}${uyari}` : null,
     });
+    await okumaHarcamasiniKaydet(db, tarama?.id, okumaSatiri).catch((h) => log(`${k.etiket}: ${(h as Error).message}`));
     if (!sonuc.gorulen) await sessizSifirUyarisi(db, k.ad, k.etiket).catch((h) => log(`uyarı gönderilemedi: ${h}`));
     return ozet;
   } catch (e) {
     const mesaj = (e as Error).message;
     log(`${k.etiket} taraması DÜŞTÜ: ${mesaj}`);
     await kapat({ hata: mesaj });
+    // A scan that failed half-way may have paid for reads before it did
+    await okumaHarcamasiniKaydet(db, tarama?.id, okumaSatiri).catch((h) => log(`${k.etiket}: ${(h as Error).message}`));
+    if (!tarandi) await hizliHaklariGeriVer(db, tekrar, log).catch((h) => log(`${k.etiket}: ${(h as Error).message}`));
     // Kaynak kırılması sessiz kalmasın: arka arkaya düşüyorsa uyarı e-postası
     await kirilmaUyarisi(db, k.ad, mesaj).catch((h) => log(`uyarı gönderilemedi: ${h}`));
     const ozet = bosOzet();
@@ -502,6 +591,11 @@ export async function tekKosu(): Promise<void> {
   const db = createServerSupabaseClient();
   // Each run gets its own share of fresh extractions for re-scores (worker/degerlendir.ts)
   cikarimSayaciniSifirla();
+  // The run's visual-read spend is counted from here (worker/kaynaklar/belge.ts); the
+  // column is tried again each run, so the day's cap starts counting it once the SQL is run
+  okumaHarcamasiniAl();
+  kosuOkumaHarcamasi = 0;
+  okumaSutunuVar = true;
   const { profil, filtre, bildirimEposta } = await profiliOku(db);
 
   // No source searches by term any more (public sites are read whole), so an empty
@@ -543,6 +637,8 @@ export async function tekKosu(): Promise<void> {
   // A re-score lifted to a strong match (or a left-over ad scored strong) goes out this run
   if (yarim.bildir) await bildir();
 
+  // Each scan's reads, plus any made outside a scan (none today; not on a scan's row then)
+  const okuma = kosuOkumaHarcamasi + okumaHarcamasiniAl();
   log(
     `bitti: ${toplam.yeni} yeni, ${toplam.filtreElenen} filtrede elendi, ` +
       (toplam.kapiElenen ? `${toplam.kapiElenen} ön elemede elendi, ` : "") +
@@ -550,7 +646,10 @@ export async function tekKosu(): Promise<void> {
       (toplam.tavanBekleyen ? `, ${toplam.tavanBekleyen} tavanda bekliyor` : "") +
       (toplam.cikarimBekleyen ? `, ${toplam.cikarimBekleyen} yeniden puanlama sonraki koşuya kaldı` : "") +
       `, ` +
-      `$${toplam.maliyetUsd.toFixed(4)}` +
+      // Scoring plus what reading scanned PDFs and image files cost; the second used to be
+      // in no total (only in each file's own log line)
+      `$${(toplam.maliyetUsd + okuma).toFixed(4)}` +
+      (okuma ? ` (puanlama $${toplam.maliyetUsd.toFixed(4)} + dosya okuma $${okuma.toFixed(4)})` : "") +
       (toplam.hatalar.length ? `, ${toplam.hatalar.length} hata` : "")
   );
   for (const h of toplam.hatalar.slice(0, 5)) log(`  ! ${h}`);

@@ -196,6 +196,11 @@ export async function anthropicPdfOku(secenek: {
   /** OpenRouter-style slug, e.g. "anthropic/claude-sonnet-5.5" */
   model: string;
   pdf: Uint8Array;
+  /**
+   * What `pdf` holds. Default "application/pdf" (a `document` block); an image type sends
+   * the same bytes as an `image` block (a scanned announcement published as .jpg/.png)
+   */
+  ortam?: "application/pdf" | "image/jpeg" | "image/png";
   /** What to do with the document (the instruction text block after it) */
   talimat: string;
   /** Visible-output budget (thinking headroom is added on top); default 24_000 */
@@ -219,6 +224,11 @@ export async function anthropicPdfOku(secenek: {
   const timeoutMs = secenek.timeoutMs ?? 180_000;
   const kesici = new AbortController();
   const sayac = setTimeout(() => kesici.abort(), timeoutMs);
+  const veri = Buffer.from(secenek.pdf).toString("base64");
+  const dosya =
+    secenek.ortam && secenek.ortam !== "application/pdf"
+      ? { type: "image" as const, source: { type: "base64" as const, media_type: secenek.ortam, data: veri } }
+      : { type: "document" as const, source: { type: "base64" as const, media_type: "application/pdf" as const, data: veri } };
   let cevap: Anthropic.Beta.BetaMessage;
   try {
     cevap = await (yol === "anthropic" ? istemciyiAl() : yedekIstemciyiAl())
@@ -231,7 +241,7 @@ export async function anthropicPdfOku(secenek: {
               role: "user",
               content: [
                 // Document first, instruction after it (recommended order for PDF input)
-                { type: "document", source: { type: "base64", media_type: "application/pdf", data: Buffer.from(secenek.pdf).toString("base64") } },
+                dosya,
                 { type: "text", text: secenek.talimat },
               ],
             },

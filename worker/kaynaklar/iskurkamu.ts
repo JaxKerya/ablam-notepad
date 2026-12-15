@@ -214,6 +214,10 @@ export interface IskurKamuSonucu {
   uyari?: string;
   /** The row's deadline for known ads: a later one extends the stored date (worker/takip.ts) */
   sonGunler: { kaynakId: string; sonBasvuru: string }[];
+  /** The firewall refused a page or file request and the rest was left to a later scan: that scan is not hurried */
+  reddedildi?: boolean;
+  /** Open rows this scan really read; gorulen is the map's total when no province of the profile has an ad */
+  satir: number;
 }
 
 export interface IskurKamuSecenekleri {
@@ -251,7 +255,8 @@ interface Satir {
 // Same wording as kamuilan.ts: without a note the scorer cannot tell "nothing
 // was published" from "the text could not be read".
 const TARANMIS_PDF_NOTU = "[İlanın PDF'i taranmış görüntü; metni okunamadı. Koşullar ilanın aslından doğrulanmalı.]";
-const INDIRILEMEDI_NOTU = "[İlanın PDF'i indirilemedi; yalnız başlık biliniyor. Koşullar ilanın aslından doğrulanmalı.]";
+// "dosyası", not "PDF'i": the file may be a Word document or, since 15.12.2026, an image
+const INDIRILEMEDI_NOTU = "[İlanın dosyası indirilemedi; yalnız başlık biliniyor. Koşullar ilanın aslından doğrulanmalı.]";
 const DOSYA_YOK_NOTU = "[İlanın dosyası yok; yalnız başlık biliniyor.]";
 const okunamadiNotu = (neden: string) => `[İlanın dosyası okunamadı (${neden}); yalnız başlık biliniyor. Koşullar ilanın aslından doğrulanmalı.]`;
 /**
@@ -261,8 +266,12 @@ const okunamadiNotu = (neden: string) => `[İlanın dosyası okunamadı (${neden
  * EKSIK_NOTU ("okunmadı"), so the ad still counts as partial.
  */
 const TAVAN_NOTU = "[İlanın dosyası güvenlik tavanının (100 MB) üstünde, okunmadı; yalnız başlık biliniyor. Koşullar ilanın aslından doğrulanmalı.]";
-/** File types read here, spreadsheets included; the real type is still told from the bytes */
-const OKUNAN_DOSYA = /\.(pdf|docx?|rtf|xlsx?|odt|ods)$/i;
+/**
+ * File types read here, spreadsheets included; the real type is still told from the bytes.
+ * Images too since 15.12.2026: some municipal companies publish the announcement as a
+ * scanned .jpg/.png (Falez, Çubuk Belediyesi), which belgeOku reads like a scanned PDF.
+ */
+const OKUNAN_DOSYA = /\.(pdf|docx?|rtf|xlsx?|odt|ods|jpe?g|png)$/i;
 /**
  * Larger files are not brought over: a memory guard (the file crosses from the page as
  * base64), not a content rule. The reader takes the text layer of big PDFs itself.
@@ -424,6 +433,8 @@ async function tara(
   let ilHatasi = 0;
   /** "Ankara (reason)" per failed province page, for the scan record */
   const dusenIller: string[] = [];
+  /** The firewall said no to a page or a file in this scan */
+  let reddedildi = false;
   const taranan = iller.slice(0, EN_COK_IL);
   const ilOku = async (il: Il) => {
     const adres = `${SAYFA}?idId=${encodeURIComponent(il.kimlik)}&il=${encodeURIComponent(il.ad)}`;
@@ -466,6 +477,7 @@ async function tara(
       }
     }
     ilHatasi++;
+    if (/reddedildi/.test(hata.message)) reddedildi = true;
     dusenIller.push(`${d.il.ad} (${hata.message.split("\n")[0].slice(0, 120)})`);
     if (hata !== d.hata) log(`${ETIKET}: ${d.il.ad} sayfası yine okunamadı: ${hata.message.split("\n")[0]}`);
   }
@@ -532,11 +544,16 @@ async function tara(
           // A refused retry ends the retries only; the scan itself succeeded.
           if (tekrar.has(kimlik)) log(`${ETIKET}: yeniden denenen dosya reddedildi (${kisaBaslik})`);
           else reddedilen++;
+          reddedildi = true;
           break;
         }
         if (indirilen.durum === "dosyaDegil") {
           pdfHatasi++;
           not = INDIRILEMEDI_NOTU;
+          // With a reason on the record: a page served instead of the file (moved, removed)
+          // is not a dropped connection, so it waits for the daily retry, not the hourly
+          // one (worker/yenidenoku.ts indirmeDustu)
+          kayit = { ...kayit, neden: "dosya yerine sayfa geldi" };
           log(`${ETIKET}: dosya yerine başka içerik geldi (${kisaBaslik})`);
         } else if (indirilen.durum === "buyuk") {
           // Over the memory guard: said so, not passed off as a scan
@@ -548,14 +565,14 @@ async function tara(
           // A scan (no text, or only a header line) is read from its page images by
           // Claude inside belgeOku; a partly read scan comes back as "taranmis" with what
           // was read and a visible "okunamadı" marker, and the record brings a retry
-          const sonuc = await belgeOku(indirilen.bayt, { rol: "ana", etiket: `${ETIKET} (${s.baslik.slice(0, 50)})`, log, gorselIzinli: true });
+          const sonuc = await belgeOku(indirilen.bayt, { rol: "ana", etiket: `${ETIKET} (${s.baslik.slice(0, 50)})`, log, gorselIzinli: true, resimIzinli: true });
           metin = sonuc.metin;
           kayit = { ...kayit, tur: sonuc.tur, durum: sonuc.durum, karakter: metin.length, ...(sonuc.neden ? { neden: sonuc.neden } : {}) };
           const taranmis = sonuc.durum === "taranmis" || sonuc.durum === "buyuk";
           if (taranmis) taranmisSayisi++;
           if (!metin) {
             log(`${ETIKET}: ilan dosyası okunamadı (${kisaBaslik}): ${sonuc.neden ?? sonuc.durum}`);
-            if (taranmis) {
+            if (taranmis && sonuc.tur !== "resim") {
               not = TARANMIS_PDF_NOTU;
             } else {
               not = okunamadiNotu(sonuc.neden ?? sonuc.durum);
@@ -616,5 +633,5 @@ async function tara(
   // warning is tried again within 2 hours instead of 6 (worker/ana.ts yakinZamandaTarandiMi).
   const uyari = dusenIller.length ? `${dusenIller.length}/${taranan.length} il düştü: ${dusenIller.join(", ")}` : undefined;
   const gorulen = iller.length ? aktif.length : haritadaki;
-  return { ilanlar, gorulen, sonGunler, ...(uyari ? { uyari } : {}) };
+  return { ilanlar, gorulen, satir: aktif.length, sonGunler, ...(uyari ? { uyari } : {}), ...(reddedildi ? { reddedildi } : {}) };
 }

@@ -18,6 +18,27 @@ const GORSEL_PDF_TALIMATI = `Bu PDF bir Türk kamu kurumunun personel alım ilan
 Tabloları satır satır yaz, hücreleri " | " ile ayır. Okuyamadığın yere [okunamadı] yaz.
 Yorum, özet ya da açıklama ekleme; yalnızca metni yaz.`;
 
+/** First line of a text Claude transcribed from an image file (.jpg/.png); same warning, for the scorer and the reader */
+export const GORSEL_RESIM_NOTU = "[Bu metin ilanın resim dosyasından okundu; tablo ve sayılarda okuma hatası olabilir, ilanın aslından doğrula.]";
+
+const GORSEL_RESIM_TALIMATI = `Bu görüntü bir Türk kamu kurumunun personel alım ilanı: taranmış ya da fotoğrafı çekilmiş bir sayfa.
+İlanın metnini olduğu gibi Türkçe yaz: başlıklar, kadro/pozisyon tabloları, öğrenim ve KPSS şartları, tarihler, başvuru yeri ve istenen belgeler.
+Tabloları satır satır yaz, hücreleri " | " ile ayır. Okuyamadığın yere [okunamadı] yaz.
+Görüntüde ilan metni yoksa yalnızca [metin yok] yaz. Yorum, özet ya da açıklama ekleme; yalnızca metni yaz.`;
+
+/**
+ * Image bytes sent as they are up to this size. The API takes 10 MB of base64 per image
+ * and 8000 px a side; the OpenRouter fallback may be served by a provider with a 5 MB
+ * base64 limit, and base64 adds a third, so 3.5 MB of file stays under both. A larger
+ * (or wider) image is shrunk first (resmiKucult).
+ */
+const RESIM_EN_BUYUK_BAYT = 3_500_000;
+/** Long edge after shrinking: above what the models look at natively (~2576 px), so no text is lost to it */
+const RESIM_UZUN_KENAR = 3000;
+/** One page of text; far above any single-page announcement, only a guard */
+const RESIM_CIKTI_TOKEN = 16_000;
+const RESIM_ZAMAN_ASIMI_MS = 5 * 60_000;
+
 /**
  * Output budget for one transcription. Opus 5.5 and Sonnet 5.5 allow 128k output
  * tokens; lib/ai-anthropic.ts adds THINKING_HEADROOM (16k) on top, so 100k + 16k
@@ -76,6 +97,26 @@ export const OKUMA_SERVISI_NEDENI = "okuma servisi hatası";
 /** When the route last failed in this process; 0 after a read that went through */
 let sonServisArizasi = 0;
 export const sonGorselServisArizasi = () => sonServisArizasi;
+
+/**
+ * What the visual reads (scanned PDFs, image files) cost since the last
+ * okumaHarcamasiniAl call: the reads that gave a text and the billed failures (a refusal
+ * or an empty answer is charged all the same). Until 15.12.2026 this spend was only in
+ * each file's own log line and in no total; worker/ana.ts now adds it to the run's.
+ */
+let okumaHarcamasi = 0;
+const harcamaEkle = (usd: unknown) => {
+  const n = Number(usd);
+  if (Number.isFinite(n) && n > 0) okumaHarcamasi += n;
+};
+/** Returns the visual-read spend collected so far and starts counting again from zero */
+export function okumaHarcamasiniAl(): number {
+  const toplam = okumaHarcamasi;
+  okumaHarcamasi = 0;
+  return toplam;
+}
+/** " ($0.0123)" for a failed call that was billed; empty otherwise */
+const odenenYaz = (e: unknown) => (e instanceof AnthropicYoluHatasi && e.maliyetUsd > 0 ? ` ($${e.maliyetUsd.toFixed(4)})` : "");
 /** Filled by gorselPdfOkuAyrintili for its caller: set when a call failed because of the route */
 export interface GorselIzi {
   servisArizasi?: boolean;
@@ -131,6 +172,7 @@ export async function gorselPdfOkuAyrintili(
         maxTokens: GORSEL_CIKTI_TOKEN,
         timeoutMs: GORSEL_ZAMAN_ASIMI_MS,
       });
+      harcamaEkle(maliyetUsd);
       const temiz = metniToparla(metin);
       sonServisArizasi = 0;
       log(`${etiket}: taranmış PDF ${ne} görüntüden okundu (${temiz.length} karakter, $${maliyetUsd.toFixed(4)})${kesik ? `, ${GORSEL_CIKTI_TOKEN} çıktı token sınırında kesildi` : ""}`);
@@ -142,7 +184,8 @@ export async function gorselPdfOkuAyrintili(
         sonServisArizasi = Date.now();
         if (iz) iz.servisArizasi = true;
       }
-      log(`${etiket}: taranmış PDF ${ne} okunamadı: ${(e as Error).message}`);
+      if (e instanceof AnthropicYoluHatasi) harcamaEkle(e.maliyetUsd);
+      log(`${etiket}: taranmış PDF ${ne} okunamadı${odenenYaz(e)}: ${(e as Error).message}`);
       return null;
     }
   };
@@ -238,6 +281,107 @@ export async function gorselPdfOkuAyrintili(
     return { metin: `${GORSEL_PDF_NOTU}\n${parcalar.join("\n\n")}`, eksik };
   } finally {
     await belge?.loadingTask.destroy().catch(() => {});
+  }
+}
+
+/**
+ * Re-encodes an image that is over the vision limits as a JPEG of at most RESIM_UZUN_KENAR
+ * a side. sharp is installed with Next (not a dependency of its own here): when it is
+ * missing or cannot decode the file, null comes back and the caller reports the image as
+ * too large instead of sending bytes the API would refuse.
+ */
+async function resmiKucult(bayt: Uint8Array): Promise<Uint8Array | null> {
+  try {
+    const sharp = (await import("sharp")).default;
+    const cikti = await sharp(bayt)
+      .rotate()
+      .resize({ width: RESIM_UZUN_KENAR, height: RESIM_UZUN_KENAR, fit: "inside", withoutEnlargement: true })
+      .jpeg({ quality: 82 })
+      .toBuffer();
+    return new Uint8Array(cikti);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Width, height and EXIF orientation from the file's header; null when sharp is missing
+ * or the file is not an image it reads
+ */
+async function resimBoyutu(bayt: Uint8Array): Promise<{ en: number; boy: number; yon: number } | null> {
+  try {
+    const sharp = (await import("sharp")).default;
+    const { width, height, orientation } = await sharp(bayt).metadata();
+    return width && height ? { en: width, boy: height, yon: orientation ?? 1 } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Outcome of an image transcription: the text, or why there is none. taranmis = may be
+ * readable on a later run (the route failed, a timeout); buyuk and bos would come out the same.
+ */
+type ResimOkuma = { metin: string } | { metin: null; neden: string; durum: "taranmis" | "buyuk" | "bos" };
+
+/**
+ * Reads an announcement published as an image file (.jpg/.png: a scanned or photographed
+ * page) with Claude, like a scanned PDF. The route's failure is told apart from the
+ * file's (iz.servisArizasi), as in gorselPdfOkuAyrintili.
+ */
+export async function gorselResimOku(
+  veri: ArrayBuffer | Uint8Array,
+  log: (m: string) => void,
+  etiket: string,
+  enAzKarakter = 200,
+  iz?: GorselIzi
+): Promise<ResimOkuma> {
+  if (!claudeYoluAcikMi()) return { metin: null, neden: "görsel okuma yolu tanımlı değil", durum: "taranmis" };
+  const model = process.env.AI_PDF_MODEL?.trim() || process.env.AI_GRADE_MODEL?.trim() || "anthropic/claude-opus-5.5";
+  let bayt = veri instanceof Uint8Array ? veri : new Uint8Array(veri);
+  let ortam: "image/jpeg" | "image/png" = bayt[0] === 0xff && bayt[1] === 0xd8 ? "image/jpeg" : "image/png";
+  const boyut = await resimBoyutu(bayt);
+  const sinirUstu = bayt.byteLength > RESIM_EN_BUYUK_BAYT || (!!boyut && Math.max(boyut.en, boyut.boy) > 7900);
+  // A photo stored sideways (EXIF orientation) is turned upright too: the tag is not
+  // relied on to survive the trip
+  if (sinirUstu || (boyut?.yon ?? 1) > 1) {
+    const kucuk = await resmiKucult(bayt);
+    if (kucuk && kucuk.byteLength <= RESIM_EN_BUYUK_BAYT) {
+      bayt = kucuk;
+      ortam = "image/jpeg";
+    } else if (sinirUstu) {
+      log(`${etiket}: GUVENLIK_TAVANI resim dosyası ${mbYaz(bayt.byteLength)}, görsel okuma tavanı üstü ve küçültülemedi; okunamadı`);
+      return { metin: null, neden: `resim ${mbYaz(bayt.byteLength)}, görsel okuma tavanı üstü`, durum: "buyuk" };
+    }
+  }
+  try {
+    const { metin, maliyetUsd, kesik } = await claudePdfOku({
+      model,
+      pdf: bayt,
+      ortam,
+      talimat: GORSEL_RESIM_TALIMATI,
+      effort: "low",
+      maxTokens: RESIM_CIKTI_TOKEN,
+      timeoutMs: RESIM_ZAMAN_ASIMI_MS,
+    });
+    harcamaEkle(maliyetUsd);
+    const temiz = metniToparla(metin);
+    sonServisArizasi = 0;
+    if (temiz.length < enAzKarakter || /^\[metin yok\]$/i.test(temiz)) {
+      log(`${etiket}: resim dosyasında ilan metni bulunamadı (${temiz.length} karakter, $${maliyetUsd.toFixed(4)})`);
+      return { metin: null, neden: "resim dosyasında okunur metin yok", durum: "bos" };
+    }
+    log(`${etiket}: resim dosyası görüntüden okundu (${temiz.length} karakter, $${maliyetUsd.toFixed(4)})${kesik ? ", çıktı sınırında kesildi" : ""}`);
+    return { metin: `${GORSEL_RESIM_NOTU}\n${temiz}${kesik ? `\n${GORSEL_KESIK_NOTU}` : ""}` };
+  } catch (e) {
+    const servis = e instanceof AnthropicYoluHatasi && (e.yedeklenir || e.kalici);
+    if (servis) {
+      sonServisArizasi = Date.now();
+      if (iz) iz.servisArizasi = true;
+    }
+    if (e instanceof AnthropicYoluHatasi) harcamaEkle(e.maliyetUsd);
+    log(`${etiket}: resim dosyası okunamadı${odenenYaz(e)}: ${(e as Error).message}`);
+    return { metin: null, neden: servis ? OKUMA_SERVISI_NEDENI : "resim dosyası okunamadı", durum: "taranmis" };
   }
 }
 
@@ -364,11 +508,14 @@ export interface BelgeSonucu {
  * rule) goes to Claude when gorselIzinli, split into page ranges when it is too large
  * for one call; when that is not possible or fails, its text layer is returned under
  * KISMI_METIN_NOTU (never thrown away, never passed off as the whole announcement).
+ * An image file (.jpg/.png) is read by Claude too, but only when the caller says the
+ * file is the announcement itself (resimIzinli): logos and photos among a page's
+ * attachments must not be sent for reading.
  * Never throws for an unreadable file; the reason comes back.
  */
 export async function belgeOku(
   veri: ArrayBuffer | Uint8Array,
-  secenek: { rol: BelgeRolu; etiket: string; log: (m: string) => void; gorselIzinli: boolean }
+  secenek: { rol: BelgeRolu; etiket: string; log: (m: string) => void; gorselIzinli: boolean; resimIzinli?: boolean }
 ): Promise<BelgeSonucu> {
   const bayt = veri instanceof Uint8Array ? veri : new Uint8Array(veri);
   const tur = belgeTuru(bayt);
@@ -416,6 +563,13 @@ export async function belgeOku(
       const okuyucu = { docx: docxMetni, rtf: rtfMetni, xlsx: xlsxMetni, ods: odsMetni, odt: odtMetni }[tur];
       const metin = okuyucu(tampon());
       return metin ? { durum: "okundu", tur, metin } : { durum: "bos", tur, metin: "", neden: "metin çıkmadı" };
+    }
+    if (tur === "resim" && secenek.gorselIzinli && secenek.resimIzinli) {
+      const iz: GorselIzi = {};
+      const okunan = await gorselResimOku(bayt, secenek.log, secenek.etiket, secenek.rol === "ana" ? 200 : 30, iz);
+      if (okunan.metin !== null) return { durum: "gorselOkundu", tur, metin: okunan.metin };
+      // "taranmis" has the file read again on a later run (within hours when the route failed)
+      return { durum: okunan.durum, tur, metin: "", neden: okunan.neden };
     }
     const neden =
       tur === "html"
