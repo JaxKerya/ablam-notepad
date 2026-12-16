@@ -24,11 +24,9 @@ import { KARIYER_ACIK, ONIZLEME_ANAHTARI, sadelestir } from "@/lib/kariyer";
 import {
   BOS_DURUM,
   durumDogrula,
-  kadroEnKucukPuan,
   kadroSonucu,
   isTanimiKoduMu,
   kodMetni,
-  puanKarsilastir,
   sorulacakKodlar,
   type Cevap,
   type KadroDurumu,
@@ -46,9 +44,9 @@ import {
 // Every verdict comes from lib/kpss-tercih.ts (kadroSonucu); this file only
 // shows it. A post is called "Tercih edebilirsin" only when kadroSonucu says
 // "uygun", and nothing is judged before program and gender are known.
-// Placement scores (this round's results, or an earlier round's as a reference)
-// are shown next to a post and order the open groups; they never move a post
-// from one group to another.
+// Placement scores (what a post closed with) are never shown (morale rule): the
+// page only says which posts she can apply to and why the others are closed.
+// Her own KPSS score is still asked for: the Kariyer scorer reads it from here.
 
 /** Same soft-contrast tokens as /kariyer (kept local there too) */
 const TOKENLAR = {
@@ -90,16 +88,6 @@ const donemAdi = (donem: string) => `KPSS-${donem}`;
 /** "84,95": two decimals, Turkish comma */
 const puanYaz = (n: number) => n.toLocaleString("tr-TR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
-/**
- * A post's lowest placed score as text. Two decimals, unless that would print
- * it equal to the user's own score while the two differ (78 against 78,00412):
- * then with ÖSYM's five, so the two numbers never look equal when they are not.
- */
-function tabanYaz(enKucuk: number, puan: number | undefined): string {
-  if (puan === undefined || puan === enKucuk || puanYaz(puan) !== puanYaz(enKucuk)) return puanYaz(enKucuk);
-  return enKucuk.toLocaleString("tr-TR", { minimumFractionDigits: 2, maximumFractionDigits: 5 });
-}
-
 /** What is typed into the score field: a number, nothing (undefined), or not a score yet ("hata") */
 function puanCoz(metin: string): number | undefined | "hata" {
   const t = metin.trim().replace(",", ".");
@@ -108,54 +96,6 @@ function puanCoz(metin: string): number | undefined | "hata" {
   const n = Number(t);
   return n <= 100 ? n : "hata";
 }
-
-interface PuanBilgisi {
-  /** Sentence for the post card */
-  cumle: string;
-  /** Where an earlier round's reference comes from; null for this round's own result */
-  ayrinti: string | null;
-  /** Short form for the preference list and the print-out */
-  kisa: string;
-  /** The user's score against it, when both are known */
-  yeter: boolean | null;
-  /** Lower-case marker text, present only when the score is enough; an earlier round only says what would have happened */
-  isaret: string | null;
-}
-
-/** The score line of a post: this round's own result when it is in, otherwise the earlier round's reference */
-function puanBilgisi(kadro: TercihKadro, puan: number | undefined): PuanBilgisi | null {
-  const { taban, emsal } = kadro;
-  if (taban) {
-    if (taban.enKucuk === null) return { cumle: "Bu kadroya yerleşen olmadı", ayrinti: null, kisa: "Bu dönem yerleşen olmadı", yeter: null, isaret: null };
-    const k = puanKarsilastir(puan, taban.enKucuk);
-    const p = tabanYaz(taban.enKucuk, puan);
-    return {
-      cumle: `Bu dönem en düşük ${p} puanla kapandı`,
-      ayrinti: null,
-      kisa: `Bu dönem en düşük ${p}`,
-      // Only the good news is spelled out: an earlier minimum above her score is shown as
-      // a plain number, never as "not enough" (minimums move every round)
-      yeter: k === "yeter" ? true : null,
-      isaret: k === "yeter" ? "puanın yetiyor" : null,
-    };
-  }
-  if (!emsal) return null;
-  const k = puanKarsilastir(puan, emsal.enKucuk);
-  const p = tabanYaz(emsal.enKucuk, puan);
-  return {
-    cumle: `Geçen dönem (${emsal.donem}) benzer kadro en düşük ${p} ile kapandı`,
-    // Said outright when the reference had other requirements: those move the minimum by many points
-    ayrinti: [emsal.ayniSart ? "aynı şartlar" : "şartları farklı", emsal.ayniIl ? "aynı il" : "başka illerde", emsal.kadro > 1 ? `${sayi(emsal.kadro)} kadronun en düşüğü` : null]
-      .filter(Boolean)
-      .join(", "),
-    kisa: `Geçen dönem (${emsal.donem}) en düşük ${p}`,
-    yeter: k === "yeter" ? true : null,
-    isaret: k === "yeter" ? "puanın yeterdi" : null,
-  };
-}
-
-/** Enough is the page's "fine" colour; not enough is a caution, not the red of a closed post */
-const puanRengi = (yeter: boolean | null) => (yeter ? "text-[var(--accent-light)]" : "text-amber-200");
 
 /** "3 Temmuz 2026"; a date-only value is read as that calendar day, not shifted by the time zone */
 function gunMetni(iso: string): string | null {
@@ -733,18 +673,8 @@ function Rehber({
       if (aranan && !sadelestir(`${s.kadro.unvan} ${s.kadro.kurum} ${s.kadro.il} ${s.kadro.ilce} ${s.kadro.kod}`).includes(aranan)) continue;
       g[s.sonuc.durum].push(s);
     }
-    if (puan !== undefined) {
-      // With a score: posts it reaches first, then those without a number, then those above it; table order within each
-      const sira = (s: Satir) => {
-        const k = puanKarsilastir(puan, kadroEnKucukPuan(s.kadro));
-        return k === "yeter" ? 0 : k === null ? 1 : 2;
-      };
-      g.uygun.sort((a, b) => sira(a) - sira(b));
-      g.dogrula.sort((a, b) => sira(a) - sira(b));
-    }
     return g;
-  }, [satirlar, il, ara, puan]);
-  const puanliKadroVar = useMemo(() => veri.kadrolar.some((k) => k.taban || k.emsal), [veri]);
+  }, [satirlar, il, ara]);
 
   const puanDegistir = (yeni: number | undefined) => {
     const sonraki = { ...durum };
@@ -783,18 +713,15 @@ function Rehber({
 
   // Totals for the summary card: every province, whatever the filter below says
   const ozet = useMemo(() => {
-    const o = { uygun: 0, kontenjan: 0, bekleyen: 0, puanli: 0, yeten: 0 };
+    const o = { uygun: 0, kontenjan: 0, bekleyen: 0 };
     for (const s of satirlar) {
       if (s.sonuc.durum === "dogrula") o.bekleyen++;
       if (s.sonuc.durum !== "uygun") continue;
       o.uygun++;
       o.kontenjan += s.kadro.adet;
-      const k = puanKarsilastir(puan, kadroEnKucukPuan(s.kadro));
-      if (k) o.puanli++;
-      if (k === "yeter") o.yeten++;
     }
     return o;
-  }, [satirlar, puan]);
+  }, [satirlar]);
 
   const acikSorular = sorular.filter((s) => !etkin.cevaplar[s.kod]);
   const cevapliSorular = sorular.filter((s) => etkin.cevaplar[s.kod]);
@@ -828,12 +755,6 @@ function Rehber({
             {ozet.bekleyen > 0 && (
               <li className="tabular-nums text-amber-200">
                 {sayi(ozet.bekleyen)} kadro daha cevabını bekliyor; aşağıdaki {acikSorular.length > 1 ? "soruları" : "soruyu"} cevapla.
-              </li>
-            )}
-            {/* Said only when it is good news; a score below earlier minimums is not commented on */}
-            {ozet.yeten > 0 && (
-              <li className="tabular-nums text-[var(--accent-light)]">
-                Önceki kapanış puanlarına göre puanın bunların {sayi(ozet.yeten)} tanesine yetiyor.
               </li>
             )}
           </ul>
@@ -1000,11 +921,7 @@ function Rehber({
 
           <KadroTablosu liste={gorunen} veri={veri} durum={etkin} onListe={listeDegistir} />
 
-          <p className="mt-2 text-[12px] leading-[17px] text-[var(--k-t3)]">
-            Bir satıra basınca şartları açılır.
-            {puanliKadroVar && " Puanlar önceki yerleştirmelerden; her dönem değişir, yalnızca fikir verir."}
-            {puanliKadroVar && puan === undefined && " Kendi puanını yazarsan yetip yetmediğini de gösteririm."}
-          </p>
+          <p className="mt-2 text-[12px] leading-[17px] text-[var(--k-t3)]">Bir satıra basınca şartları açılır.</p>
         </section>
       )}
 
@@ -1057,7 +974,6 @@ function Rehber({
                         <p className="text-[12.5px] leading-[18px] text-[var(--k-t3)]">
                           ÖSYM kodu <span className="select-all font-semibold tabular-nums tracking-wide text-[var(--accent-light)]">{kod}</span>
                         </p>
-                        {satir && <PuanOzeti kadro={satir.kadro} puan={puan} />}
                         {d === "kapali" && (
                           <p className="mt-1 flex items-start gap-1.5 text-[12.5px] leading-[18px] text-rose-200">
                             <TriangleAlert size={13} aria-hidden className="mt-0.5 flex-shrink-0" />
@@ -1153,7 +1069,10 @@ function BelgeBaglantisi({ ad, url }: { ad: string; url: string }) {
   );
 }
 
-/** Optional score field of "Sen". What is typed stays; only a complete score (or clearing the field) is saved. */
+/**
+ * Optional score field of "Sen". What is typed stays; only a complete score (or clearing the field) is saved.
+ * The page compares it with nothing; the Kariyer scorer reads it (worker/degerlendir.ts, sabitBilgileriOku).
+ */
 function PuanGirisi({ puan, onPuan }: { puan: number | undefined; onPuan: (yeni: number | undefined) => void }) {
   const [metin, setMetin] = useState(() => (puan === undefined ? "" : String(puan).replace(".", ",")));
   const hatali = puanCoz(metin) === "hata";
@@ -1163,7 +1082,7 @@ function PuanGirisi({ puan, onPuan }: { puan: number | undefined; onPuan: (yeni:
         KPSS puanın (P93)
       </label>
       <p id="tercih-puan-aciklama" className="mb-1.5 text-[12px] leading-[17px] text-[var(--k-t3)]">
-        İsteğe bağlı. Sonuç belgendeki KPSSP93 puanını yazarsan kadroların en düşük yerleşme puanlarıyla karşılaştırırım.
+        İsteğe bağlı. Sonuç belgendeki KPSSP93 puanı; puan şartı yazan ilanlarda sana uyanları ayırırken kullanırım.
       </p>
       <input
         id="tercih-puan"
@@ -1184,18 +1103,6 @@ function PuanGirisi({ puan, onPuan }: { puan: number | undefined; onPuan: (yeni:
       />
       {hatali && <p className="mt-1.5 text-[12.5px] leading-[18px] text-amber-200">0 ile 100 arasında bir puan yaz (örn. 78,45). Bu hâliyle kaydedilmedi.</p>}
     </div>
-  );
-}
-
-/** One compact score line for the preference list; nothing when the post has no number */
-function PuanOzeti({ kadro, puan }: { kadro: TercihKadro; puan: number | undefined }) {
-  const b = puanBilgisi(kadro, puan);
-  if (!b) return null;
-  return (
-    <p className="break-words text-[12.5px] leading-[18px] tabular-nums text-[var(--k-t3)]">
-      {b.kisa}
-      {b.isaret && <span className={puanRengi(b.yeter)}> · {b.isaret}</span>}
-    </p>
   );
 }
 
@@ -1485,7 +1392,7 @@ function KadroTablosu({
   }
   return (
     <div className="mt-3 overflow-x-auto rounded-2xl bg-[var(--k-card)] ring-1 ring-[var(--k-hair)]">
-      <table className="w-full border-collapse sm:min-w-[1040px] text-[12.5px] leading-[18px] text-[var(--k-t2)]">
+      <table className="w-full border-collapse sm:min-w-[940px] text-[12.5px] leading-[18px] text-[var(--k-t2)]">
         <thead>
           <tr className="bg-black/[0.10]">
             <th scope="col" className={TH}>Durum</th>
@@ -1496,10 +1403,6 @@ function KadroTablosu({
             <th scope="col" className={`${TH} ${GENISTE}`}>Kurum</th>
             <th scope="col" className={`${TH} ${GENISTE}`}>İl</th>
             <th scope="col" className={`${TH} ${GENISTE} text-right`}>Kontenjan</th>
-            <th scope="col" className={`${TH} text-right`}>
-              <span className="sm:hidden">Puan</span>
-              <span className="hidden sm:inline">En düşük puan</span>
-            </th>
             <th scope="col" className={`${TH} ${GENISTE}`}>Neden</th>
             <th scope="col" className={`${TH} ${GENISTE}`}>ÖSYM kodu</th>
             <th scope="col" className={TH}>
@@ -1590,8 +1493,6 @@ function KadroTabloSatiri({
   ].filter(dolu);
   // Closed posts cannot be listed; the saved list only keeps codes that look like ÖSYM codes (durumDogrula)
   const listelenebilir = sonuc.durum !== "kapali" && /^\d{6,12}$/.test(kadro.kod);
-  const puanSatiri = puanBilgisi(kadro, durum.puan);
-  const enKucuk = kadroEnKucukPuan(kadro);
   const neden = kisaNeden(satir, veri);
   const rozet = DURUM_ROZETI[sonuc.durum];
   const ayrintiId = `kadro-ayrinti-${kadro.kod}`;
@@ -1633,16 +1534,6 @@ function KadroTabloSatiri({
           {dolu(kadro.ilce) && <span className="block text-[11.5px] leading-4 text-[var(--k-t3)]">{okunakli(kadro.ilce)}</span>}
         </td>
         <td className={`${TD} ${GENISTE} text-right tabular-nums`}>{sayi(kadro.adet)}</td>
-        <td className={`${TD} whitespace-nowrap text-right tabular-nums`}>
-          {enKucuk === null || enKucuk === undefined ? (
-            <span className="text-[var(--k-t3)]">–</span>
-          ) : (
-            <>
-              <span className={puanSatiri?.isaret ? puanRengi(puanSatiri.yeter) : "text-[var(--k-t1)]"}>{tabanYaz(enKucuk, durum.puan)}</span>
-              {!kadro.taban && kadro.emsal && <span className="block text-[11.5px] leading-4 text-[var(--k-t3)]">geçen dönem</span>}
-            </>
-          )}
-        </td>
         <td className={`${TD} ${GENISTE} max-w-[240px]`}>
           {neden ? (
             <span title={neden} className={`line-clamp-2 ${sonuc.durum === "kapali" ? "text-rose-200" : "text-amber-200"}`}>
@@ -1680,7 +1571,7 @@ function KadroTabloSatiri({
 
       {acik && (
         <tr id={ayrintiId} className="bg-[var(--k-card-open)]">
-          <td colSpan={9} className="px-4 py-3">
+          <td colSpan={8} className="px-4 py-3">
             {/* Stays in view while the table is scrolled sideways on a phone */}
             <div className="sticky left-4 max-w-[min(48rem,calc(100vw-4rem))] space-y-2.5">
               {/* What the hidden columns hold on a phone */}
@@ -1715,14 +1606,6 @@ function KadroTabloSatiri({
                   <p className="mt-1 text-[12.5px] leading-[18px] text-[var(--k-t2)]">Tabloda bu kadro için nitelik kodu yazmıyor.</p>
                 )}
               </div>
-              {/* Information only: the verdict never depends on it */}
-              {puanSatiri && (
-                <p className="break-words text-[12.5px] leading-[18px] tabular-nums text-[var(--k-t2)]">
-                  {puanSatiri.cumle}
-                  {puanSatiri.ayrinti && <span className="text-[var(--k-t3)]"> ({puanSatiri.ayrinti})</span>}
-                  {puanSatiri.isaret && <span className={`font-medium ${puanRengi(puanSatiri.yeter)}`}> · {puanSatiri.isaret}</span>}
-                </p>
-              )}
             </div>
           </td>
         </tr>
@@ -1733,7 +1616,7 @@ function KadroTabloSatiri({
 
 // ---------------------------------------------------------------- print
 
-/** Hidden on screen; the only thing on paper. Order number, ÖSYM code, institution, title, province, and the lowest placed score when known. */
+/** Hidden on screen; the only thing on paper. Order number, ÖSYM code, institution, title, province. */
 function YazdirmaSayfasi({ veri, donem, durum }: { veri: TercihVerisi; donem: string; durum: TercihDurumu }) {
   const kodaGore = useMemo(() => {
     const m = new Map<string, TercihKadro>();
@@ -1744,12 +1627,6 @@ function YazdirmaSayfasi({ veri, donem, durum }: { veri: TercihVerisi; donem: st
   // Same reading as on screen: no verdict before program and gender, no answer counted for a code without text
   const hazir = bilgilerTamam(veri, durum);
   const etkin = useMemo(() => gecerliDurum(veri, durum), [veri, durum]);
-  // The score column is printed only when a listed post has something to put in it
-  const puanlar = durum.secilenler.map((kod) => {
-    const k = kodaGore.get(kod);
-    return k ? puanBilgisi(k, durum.puan) : null;
-  });
-  const puanSutunu = puanlar.some(Boolean);
 
   return (
     <section className="hidden p-0 text-[11pt] leading-snug text-black print:block">
@@ -1759,7 +1636,6 @@ function YazdirmaSayfasi({ veri, donem, durum }: { veri: TercihVerisi; donem: st
           Mezun olunan program: {veri.programlar[durum.program]} ({durum.program})
         </p>
       )}
-      {puanSutunu && durum.puan !== undefined && <p className="mt-1 text-[10pt]">KPSS puanım (P93): {puanYaz(durum.puan)}</p>}
       <table className="mt-3 w-full border-collapse text-left text-[10.5pt]">
         <thead>
           <tr>
@@ -1768,7 +1644,6 @@ function YazdirmaSayfasi({ veri, donem, durum }: { veri: TercihVerisi; donem: st
             <th className={hucre}>Kurum</th>
             <th className={hucre}>Unvan</th>
             <th className={hucre}>İl</th>
-            {puanSutunu && <th className={hucre}>En düşük puan</th>}
           </tr>
         </thead>
         <tbody>
@@ -1787,12 +1662,6 @@ function YazdirmaSayfasi({ veri, donem, durum }: { veri: TercihVerisi; donem: st
                   {d === "kapali" && <span className="block text-[9pt]">(sana kapalı: bir şartını karşılamıyorsun)</span>}
                 </td>
                 <td className={hucre}>{k ? [k.il, k.ilce].filter(dolu).join(" / ") : ""}</td>
-                {puanSutunu && (
-                  <td className={`${hucre} tabular-nums`}>
-                    {puanlar[sira]?.kisa}
-                    {puanlar[sira]?.isaret && <span className="block text-[9pt]">({puanlar[sira]?.isaret})</span>}
-                  </td>
-                )}
               </tr>
             );
           })}
@@ -1801,7 +1670,6 @@ function YazdirmaSayfasi({ veri, donem, durum }: { veri: TercihVerisi; donem: st
       <p className="mt-3 text-[9.5pt]">
         Tercihler ais.osym.gov.tr adresinden adayın kendisi tarafından girilir. Bağlayıcı olan ÖSYM&apos;nin kılavuzudur; tek bir şartı karşılamayan aday
         yerleşse bile atanmaz.
-        {puanSutunu && " En düşük puanlar her dönem değişir ve dönemler farklı sınavların puanına dayanabilir; yalnızca fikir verir."}
       </p>
     </section>
   );
