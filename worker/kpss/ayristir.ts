@@ -254,6 +254,7 @@ export function tablo2Ayristir(sayfalar: Oge[][]): { kadrolar: TercihKadro[]; do
   const sorunlar: string[] = [];
   let donem: string | undefined;
   let kolonlar: Kolon[] | null = null;
+  const sayfaSatirlari: { satirlar: Tablo2Satiri[]; kolonlari: Kolon[] }[] = [];
 
   sayfalar.forEach((sayfa, i) => {
     const baslik = tablo2Basligi(sayfa);
@@ -290,18 +291,43 @@ export function tablo2Ayristir(sayfalar: Oge[][]): { kadrolar: TercihKadro[]; do
       if (hucre) hucre.push(o);
       else satir.hucre.set(alan, [o]);
     }
+    sayfaSatirlari.push({ satirlar, kolonlari });
+  });
 
+  // Where the wrapped cells of a row sit relative to its code: on and above the code's
+  // baseline (KPSS-2025/2, 2026/1) or centred on it (KPSS-2026/2, where a two-line cell
+  // has one line 4.5 above and one 4.5 below). A file is drawn one way throughout, so one
+  // line below its row's code makes the whole file a centred one.
+  const ortali = sayfaSatirlari.some(({ satirlar }) => satirlar.some((s) => [...s.hucre.values()].flat().some((o) => o.y < s.y - AYNI_SATIR)));
+
+  for (const { satirlar, kolonlari } of sayfaSatirlari) {
     satirlar.forEach((s, n) => {
       const hata = (m: string) => sorunlar.push(`${s.kod}: ${m}`);
       const metin = (alan: string) => bosIse(hucreMetni(s.hucre.get(alan) ?? []));
-      // Rows are grouped by drawing order, so the grouping is checked against the
-      // page: the code sits on the last line of its row, and every cell line of the
-      // row lies between that baseline and the code of the row above (measured on
-      // KPSS-2026/1: 0 to 8.6 above its own code, at least 8.3 below the previous one)
-      const ust = n ? satirlar[n - 1].y : Infinity;
+      // Rows are grouped by drawing order, so the grouping is checked against the page
+      const onceki = n ? satirlar[n - 1] : null;
+      const ust = onceki ? onceki.y : Infinity;
       if (s.y > ust - AYNI_SATIR) hata("satır bir öncekinin altında değil");
-      const disarida = [...s.hucre.values()].flat().find((o) => o.y < s.y - AYNI_SATIR || o.y > ust - AYNI_SATIR);
-      if (disarida) hata(`"${disarida.s.slice(0, 30)}" satırın dikey sınırları dışında`);
+      const ogeler = [...s.hucre.values()].flat();
+      if (ortali) {
+        // Centred rows (measured on KPSS-2026/2: lines at ±4.4 to ±4.6 around the code, or at
+        // 0 and ±9; at least 9 between the lines of neighbouring rows): every cell is centred
+        // on the code's baseline, and no line reaches the lowest line of the row above. A run
+        // taken from a neighbouring row would pull its cell at least 4.5 off centre.
+        const oncekiAlt = onceki ? Math.min(onceki.y, ...[...onceki.hucre.values()].flat().map((o) => o.y)) : Infinity;
+        const tasan = ogeler.find((o) => o.y > oncekiAlt - AYNI_SATIR);
+        if (tasan) hata(`"${tasan.s.slice(0, 30)}" bir önceki satırın içinde`);
+        for (const [alan, hucre] of s.hucre) {
+          const ys = hucre.map((o) => o.y);
+          if (Math.abs((Math.max(...ys) + Math.min(...ys)) / 2 - s.y) > AYNI_SATIR) hata(`${alan} hücresi satırın ortasında değil ("${hucre[0].s.slice(0, 30)}")`);
+        }
+      } else {
+        // The code sits on the last line of its row, and every cell line of the row lies
+        // between that baseline and the code of the row above (measured on KPSS-2026/1:
+        // 0 to 8.6 above its own code, at least 8.3 below the previous one)
+        const disarida = ogeler.find((o) => o.y < s.y - AYNI_SATIR || o.y > ust - AYNI_SATIR);
+        if (disarida) hata(`"${disarida.s.slice(0, 30)}" satırın dikey sınırları dışında`);
+      }
       // Single-line cells sit on the code's baseline whatever the row height; a code
       // from another baseline would mean the rows were grouped wrongly
       for (const [alan, ogeler] of s.hucre) {
@@ -341,7 +367,7 @@ export function tablo2Ayristir(sayfalar: Oge[][]): { kadrolar: TercihKadro[]; do
         nitelikler,
       });
     });
-  });
+  }
 
   kesikHucreleriTamamla(kurumSatirlari).forEach((metin, i) => (kadrolar[i].kurum = bosIse(metin)));
 

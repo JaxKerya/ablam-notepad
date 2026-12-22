@@ -22,8 +22,10 @@ export const CIKARIM_SURUMU = 1;
  * Sonnet since 15.12.2026 (was Opus). Compared on 8 stored announcements (1-12 posts): the
  * same posts, counts and code-check lines as Opus at 51% of the cost and about half the
  * time. Not yet measured on the 50+ post intakes. Stored Opus extractions stay in use.
+ * Sonnet 5.6 since 22.12.2026 (same price; the model is not part of the cache key, so
+ * stored extractions stay in use).
  */
-export const CIKARIM_MODELI = "anthropic/claude-sonnet-5.5";
+export const CIKARIM_MODELI = "anthropic/claude-sonnet-5.6";
 
 const SART_TURU = ["ogrenim", "bolum", "kpss", "yas", "cinsiyet", "boyKilo", "ehliyet", "saglik", "askerlik", "sertifika", "deneyim", "ikamet", "yabanciDil", "guvenlik", "diger"] as const;
 const OGRENIM = ["ilkogretim", "ortaogretim", "onlisans", "lisans", "yuksekLisans", "belirtilmemis"] as const;

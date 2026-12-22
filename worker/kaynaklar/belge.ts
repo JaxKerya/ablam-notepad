@@ -157,7 +157,7 @@ export async function gorselPdfOkuAyrintili(
   iz?: GorselIzi
 ): Promise<GorselOkuma | null> {
   if (!claudeYoluAcikMi()) return null;
-  const model = process.env.AI_PDF_MODEL?.trim() || process.env.AI_GRADE_MODEL?.trim() || "anthropic/claude-opus-5.5";
+  const model = process.env.AI_PDF_MODEL?.trim() || process.env.AI_GRADE_MODEL?.trim() || "anthropic/claude-opus-5.6";
   const bayt = veri instanceof Uint8Array ? veri : new Uint8Array(veri);
 
   /** One Claude call; null when it failed (already logged) */
@@ -337,7 +337,7 @@ export async function gorselResimOku(
   iz?: GorselIzi
 ): Promise<ResimOkuma> {
   if (!claudeYoluAcikMi()) return { metin: null, neden: "görsel okuma yolu tanımlı değil", durum: "taranmis" };
-  const model = process.env.AI_PDF_MODEL?.trim() || process.env.AI_GRADE_MODEL?.trim() || "anthropic/claude-opus-5.5";
+  const model = process.env.AI_PDF_MODEL?.trim() || process.env.AI_GRADE_MODEL?.trim() || "anthropic/claude-opus-5.6";
   let bayt = veri instanceof Uint8Array ? veri : new Uint8Array(veri);
   let ortam: "image/jpeg" | "image/png" = bayt[0] === 0xff && bayt[1] === 0xd8 ? "image/jpeg" : "image/png";
   const boyut = await resimBoyutu(bayt);

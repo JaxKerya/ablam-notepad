@@ -20,9 +20,12 @@
 import Anthropic from "@anthropic-ai/sdk";
 import type { ChatMesaj } from "./ai";
 
-/** USD per 1M tokens (list prices, 2026-11). Unknown model -> cost stays undefined. */
+/** USD per 1M tokens (list prices, 2026-12). Unknown model -> BILINMEYEN_FIYAT. */
 const FIYAT: Record<string, { girdi: number; cikti: number; okuma?: number }> = {
   "claude-fable-5-2": { girdi: 8, cikti: 40, okuma: 0.2 },
+  "claude-opus-5-6": { girdi: 4, cikti: 20, okuma: 0.2 },
+  "claude-sonnet-5-6": { girdi: 2, cikti: 10, okuma: 0.1 },
+  // The 5.5 models stay listed: a refusal fallback can be answered by them
   "claude-opus-5-5": { girdi: 4, cikti: 20, okuma: 0.2 },
   "claude-sonnet-5-5": { girdi: 2, cikti: 10, okuma: 0.1 },
   "claude-haiku-5-5": { girdi: 0.1, cikti: 0.5 },
@@ -37,6 +40,11 @@ const YAZMA_CARPANI = 1.25;
 const THINKING_HEADROOM = 16_000;
 
 type Effort = "low" | "medium" | "high" | "xhigh" | "max";
+/**
+ * Sonnet 5.6 runs at "medium" when no effort is sent; Sonnet 5.5 ran at "high". A call
+ * that leaves effort out (Kariyer scoring) keeps the level it was measured at.
+ */
+const varsayilanEffort = (model: string): Effort | undefined => (model.startsWith("claude-sonnet-5-6") ? "high" : undefined);
 
 export const anthropicAcikMi = () => !!process.env.ANTHROPIC_API_KEY?.trim();
 
@@ -246,7 +254,7 @@ export async function anthropicPdfOku(secenek: {
               ],
             },
           ],
-          ...(secenek.effort ? { output_config: { effort: secenek.effort } } : {}),
+          ...((secenek.effort ?? varsayilanEffort(anthropicModelKimligi(secenek.model))) ? { output_config: { effort: secenek.effort ?? varsayilanEffort(anthropicModelKimligi(secenek.model)) } } : {}),
           // Anthropic's own server-side fallback; OpenRouter's "fallbacks" is another thing
           ...(yol === "anthropic" ? { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" as const } : {}),
         },
@@ -285,7 +293,7 @@ export async function anthropicChat(secenek: {
 }): Promise<AnthropicSonucu> {
   const model = anthropicModelKimligi(secenek.model);
   const { system, messages } = mesajlariCevir(secenek.mesajlar);
-  const effort = (["low", "medium", "high", "xhigh", "max"] as const).find((e) => e === secenek.effort) as Effort | undefined;
+  const effort = ((["low", "medium", "high", "xhigh", "max"] as const).find((e) => e === secenek.effort) as Effort | undefined) ?? varsayilanEffort(model);
 
   // The SDK timeout only covers the wait for response headers; a stream that stalls
   // afterwards would hang. This aborts the whole call, like the OpenRouter route does.
@@ -396,6 +404,10 @@ export async function anthropicSemaliJson<T>(secenek: {
   const maliyetUsd = maliyetHesapla(cevap.model, model, cevap.usage);
   if (cevap.stop_reason === "refusal") throw new AnthropicYoluHatasi(`${ad} isteği reddetti (refusal)`, false, maliyetUsd);
   if (cevap.stop_reason === "max_tokens") throw new AnthropicYoluHatasi(`${ad} cevabı çıktı sınırında kesildi`, false, maliyetUsd);
+  // Opus 5.6 / Sonnet 5.6: output that never matched the schema ends as a 200 with this stop reason
+  if ((cevap.stop_reason as string | null) === "schema_enforcement_failed") {
+    throw new AnthropicYoluHatasi(`${ad} cevabı şemaya uydurulamadı (schema_enforcement_failed)`, false, maliyetUsd);
+  }
   const icerik = cevap.content
     .filter((b): b is Anthropic.Beta.BetaTextBlock => b.type === "text")
     .map((b) => b.text)

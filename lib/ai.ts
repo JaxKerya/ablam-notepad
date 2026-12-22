@@ -23,13 +23,13 @@ const BASE_URL = process.env.AI_BASE_URL;
 const API_KEY = process.env.AI_API_KEY;
 
 /** Uzun transkriptten soru üretimi */
-const URETIM_MODELI = process.env.AI_MODEL ?? "anthropic/claude-opus-5.5";
+const URETIM_MODELI = process.env.AI_MODEL ?? "anthropic/claude-opus-5.6";
 
 /**
  * Cevap değerlendirme — küçük ama en sık tekrarlanan iş, hız burada daha çok önemli.
  * Üretimden ayrı tutuldu ki ileride biri değişirken diğeri sabit kalabilsin.
  */
-const DEGERLENDIRME_MODELI = process.env.AI_GRADE_MODEL ?? "anthropic/claude-opus-5.5";
+const DEGERLENDIRME_MODELI = process.env.AI_GRADE_MODEL ?? "anthropic/claude-opus-5.6";
 
 /**
  * Cevap anahtarı denetimi — bkz. generate route'taki `denetle`. Ölçüm: kasten
